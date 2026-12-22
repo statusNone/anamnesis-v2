@@ -4,7 +4,7 @@
 //! lossless `Option<String>` encoding, and strict bare-filename validation for WarmDiskKv).
 
 use crate::error::{Error, Result};
-use crate::hash::{crc32_ieee_parts, hex_encode, sha256_parts};
+use crate::hash::{crc32_ieee_parts, f16_to_f32, hex_encode, sha256_parts};
 use crate::jepa::{lex_gated_hybrid_scores, LEX_GATED_ALPHA, LEX_GATED_TAU};
 use crate::pointer::{
     ArtifactLifecycle, BirthRole, MountMode, PointerId, PointerRecord, PointerState, SourceRef,
@@ -16,10 +16,174 @@ use crate::semantic::{
     jepa512_cosine, key_a2_similarity, JepaSourceTag, JEPA_DIM, KEY_A2_MAX_TERMS,
 };
 use std::collections::HashMap;
+use std::sync::Mutex;
 
 pub const ANMP_MAGIC: &[u8; 8] = b"ANMP0002";
 pub const ANMP_VERSION: u32 = 4;
 pub const ANMP_HEADER_BYTES: usize = 64;
+
+const CSLS_MAX_K: usize = 10;
+const CSLS_MIN_DOCS: usize = 8;
+const CSLS_EXACT_LIMIT: usize = 2500;
+const CSLS_ANCHOR_SAMPLE: usize = 1024;
+
+type DenseSpaceKey = (u8, [u8; 8]);
+
+#[derive(Debug, Clone)]
+struct DebiasedSpaceEntry {
+    /// Unit-normalized (and corpus-mean-centered when M >= 3) document vector.
+    vec: [f32; JEPA_DIM],
+    /// Local CSLS hubness penalty `0.5 * (r_T(d) - mean_r_T)` (0.0 when M < CSLS_MIN_DOCS).
+    r_t_penalty: f32,
+}
+
+#[derive(Debug, Clone)]
+struct DenseDebiasCache {
+    revision: u64,
+    /// Per dense space `(jepa_source_tag, projector_fp)`, maps `PointerId -> DebiasedSpaceEntry`.
+    spaces: HashMap<DenseSpaceKey, HashMap<PointerId, DebiasedSpaceEntry>>,
+}
+
+fn decode_unit_f32(v16: &[u16; JEPA_DIM]) -> [f32; JEPA_DIM] {
+    let mut out = [0.0f32; JEPA_DIM];
+    let mut norm_sq = 0.0f64;
+    for i in 0..JEPA_DIM {
+        let f = f16_to_f32(v16[i]);
+        let v = if f.is_finite() { f } else { 0.0 };
+        out[i] = v;
+        norm_sq += (v as f64) * (v as f64);
+    }
+    if norm_sq > 1e-12 {
+        let inv = (1.0 / norm_sq.sqrt()) as f32;
+        for x in &mut out {
+            *x *= inv;
+        }
+    }
+    out
+}
+
+#[inline]
+fn dot_512(a: &[f32; JEPA_DIM], b: &[f32; JEPA_DIM]) -> f32 {
+    let mut s = 0.0f32;
+    for i in 0..JEPA_DIM {
+        s += a[i] * b[i];
+    }
+    s
+}
+
+fn build_space_entries(items: &[(PointerId, [u16; JEPA_DIM])]) -> HashMap<PointerId, DebiasedSpaceEntry> {
+    let m = items.len();
+    let mut raw: Vec<[f32; JEPA_DIM]> = Vec::with_capacity(m);
+    for (_, v16) in items {
+        raw.push(decode_unit_f32(v16));
+    }
+
+    // 1. Document corpus mean-centering (`d_c = normalize(d - mu)`) for M >= CSLS_MIN_DOCS (8)
+    //    removes shared format/anisotropy cones on multi-document corpora without introducing
+    //    high-variance sample-mean distortion on tiny (< 8 doc) indexes or query vectors.
+    let mut centered: Vec<[f32; JEPA_DIM]> = Vec::with_capacity(m);
+    if m >= CSLS_MIN_DOCS {
+        let mut mu = [0.0f64; JEPA_DIM];
+        for v in &raw {
+            for d in 0..JEPA_DIM {
+                mu[d] += v[d] as f64;
+            }
+        }
+        let inv_m = 1.0 / (m as f64);
+        for d in 0..JEPA_DIM {
+            mu[d] *= inv_m;
+        }
+        for v in &raw {
+            let mut c = [0.0f32; JEPA_DIM];
+            let mut nsq = 0.0f64;
+            for d in 0..JEPA_DIM {
+                let diff = (v[d] as f64) - mu[d];
+                c[d] = diff as f32;
+                nsq += diff * diff;
+            }
+            if nsq > 1e-12 {
+                let inv = (1.0 / nsq.sqrt()) as f32;
+                for x in &mut c {
+                    *x *= inv;
+                }
+                centered.push(c);
+            } else {
+                centered.push(*v);
+            }
+        }
+    } else {
+        centered = raw;
+    }
+
+    // 2. Local CSLS neighborhood mean `r_T(d)` for M >= 8 (`K = min(10, M / 4)`):
+    //    penalizes high-density hub chunks while keeping mean penalty zero-centered.
+    let mut penalties = vec![0.0f32; m];
+    if m >= CSLS_MIN_DOCS {
+        let k = (m / 4).clamp(2, CSLS_MAX_K);
+        let anchor_indices: Vec<usize> = if m <= CSLS_EXACT_LIMIT {
+            (0..m).collect()
+        } else {
+            (0..CSLS_ANCHOR_SAMPLE)
+                .map(|s| (s * m) / CSLS_ANCHOR_SAMPLE)
+                .collect()
+        };
+        let eff_k = k.min(anchor_indices.len().saturating_sub(1)).max(1);
+        let mut r_t = vec![0.0f64; m];
+        let mut top_buf: Vec<f32> = Vec::with_capacity(eff_k + 1);
+        for i in 0..m {
+            top_buf.clear();
+            let vi = &centered[i];
+            for &j in &anchor_indices {
+                if j == i {
+                    continue;
+                }
+                let sim = dot_512(vi, &centered[j]);
+                if top_buf.len() < eff_k {
+                    top_buf.push(sim);
+                    if top_buf.len() == eff_k {
+                        // Keep minimum at index 0 for O(K) top-K maintenance
+                        let mut min_idx = 0usize;
+                        for idx in 1..top_buf.len() {
+                            if top_buf[idx] < top_buf[min_idx] {
+                                min_idx = idx;
+                            }
+                        }
+                        top_buf.swap(0, min_idx);
+                    }
+                } else if sim > top_buf[0] {
+                    top_buf[0] = sim;
+                    let mut min_idx = 0usize;
+                    for idx in 1..top_buf.len() {
+                        if top_buf[idx] < top_buf[min_idx] {
+                            min_idx = idx;
+                        }
+                    }
+                    top_buf.swap(0, min_idx);
+                }
+            }
+            if !top_buf.is_empty() {
+                let sum: f64 = top_buf.iter().map(|&v| v as f64).sum();
+                r_t[i] = sum / (top_buf.len() as f64);
+            }
+        }
+        let mean_r_t: f64 = r_t.iter().sum::<f64>() / (m as f64);
+        for i in 0..m {
+            penalties[i] = (0.5 * (r_t[i] - mean_r_t)) as f32;
+        }
+    }
+
+    let mut map = HashMap::with_capacity(m);
+    for i in 0..m {
+        map.insert(
+            items[i].0,
+            DebiasedSpaceEntry {
+                vec: centered[i],
+                r_t_penalty: penalties[i],
+            },
+        );
+    }
+    map
+}
 
 #[derive(Debug, Clone)]
 pub struct SearchHit {
@@ -32,10 +196,23 @@ pub struct SearchHit {
     pub dense_space_matched: bool,
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default)]
 pub struct PointerIndex {
     records: Vec<PointerRecord>,
     by_id: HashMap<PointerId, usize>,
+    revision: u64,
+    debias_cache: Mutex<Option<DenseDebiasCache>>,
+}
+
+impl Clone for PointerIndex {
+    fn clone(&self) -> Self {
+        Self {
+            records: self.records.clone(),
+            by_id: self.by_id.clone(),
+            revision: self.revision,
+            debias_cache: Mutex::new(None),
+        }
+    }
 }
 
 impl PointerIndex {
@@ -56,6 +233,7 @@ impl PointerIndex {
     }
 
     pub fn records_mut(&mut self) -> &mut [PointerRecord] {
+        self.revision = self.revision.wrapping_add(1);
         &mut self.records
     }
 
@@ -64,6 +242,7 @@ impl PointerIndex {
     }
 
     pub fn get_mut(&mut self, id: &PointerId) -> Option<&mut PointerRecord> {
+        self.revision = self.revision.wrapping_add(1);
         let idx = *self.by_id.get(id)?;
         self.records.get_mut(idx)
     }
@@ -76,6 +255,7 @@ impl PointerIndex {
     }
 
     pub fn find_by_page_id_mut(&mut self, page_id: &str) -> Option<&mut PointerRecord> {
+        self.revision = self.revision.wrapping_add(1);
         self.records.iter_mut().find(|r| match &r.state {
             PointerState::HotKv { page_id: pid, .. } => pid == page_id,
             _ => false,
@@ -109,6 +289,7 @@ impl PointerIndex {
             self.records.push(record);
             self.by_id.insert(id, idx);
         }
+        self.revision = self.revision.wrapping_add(1);
         Ok(id)
     }
 
@@ -118,6 +299,7 @@ impl PointerIndex {
         self.records
             .retain(|r| !matches!(r.state, PointerState::Tombstoned));
         self.rebuild_map();
+        self.revision = self.revision.wrapping_add(1);
         before.saturating_sub(self.records.len())
     }
 
@@ -128,7 +310,85 @@ impl PointerIndex {
         }
     }
 
-    /// Hybrid (`W_sig/JEPA + Key A2`) retrieval across all live (non-stale, non-tombstoned) pointers.
+    fn build_debias_cache(&self, live: &[&PointerRecord]) -> DenseDebiasCache {
+        let mut grouped: HashMap<DenseSpaceKey, Vec<(PointerId, [u16; JEPA_DIM])>> = HashMap::new();
+        for rec in live {
+            let key: DenseSpaceKey = (rec.jepa_source_tag as u8, rec.projector_fp);
+            grouped
+                .entry(key)
+                .or_default()
+                .push((rec.pointer_id, rec.jepa_512));
+        }
+        let mut spaces = HashMap::with_capacity(grouped.len());
+        for (key, items) in grouped {
+            spaces.insert(key, build_space_entries(&items));
+        }
+        DenseDebiasCache {
+            revision: self.revision,
+            spaces,
+        }
+    }
+
+    fn compute_debiased_dense_scores(
+        &self,
+        live: &[&PointerRecord],
+        query_projector: Option<(&[u16; JEPA_DIM], JepaSourceTag, [u8; 8])>,
+        query_jepa_text: &[u16; JEPA_DIM],
+    ) -> (Vec<f32>, Vec<bool>) {
+        let q_text_u = decode_unit_f32(query_jepa_text);
+        let q_proj_u = query_projector.map(|(qv, qtag, qfp)| (decode_unit_f32(qv), qtag, qfp));
+
+        let mut guard = match self.debias_cache.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let needs_rebuild = match guard.as_ref() {
+            Some(c) => c.revision != self.revision,
+            None => true,
+        };
+        if needs_rebuild {
+            *guard = Some(self.build_debias_cache(live));
+        }
+
+        let mut dense_scores = Vec::with_capacity(live.len());
+        let mut space_matched = Vec::with_capacity(live.len());
+        if let Some(cache) = guard.as_ref() {
+            for rec in live {
+                let space_key: DenseSpaceKey = (rec.jepa_source_tag as u8, rec.projector_fp);
+                let (sem, matched) = match rec.jepa_source_tag {
+                    JepaSourceTag::TextSketch512 => {
+                        let s = cache
+                            .spaces
+                            .get(&space_key)
+                            .and_then(|m| m.get(&rec.pointer_id))
+                            .map(|e| dot_512(&q_text_u, &e.vec) - e.r_t_penalty)
+                            .unwrap_or_else(|| jepa512_cosine(query_jepa_text, &rec.jepa_512));
+                        (s, true)
+                    }
+                    tag @ (JepaSourceTag::WsigProjected512 | JepaSourceTag::GoodViewJepa512) => {
+                        match &q_proj_u {
+                            Some((qvu, qtag, qfp)) if *qtag == tag && rec.projector_fp == *qfp => {
+                                let s = cache
+                                    .spaces
+                                    .get(&space_key)
+                                    .and_then(|m| m.get(&rec.pointer_id))
+                                    .map(|e| dot_512(qvu, &e.vec) - e.r_t_penalty)
+                                    .unwrap_or(0.0);
+                                (s, true)
+                            }
+                            _ => (0.0, false),
+                        }
+                    }
+                };
+                dense_scores.push(sem);
+                space_matched.push(matched);
+            }
+        }
+        (dense_scores, space_matched)
+    }
+
+    /// Hybrid (`W_sig/JEPA + Key A2`) retrieval across all live (non-stale, non-tombstoned) pointers
+    /// using cached doc-centered CSLS dense debiasing.
     /// Compares dense embeddings ONLY when `(jepa_source_tag, projector_fp)` match the active query
     /// space; incompatible records cleanly fall back to lexical Key A2 scoring (`semantic_score = 0.0`).
     pub fn search_hybrid(
@@ -155,21 +415,15 @@ impl PointerIndex {
             }
         }
         let n_docs = live.len();
+        let (dense_scores, space_matched) =
+            self.compute_debiased_dense_scores(&live, query_projector, query_jepa_text);
 
         let mut hits: Vec<SearchHit> = live
             .iter()
-            .map(|rec| {
-                let (sem, matched) = match rec.jepa_source_tag {
-                    JepaSourceTag::TextSketch512 => (jepa512_cosine(query_jepa_text, &rec.jepa_512), true),
-                    tag @ (JepaSourceTag::WsigProjected512 | JepaSourceTag::GoodViewJepa512) => {
-                        match query_projector {
-                            Some((qv, qtag, qfp)) if qtag == tag && rec.projector_fp == qfp => {
-                                (jepa512_cosine(qv, &rec.jepa_512), true)
-                            }
-                            _ => (0.0, false),
-                        }
-                    }
-                };
+            .enumerate()
+            .map(|(i, rec)| {
+                let sem = dense_scores[i];
+                let matched = space_matched[i];
                 let lex = key_a2_similarity(query_key_a2, &rec.key_a2, &df, n_docs);
                 let hybrid = if matched {
                     w_sem * sem + w_lex * lex
@@ -195,10 +449,10 @@ impl PointerIndex {
         hits
     }
 
-    /// Dev-calibrated Lex-Gated (`tau = 0.16`, `alpha = 0.55`) hybrid retrieval across all live
-    /// (non-stale, non-tombstoned) pointers when a Good-View JEPA projector is loaded.
-    /// Only computes dense cosine similarity for records whose `(jepa_source_tag, projector_fp)`
-    /// match the active query space; incompatible records cleanly fall back to lexical Key A2.
+    /// Hubness-debiased (`doc mean-centering + local CSLS`) + Absolute-Confidence Lexical-Gated
+    /// (`top1_lex >= 0.18`) hybrid retrieval across all live (non-stale, non-tombstoned) pointers.
+    /// Only compares dense vectors for records whose `(jepa_source_tag, projector_fp)` match the
+    /// active query space; incompatible records cleanly fall back to lexical Key A2.
     pub fn search_lex_gated(
         &self,
         query_projector: Option<(&[u16; JEPA_DIM], JepaSourceTag, [u8; 8])>,
@@ -221,26 +475,12 @@ impl PointerIndex {
             }
         }
         let n_docs = live.len();
+        let (dense_scores, space_matched) =
+            self.compute_debiased_dense_scores(&live, query_projector, query_jepa_text);
 
-        let mut dense_scores = Vec::with_capacity(live.len());
         let mut lex_scores = Vec::with_capacity(live.len());
-        let mut space_matched = Vec::with_capacity(live.len());
         for rec in &live {
-            let (sem, matched) = match rec.jepa_source_tag {
-                JepaSourceTag::TextSketch512 => (jepa512_cosine(query_jepa_text, &rec.jepa_512), true),
-                tag @ (JepaSourceTag::WsigProjected512 | JepaSourceTag::GoodViewJepa512) => {
-                    match query_projector {
-                        Some((qv, qtag, qfp)) if qtag == tag && rec.projector_fp == qfp => {
-                            (jepa512_cosine(qv, &rec.jepa_512), true)
-                        }
-                        _ => (0.0, false),
-                    }
-                }
-            };
-            let lex = key_a2_similarity(query_key_a2, &rec.key_a2, &df, n_docs);
-            dense_scores.push(sem);
-            lex_scores.push(lex);
-            space_matched.push(matched);
+            lex_scores.push(key_a2_similarity(query_key_a2, &rec.key_a2, &df, n_docs));
         }
 
         let fused = if live.len() == 1 && !space_matched[0] {
@@ -1023,5 +1263,216 @@ mod tests {
         assert_eq!(hb.semantic_score, 0.0);
         // Strong lexical match on pid_b still wins via Key A2 fallback!
         assert_eq!(hits[0].pointer_id, pid_b);
+    }
+
+    #[test]
+    fn test_v1_0_1_hubness_suppression_and_multichunk_lexical_tie() {
+        use crate::hash::{f32_to_f16, sha256_bytes};
+        use crate::semantic::{extract_key_a2, text_to_jepa512_sketch};
+
+        fn vec_from_basis(weights: &[(usize, f32)]) -> [u16; JEPA_DIM] {
+            let mut v = [0.0f32; JEPA_DIM];
+            for &(idx, w) in weights {
+                v[idx % JEPA_DIM] += w;
+            }
+            let n: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            let mut out = [0u16; JEPA_DIM];
+            if n > 1e-9 {
+                for i in 0..JEPA_DIM {
+                    out[i] = f32_to_f16(v[i] / n);
+                }
+            }
+            out
+        }
+
+        let fp = [0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89];
+        let mut idx = PointerIndex::new();
+
+        // Build 14 background documents tightly clustered around (axis 0, axis 1) plus 1 synthetic
+        // hub right at the cluster centroid. A specific target lives off-cluster on (axis 0, axis 2).
+        for i in 0..14usize {
+            let name = format!("bg_{i:02}.txt");
+            let sha = sha256_bytes(name.as_bytes());
+            let src = SourceRef::LocalFile {
+                root_id: "workspace".into(),
+                rel_path: name,
+                byte_start: 0,
+                byte_end: 10,
+                expected_sha256: sha,
+            };
+            let pid = PointerId::derive(&src, BirthRole::External);
+            let v = vec_from_basis(&[(0, 0.85), (1, 0.50), (10 + i, 0.16)]);
+            idx.insert(PointerRecord {
+                pointer_id: pid,
+                source: src,
+                birth_role: BirthRole::External,
+                source_sha256: sha,
+                stat_hint: None,
+                created_at_ns: i as u64,
+                created_step: 1,
+                last_access_step: 1,
+                access_count: 1,
+                peak_gaze_mass: 0.0,
+                jepa_source_tag: JepaSourceTag::GoodViewJepa512,
+                projector_fp: fp,
+                jepa_512: v,
+                key_a2: extract_key_a2(&format!("background filler document_{i}")),
+                state: PointerState::ColdDormant,
+            })
+            .unwrap();
+        }
+
+        // Synthetic hub at the dense cluster centroid (high raw cosine to cone + high r_T(d))
+        let hub_sha = sha256_bytes(b"synthetic_hub");
+        let hub_src = SourceRef::LocalFile {
+            root_id: "workspace".into(),
+            rel_path: "hub.txt".into(),
+            byte_start: 0,
+            byte_end: 13,
+            expected_sha256: hub_sha,
+        };
+        let hub_pid = PointerId::derive(&hub_src, BirthRole::External);
+        let hub_vec = vec_from_basis(&[(0, 0.85), (1, 0.52)]);
+        idx.insert(PointerRecord {
+            pointer_id: hub_pid,
+            source: hub_src,
+            birth_role: BirthRole::External,
+            source_sha256: hub_sha,
+            stat_hint: None,
+            created_at_ns: 100,
+            created_step: 1,
+            last_access_step: 1,
+            access_count: 1,
+            peak_gaze_mass: 0.0,
+            jepa_source_tag: JepaSourceTag::GoodViewJepa512,
+            projector_fp: fp,
+            jepa_512: hub_vec,
+            key_a2: extract_key_a2("unrelated shannon abstract preface"),
+            state: PointerState::ColdDormant,
+        })
+        .unwrap();
+
+        // Specific semantic target with strong component on axis 2 (outside the dense cluster -> low r_T(d))
+        let tgt_sha = sha256_bytes(b"specific_semantic_target");
+        let tgt_src = SourceRef::LocalFile {
+            root_id: "workspace".into(),
+            rel_path: "target_sem.txt".into(),
+            byte_start: 0,
+            byte_end: 24,
+            expected_sha256: tgt_sha,
+        };
+        let tgt_pid = PointerId::derive(&tgt_src, BirthRole::External);
+        let tgt_vec = vec_from_basis(&[(0, 0.85), (2, 0.52)]);
+        idx.insert(PointerRecord {
+            pointer_id: tgt_pid,
+            source: tgt_src,
+            birth_role: BirthRole::External,
+            source_sha256: tgt_sha,
+            stat_hint: None,
+            created_at_ns: 101,
+            created_step: 1,
+            last_access_step: 1,
+            access_count: 1,
+            peak_gaze_mass: 0.0,
+            jepa_source_tag: JepaSourceTag::GoodViewJepa512,
+            projector_fp: fp,
+            jepa_512: tgt_vec,
+            key_a2: extract_key_a2("cryogenic bolometer optical baffle"),
+            state: PointerState::ColdDormant,
+        })
+        .unwrap();
+
+        // 1. Entity-free query (lex == 0 for all docs):
+        //    Raw cosine lets hub_vec beat tgt_vec, but doc mean-centering + CSLS suppresses the
+        //    dense-cluster hub so specific tgt_pid wins Top-1!
+        let q_vec = vec_from_basis(&[(0, 0.86), (1, 0.36), (2, 0.35)]);
+        assert!(
+            jepa512_cosine(&q_vec, &hub_vec) > jepa512_cosine(&q_vec, &tgt_vec),
+            "precondition: raw cosine must be hijacked by the synthetic hub"
+        );
+        let q_text = text_to_jepa512_sketch("completely entity free paraphrase");
+        let q_empty_lex = extract_key_a2("completely entity free paraphrase");
+        let hits_sem = idx.search_lex_gated(
+            Some((&q_vec, JepaSourceTag::GoodViewJepa512, fp)),
+            &q_text,
+            &q_empty_lex,
+            5,
+        );
+        assert_eq!(
+            hits_sem[0].pointer_id, tgt_pid,
+            "debiased CSLS must suppress synthetic cone hub and rank specific target #1: {hits_sem:?}"
+        );
+
+        // 2. Multi-chunk lexical tie preservation (also tests cache invalidation after insert!):
+        //    Insert two adjacent chapter chunks sharing the exact same keywords (margin ~ 0.0).
+        //    A lex==0 hub with high dense similarity MUST NOT hijack Top-1 or Top-2!
+        let ch1_sha = sha256_bytes(b"chapter_chunk_1");
+        let ch1_src = SourceRef::LocalFile {
+            root_id: "workspace".into(),
+            rel_path: "book_ch4.txt".into(),
+            byte_start: 0,
+            byte_end: 15,
+            expected_sha256: ch1_sha,
+        };
+        let ch1_pid = PointerId::derive(&ch1_src, BirthRole::External);
+        let ch2_sha = sha256_bytes(b"chapter_chunk_2");
+        let ch2_src = SourceRef::LocalFile {
+            root_id: "workspace".into(),
+            rel_path: "book_ch4.txt".into(),
+            byte_start: 15,
+            byte_end: 30,
+            expected_sha256: ch2_sha,
+        };
+        let ch2_pid = PointerId::derive(&ch2_src, BirthRole::External);
+
+        idx.insert(PointerRecord {
+            pointer_id: ch1_pid,
+            source: ch1_src,
+            birth_role: BirthRole::External,
+            source_sha256: ch1_sha,
+            stat_hint: None,
+            created_at_ns: 200,
+            created_step: 2,
+            last_access_step: 2,
+            access_count: 1,
+            peak_gaze_mass: 0.0,
+            jepa_source_tag: JepaSourceTag::GoodViewJepa512,
+            projector_fp: fp,
+            jepa_512: vec_from_basis(&[(3, 1.0)]),
+            key_a2: extract_key_a2("wolpert kolchinsky mismatch cost circuit thermodynamics alpha"),
+            state: PointerState::ColdDormant,
+        })
+        .unwrap();
+        idx.insert(PointerRecord {
+            pointer_id: ch2_pid,
+            source: ch2_src,
+            birth_role: BirthRole::External,
+            source_sha256: ch2_sha,
+            stat_hint: None,
+            created_at_ns: 201,
+            created_step: 2,
+            last_access_step: 2,
+            access_count: 1,
+            peak_gaze_mass: 0.0,
+            jepa_source_tag: JepaSourceTag::GoodViewJepa512,
+            projector_fp: fp,
+            jepa_512: vec_from_basis(&[(1, 0.8), (2, 0.6)]),
+            key_a2: extract_key_a2("wolpert kolchinsky mismatch cost circuit thermodynamics beta"),
+            state: PointerState::ColdDormant,
+        })
+        .unwrap();
+
+        let q_tie = extract_key_a2("wolpert kolchinsky mismatch cost circuit thermodynamics");
+        let hits_tie = idx.search_lex_gated(
+            Some((&q_vec, JepaSourceTag::GoodViewJepa512, fp)),
+            &q_text,
+            &q_tie,
+            3,
+        );
+        // Both tying chunks MUST occupy Top-1 and Top-2 (lex==0 hub/target must NOT hijack),
+        // and ch2_pid (aligned with q_vec on axis 1 & 2) must win the tie over ch1_pid!
+        assert_eq!(hits_tie[0].pointer_id, ch2_pid, "dense should break multi-chunk tie: {hits_tie:?}");
+        assert_eq!(hits_tie[1].pointer_id, ch1_pid, "second tying chunk must hold #2 over lex=0 distractors: {hits_tie:?}");
+        assert!(hits_tie[0].key_a2_score > 0.5 && hits_tie[1].key_a2_score > 0.5);
     }
 }

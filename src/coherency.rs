@@ -47,6 +47,18 @@ impl CoherencyStatus {
         )
     }
 
+    pub fn variant_name(&self) -> &'static str {
+        match self {
+            CoherencyStatus::FreshFastPath { .. } => "FreshFastPath",
+            CoherencyStatus::FreshVerifiedHash { .. } => "FreshVerifiedHash",
+            CoherencyStatus::Stale { .. } => "Stale",
+            CoherencyStatus::Missing { .. } => "Missing",
+            CoherencyStatus::Truncated { .. } => "Truncated",
+            CoherencyStatus::NotRegularFile { .. } => "NotRegularFile",
+            CoherencyStatus::OutsideAllowedRoot { .. } => "OutsideAllowedRoot",
+        }
+    }
+
     pub fn elapsed_us(&self) -> f64 {
         let ns = match self {
             CoherencyStatus::FreshFastPath { elapsed_ns }

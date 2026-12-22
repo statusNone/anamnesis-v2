@@ -41,10 +41,11 @@ const JSON_MAX_DEPTH: usize = 8;
 /// Sentinel 8-byte projector fingerprint reserved for deterministic zero-training projections.
 pub const DETERMINISTIC_PROJECTOR_FP: [u8; 8] = [0u8; 8];
 
-/// Dev-calibrated lexical-margin-gated hybrid fusion threshold (`tau = 0.16`).
-pub const LEX_GATED_TAU: f32 = 0.16;
-/// Dev-calibrated dense fallback weight (`alpha = 0.55`) when lexical margin < `tau`.
-pub const LEX_GATED_ALPHA: f32 = 0.55;
+/// Principled absolute-confidence lexical gate threshold (`top1_lex >= 0.18`):
+/// replaces the multi-chunk-fragile `top1_lex - top2_lex` margin gate.
+pub const LEX_GATED_TAU: f32 = 0.18;
+/// Dense semantic weight ceiling (`alpha = 0.80`) for entity-free queries (`top1_lex -> 0.0`).
+pub const LEX_GATED_ALPHA: f32 = 0.80;
 
 const LINUX_O_RDONLY: c_int = 0;
 const LINUX_O_NONBLOCK: c_int = 0o4000;
@@ -732,16 +733,22 @@ impl JepaProjector {
     }
 }
 
-/// Dev-calibrated lexical-margin-gated hybrid fusion (`tau = 0.16`, `alpha = 0.55`):
-/// - When Key A2 lexical top-1 minus top-2 margin `>= tau_margin` AND `top1_lex > 0.0`,
-///   trusts Key A2 (`0.05 * dense + 0.95 * lex`) to preserve high-precision entity hits.
-/// - Otherwise falls back to balanced Good-View JEPA + Key A2 fusion
-///   (`alpha_fallback * dense + (1 - alpha_fallback) * lex`), lifting entity-free paraphrases.
+/// Principled absolute-confidence lexical-gated hybrid fusion (`v1.0.1`):
+/// - Checks **absolute** lexical strength (`top1_lex`), NOT `top1_lex - top2_lex`, so tying
+///   adjacent chunks of the same chapter on multi-thousand-chunk corpora never falsely trip
+///   into dense override.
+/// - When `top1_lex >= tau_abs` (strong lexical evidence present): lexical anchors the ranking
+///   (`0.70 * lex + 0.30 * dense_pos * (0.20 + 0.80 * lex / top1_lex)`), letting debiased dense
+///   similarity boost aligned hits and break lexical ties without allowing a `lex == 0.0` hub to
+///   leapfrog strong lexical hits.
+/// - When `top1_lex < tau_abs` (entity-free / weak-keyword paraphrase queries): smoothly shifts
+///   weight toward debiased dense similarity (`w_dense` from `alpha_weak` at `top1_lex = 0` down
+///   to `0.30` at `top1_lex = tau_abs`).
 pub fn lex_gated_hybrid_scores(
     dense_scores: &[f32],
     lex_scores: &[f32],
-    tau_margin: f32,
-    alpha_fallback: f32,
+    tau_abs: f32,
+    alpha_weak: f32,
 ) -> Result<Vec<f32>> {
     if dense_scores.len() != lex_scores.len() {
         return Err(Error::InvalidArg(format!(
@@ -759,31 +766,59 @@ pub fn lex_gated_hybrid_scores(
         } else {
             0.0
         };
-        return Ok(vec![d]);
+        let l = if lex_scores[0].is_finite() {
+            lex_scores[0]
+        } else {
+            0.0
+        };
+        return Ok(vec![0.70 * l + 0.30 * d.clamp(0.0, 1.0)]);
     }
 
-    let mut top1 = f32::NEG_INFINITY;
-    let mut top2 = f32::NEG_INFINITY;
+    let tau = if tau_abs.is_finite() && tau_abs > 0.0 {
+        tau_abs
+    } else {
+        LEX_GATED_TAU
+    };
+    let alpha_w = if alpha_weak.is_finite() {
+        alpha_weak.clamp(0.30, 0.95)
+    } else {
+        LEX_GATED_ALPHA
+    };
+
+    let mut top1_lex = 0.0f32;
     for &l in lex_scores {
-        let lv = if l.is_finite() { l } else { 0.0 };
-        if lv >= top1 {
-            top2 = top1;
-            top1 = lv;
-        } else if lv > top2 {
-            top2 = lv;
+        let lv = if l.is_finite() && l > 0.0 { l } else { 0.0 };
+        if lv > top1_lex {
+            top1_lex = lv;
         }
     }
-    let margin = top1 - top2;
-    let high_conf_lex = margin >= tau_margin && top1 > 0.0;
 
     let mut out = Vec::with_capacity(dense_scores.len());
-    for (&d_raw, &l_raw) in dense_scores.iter().zip(lex_scores.iter()) {
-        let d = if d_raw.is_finite() { d_raw } else { 0.0 };
-        let l = if l_raw.is_finite() { l_raw } else { 0.0 };
-        if high_conf_lex {
-            out.push(0.05 * d + 0.95 * l);
-        } else {
-            out.push(alpha_fallback * d + (1.0 - alpha_fallback) * l);
+    if top1_lex >= tau {
+        let inv_top1 = 1.0 / top1_lex;
+        for (&d_raw, &l_raw) in dense_scores.iter().zip(lex_scores.iter()) {
+            let d = if d_raw.is_finite() { d_raw } else { 0.0 };
+            let l = if l_raw.is_finite() && l_raw > 0.0 {
+                l_raw
+            } else {
+                0.0
+            };
+            let d_pos = d.clamp(0.0, 1.0);
+            let lex_anchor = 0.20 + 0.80 * (l * inv_top1).clamp(0.0, 1.0);
+            out.push(0.70 * l + 0.30 * d_pos * lex_anchor);
+        }
+    } else {
+        let t = (top1_lex / tau).clamp(0.0, 1.0);
+        let w_dense = alpha_w * (1.0 - t) + 0.30 * t;
+        let w_lex = 1.0 - w_dense;
+        for (&d_raw, &l_raw) in dense_scores.iter().zip(lex_scores.iter()) {
+            let d = if d_raw.is_finite() { d_raw } else { 0.0 };
+            let l = if l_raw.is_finite() && l_raw > 0.0 {
+                l_raw
+            } else {
+                0.0
+            };
+            out.push(w_dense * d + w_lex * l);
         }
     }
     Ok(out)
@@ -1566,16 +1601,26 @@ mod tests {
 
     #[test]
     fn test_lex_gated_hybrid_fusion_switching() {
-        // High-confidence lexical match (margin = 0.80 - 0.10 = 0.70 >= 0.16) -> trusts Key A2!
+        // High-confidence lexical match (top1_lex = 0.80 >= 0.18) -> trusts Key A2!
         let dense = [0.20f32, 0.90f32, 0.10f32];
         let lex_hi = [0.80f32, 0.10f32, 0.05f32];
         let fused_hi = lex_gated_hybrid_scores(&dense, &lex_hi, LEX_GATED_TAU, LEX_GATED_ALPHA).unwrap();
-        assert!(fused_hi[0] > fused_hi[1], "high-margin Key A2 must win: {fused_hi:?}");
+        assert!(fused_hi[0] > fused_hi[1], "strong Key A2 must win: {fused_hi:?}");
 
-        // Entity-free / ambiguous lexical match (margin = 0.05 < 0.16) -> JEPA dense lifts doc 1!
-        let lex_lo = [0.15f32, 0.10f32, 0.05f32];
+        // Entity-free / weak lexical match (top1_lex = 0.10 < 0.18) -> JEPA dense lifts doc 1!
+        let lex_lo = [0.10f32, 0.06f32, 0.02f32];
         let fused_lo = lex_gated_hybrid_scores(&dense, &lex_lo, LEX_GATED_TAU, LEX_GATED_ALPHA).unwrap();
-        assert!(fused_lo[1] > fused_lo[0], "low-margin JEPA dense must lift doc 1: {fused_lo:?}");
+        assert!(fused_lo[1] > fused_lo[0], "weak-lex JEPA dense must lift doc 1: {fused_lo:?}");
+
+        // Multi-chunk lexical tie (two chunks from same chapter at 0.350 vs 0.348, margin 0.002):
+        // lex==0.0 hub with huge dense (0.95) MUST NOT hijack either lexical chunk, while dense
+        // cleanly breaks the tie in favor of chunk 1 (0.348, dense=0.25) over chunk 0 (0.350, dense=0.05)!
+        let dense_tie = [0.05f32, 0.25f32, 0.95f32];
+        let lex_tie = [0.350f32, 0.348f32, 0.0f32];
+        let fused_tie = lex_gated_hybrid_scores(&dense_tie, &lex_tie, LEX_GATED_TAU, LEX_GATED_ALPHA).unwrap();
+        assert!(fused_tie[1] > fused_tie[0], "dense should break multi-chunk lexical tie: {fused_tie:?}");
+        assert!(fused_tie[0] > fused_tie[2], "lex==0 hub must NOT leapfrog tying lexical chunk: {fused_tie:?}");
+        assert!(fused_tie[1] > fused_tie[2], "lex==0 hub must NOT hijack multi-chunk tie: {fused_tie:?}");
     }
 
     #[test]

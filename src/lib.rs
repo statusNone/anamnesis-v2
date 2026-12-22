@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: MIT
+//! Anamnesis v2 Pointer Architecture — Safe Rust prototype built directly on standalone `fovea-kv`.
+
+pub mod coherency;
+pub mod engine;
+pub mod error;
+pub mod gc;
+pub mod hash;
+pub mod index;
+pub mod jepa;
+pub mod pointer;
+pub mod posix_io;
+pub mod semantic;
+pub mod sqlite_store;
+pub mod tiers;
+
+pub use fovea_kv;
+
+pub use coherency::{check_coherency, summarize_latencies_us, CoherencyStatus, LatencySummary};
+pub use engine::{
+    AnamnesisV2Engine, EngineConfig, GazeReinforcement, RecallOutcome, RefreshResult, WakeupTier,
+};
+pub use error::{Error, Result};
+pub use gc::{
+    gc_sweep, promote_to_pinned_clipping, prune_unreferenced_clippings, tombstone_pointer,
+    EphemeralPolicy, GcStats, TombstoneEffect,
+};
+pub use hash::{
+    crc32_ieee, crc32_ieee_parts, f16_to_f32, f32_to_f16, hex_decode_32, hex_encode, sha256_bytes,
+    sha256_parts,
+};
+pub use index::{PointerIndex, SearchHit, ANMP_HEADER_BYTES, ANMP_MAGIC, ANMP_VERSION};
+pub use jepa::{
+    lex_gated_hybrid_scores, JepaProjector, ANMJ_DTYPE_BF16, ANMJ_DTYPE_F32, ANMJ_HEADER_BYTES,
+    ANMJ_MAGIC, ANMJ_VERSION, DETERMINISTIC_PROJECTOR_FP, LEX_GATED_ALPHA, LEX_GATED_TAU,
+};
+pub use pointer::{
+    encode_pinned_clipping_blob, format_memory_page, parse_pinned_clipping, resolve_source_live,
+    ArtifactLifecycle, BirthRole, MountMode, ParsedClippingBlob, PointerId, PointerRecord,
+    PointerState, ResolvedSource, SourceRef, CLIPPING_MAGIC,
+};
+pub use posix_io::{
+    count_open_nvidia_fds, normalize_rel_path, path_to_strict_utf8, validate_bare_filename,
+    validate_rel_path, RootPolicy, StatHint, ROOT_CLIPPINGS, ROOT_EPHEMERAL, ROOT_INDEX, ROOT_REPO,
+    ROOT_STATE_DB, ROOT_WARM_CACHE, ROOT_WORKSPACE,
+};
+pub use semantic::{
+    extract_key_a2, hash_term_64, jepa512_cosine, key_a2_similarity, project_wsig_to_jepa512,
+    text_to_jepa512_sketch, JepaSourceTag, JEPA_DIM, KEY_A2_MAX_TERMS,
+};
+pub use sqlite_store::{format_turn_window, SessionTurn, StateDb};
+pub use tiers::{
+    TierAccounting, TierPolicy, WarmCacheManager, WarmEntryInfo, MAX_CKVP_READ_BYTES,
+};

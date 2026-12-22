@@ -1,0 +1,7 @@
+target/
+build*/
+*.anmp
+*.ckvp
+*.clip
+__pycache__/
+*.pyc

@@ -1,0 +1,9 @@
+[package]
+name = "anamnesis-v2"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Anamnesis v2 Pointer Architecture: zero-duplication content-addressed KV pointer index on standalone fovea-kv"
+
+[dependencies]
+fovea-kv = { path = "../fovea-kv/rust/fovea-kv" }

@@ -322,7 +322,7 @@ impl AnamnesisV2Engine {
         rope_delta: i32,
     ) -> Result<PaginateStepOutcome> {
         if !self.paginate_policy.is_enabled() {
-            let _ = paginator.mark_visited(current_pointer);
+            let _ = paginator.mark_visited_in(&self.index, current_pointer);
             return Ok(PaginateStepOutcome {
                 decision: PaginateDecision::Stop(StopReason::Disabled),
                 mounted: None,

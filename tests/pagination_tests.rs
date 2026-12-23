@@ -476,6 +476,53 @@ fn unit_paginator_circuit_breakers_adversarial_loop_and_nan_safety() {
 }
 
 #[test]
+fn unit_paginator_mixed_pointer_id_and_page_id_alias_cannot_revisit() {
+    let mut idx = PointerIndex::new();
+    let src = SourceRef::LocalFile {
+        root_id: ROOT_WORKSPACE.to_string(),
+        rel_path: "alias_repro.txt".to_string(),
+        byte_start: 0,
+        byte_end: 24,
+        expected_sha256: sha256_bytes(b"alias canonicalization!"),
+    };
+    let pid = idx
+        .insert(make_record(src, "alias canonicalization", PointerState::ColdDormant))
+        .unwrap();
+    let canon_hex = pid.to_hex();
+    let page_alias = pid.to_page_id();
+    assert_eq!(idx.resolve_pointer_id(&page_alias), Some(pid));
+    assert_eq!(idx.resolve_pointer_id(&canon_hex), Some(pid));
+
+    // Exact regression: candidate is canonical hex, visited marked via page-ID alias
+    let policy = PaginatePolicy::auto_bounded(4, 0.08, true).unwrap();
+    let mut pag = Paginator::new(policy, vec![canon_hex.clone()]);
+    assert!(pag.mark_visited(&page_alias));
+    assert!(pag.is_visited_in(&idx, &canon_hex));
+    assert!(pag.is_visited_in(&idx, &page_alias));
+    assert_eq!(
+        pag.step(&idx, "", 0.0, true),
+        PaginateDecision::Stop(StopReason::NoUnvisitedCandidates)
+    );
+    assert_eq!(pag.hops_used(), 0);
+    assert_eq!(pag.visited_count(), 1);
+    assert!(pag.is_visited(&canon_hex));
+
+    // Reverse: candidate is page-ID alias, visited marked via mark_visited_in(canonical)
+    let mut pag_rev = Paginator::new(policy, vec![page_alias.clone()]);
+    assert!(pag_rev.mark_visited_in(&idx, &canon_hex));
+    assert!(!pag_rev.mark_visited_in(&idx, &page_alias));
+    assert_eq!(
+        pag_rev.step(&idx, "", 0.0, true),
+        PaginateDecision::Stop(StopReason::NoUnvisitedCandidates)
+    );
+    assert_eq!(pag_rev.hops_used(), 0);
+    assert_eq!(
+        pag_rev.try_consume_manual_hop_in(&idx, &page_alias),
+        Err(StopReason::NoUnvisitedCandidates)
+    );
+}
+
+#[test]
 fn integration_live_cpu_paginate_auto_cold_tier2_seam_recovery() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(count_open_nvidia_fds(), 0);
     let tmp = TmpGuard::new("live_seam");

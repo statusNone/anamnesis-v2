@@ -241,9 +241,53 @@ impl Paginator {
         self.visited.insert(norm)
     }
 
+    /// Index-aware variant of `mark_visited` that resolves aliases (e.g. `ptr_<16hex>`) to
+    /// canonical hex `PointerId` identity and canonicalizes any prior alias entries in `visited`.
+    pub fn mark_visited_in(&mut self, index: &PointerIndex, pointer_id: &str) -> bool {
+        self.canonicalize_visited(index);
+        let key = canonical_or_normalized(index, pointer_id);
+        if key.is_empty() {
+            return false;
+        }
+        self.visited.insert(key)
+    }
+
     pub fn is_visited(&self, pointer_id: &str) -> bool {
         let norm = normalize_pointer_key(pointer_id);
         !norm.is_empty() && self.visited.contains(&norm)
+    }
+
+    /// Index-aware variant of `is_visited` that treats canonical hex IDs and `ptr_<16hex>`
+    /// page-ID aliases as the exact same identity.
+    pub fn is_visited_in(&self, index: &PointerIndex, pointer_id: &str) -> bool {
+        let norm = normalize_pointer_key(pointer_id);
+        if norm.is_empty() {
+            return false;
+        }
+        if self.visited.contains(&norm) {
+            return true;
+        }
+        if let Some(pid) = index.resolve_pointer_id(&norm) {
+            let canon = pid.to_hex();
+            let page_alias = pid.to_page_id();
+            return self.visited.contains(&canon) || self.visited.contains(&page_alias);
+        }
+        false
+    }
+
+    fn canonicalize_visited(&mut self, index: &PointerIndex) {
+        if self.visited.is_empty() {
+            return;
+        }
+        let mut rebuilt = HashSet::with_capacity(self.visited.len());
+        for entry in self.visited.drain() {
+            if let Some(pid) = index.resolve_pointer_id(&entry) {
+                rebuilt.insert(pid.to_hex());
+            } else {
+                rebuilt.insert(entry);
+            }
+        }
+        self.visited = rebuilt;
     }
 
     pub fn visited_count(&self) -> usize {
@@ -296,9 +340,30 @@ impl Paginator {
         Ok(())
     }
 
+    /// Index-aware variant of `try_consume_manual_hop` that canonicalizes both prior visited
+    /// aliases and the incoming `pointer_id` via `index.resolve_pointer_id`.
+    pub fn try_consume_manual_hop_in(
+        &mut self,
+        index: &PointerIndex,
+        pointer_id: &str,
+    ) -> std::result::Result<(), StopReason> {
+        self.canonicalize_visited(index);
+        if self.hops_used >= self.max_hops {
+            return Err(StopReason::BudgetExhausted);
+        }
+        let key = canonical_or_normalized(index, pointer_id);
+        if key.is_empty() || self.visited.contains(&key) {
+            return Err(StopReason::NoUnvisitedCandidates);
+        }
+        self.visited.insert(key);
+        self.hops_used = self.hops_used.saturating_add(1);
+        Ok(())
+    }
+
     /// Evaluates the next pagination transition with strict loop-proof circuit breakers:
-    /// - Marks `current_pointer` (and any emitted `pointer_id`) visited immediately,
-    /// - Never returns a `pointer_id` already in `visited`,
+    /// - Canonicalizes all previously recorded visited aliases against `index`,
+    /// - Marks `current_pointer` (and any emitted `pointer_id`) visited immediately in canonical form,
+    /// - Never returns a `pointer_id` already in `visited` (under any spelling/alias),
     /// - Never emits more than `max_hops` total `Mount` decisions,
     /// - Sanitizes non-finite `band1_gaze` (`NaN` / `-Inf` treated as `0.0`, `+Inf` as sufficient).
     pub fn step(
@@ -308,13 +373,14 @@ impl Paginator {
         band1_gaze: f32,
         seam_or_abstain: bool,
     ) -> PaginateDecision {
+        self.canonicalize_visited(index);
         let cur_canon = canonicalize_if_live(index, current_pointer);
         if let Some(ref c) = cur_canon {
             self.visited.insert(c.clone());
         } else {
-            let norm = normalize_pointer_key(current_pointer);
-            if !norm.is_empty() {
-                self.visited.insert(norm);
+            let key = canonical_or_normalized(index, current_pointer);
+            if !key.is_empty() {
+                self.visited.insert(key);
             }
         }
 
@@ -404,6 +470,17 @@ impl Paginator {
 
 fn normalize_pointer_key(raw: &str) -> String {
     raw.trim().to_ascii_lowercase()
+}
+
+fn canonical_or_normalized(index: &PointerIndex, raw: &str) -> String {
+    let norm = normalize_pointer_key(raw);
+    if norm.is_empty() {
+        return norm;
+    }
+    index
+        .resolve_pointer_id(&norm)
+        .map(|pid| pid.to_hex())
+        .unwrap_or(norm)
 }
 
 fn sanitize_gaze(raw: f32) -> f32 {

@@ -6,6 +6,7 @@
 use crate::error::{Error, Result};
 use crate::hash::{crc32_ieee_parts, f16_to_f32, hex_encode, sha256_parts};
 use crate::jepa::{lex_gated_hybrid_scores, LEX_GATED_ALPHA, LEX_GATED_TAU};
+use crate::paginate::{ChunkPosition, PagedSearchResult, MAX_SEARCH_PAGE_SIZE};
 use crate::pointer::{
     ArtifactLifecycle, BirthRole, MountMode, PointerId, PointerRecord, PointerState, SourceRef,
 };
@@ -262,6 +263,154 @@ impl PointerIndex {
         })
     }
 
+    /// Resolves a canonical hex `PointerId` string or `ptr_<16hex>` Band-1 page ID to an indexed `PointerId`.
+    pub fn resolve_pointer_id(&self, pointer_id: &str) -> Option<PointerId> {
+        let s = pointer_id.trim().to_ascii_lowercase();
+        if s.is_empty() {
+            return None;
+        }
+        if s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let mut raw = [0u8; 16];
+            for i in 0..16 {
+                let hi = hex_nibble(s.as_bytes()[2 * i])?;
+                let lo = hex_nibble(s.as_bytes()[2 * i + 1])?;
+                raw[i] = (hi << 4) | lo;
+            }
+            let pid = PointerId(raw);
+            if self.by_id.contains_key(&pid) {
+                return Some(pid);
+            }
+        }
+        self.records
+            .iter()
+            .find(|r| r.pointer_id.to_page_id() == s)
+            .map(|r| r.pointer_id)
+    }
+
+    /// Returns the deterministic ordered live chunk chain sharing `pointer_id`'s logical source identity,
+    /// along with `pointer_id`'s 0-based index within that chain. Returns `None` if missing, stale, or tombstoned.
+    fn live_chunk_chain(&self, id: &PointerId) -> Option<(Vec<PointerId>, usize)> {
+        let target = self.get(id)?;
+        if matches!(target.state, PointerState::Stale { .. } | PointerState::Tombstoned) {
+            return None;
+        }
+        let ordered: Vec<PointerId> = match &target.source {
+            SourceRef::LocalFile {
+                root_id, rel_path, ..
+            } => {
+                let mut items: Vec<(u64, u64, PointerId)> = self
+                    .records
+                    .iter()
+                    .filter(|r| !matches!(r.state, PointerState::Stale { .. } | PointerState::Tombstoned))
+                    .filter_map(|r| match &r.source {
+                        SourceRef::LocalFile {
+                            root_id: rid,
+                            rel_path: rp,
+                            byte_start,
+                            byte_end,
+                            ..
+                        } if rid == root_id && rp == rel_path => {
+                            Some((*byte_start, *byte_end, r.pointer_id))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                items.sort_by_key(|&(s, e, pid)| (s, e, pid));
+                items.into_iter().map(|(_, _, pid)| pid).collect()
+            }
+            SourceRef::GitBlob {
+                root_id,
+                git_sha,
+                rel_path,
+                ..
+            } => {
+                let mut items: Vec<(u64, u64, PointerId)> = self
+                    .records
+                    .iter()
+                    .filter(|r| !matches!(r.state, PointerState::Stale { .. } | PointerState::Tombstoned))
+                    .filter_map(|r| match &r.source {
+                        SourceRef::GitBlob {
+                            root_id: rid,
+                            git_sha: sha,
+                            rel_path: rp,
+                            byte_start,
+                            byte_end,
+                            ..
+                        } if rid == root_id && sha == git_sha && rp == rel_path => {
+                            Some((*byte_start, *byte_end, r.pointer_id))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                items.sort_by_key(|&(s, e, pid)| (s, e, pid));
+                items.into_iter().map(|(_, _, pid)| pid).collect()
+            }
+            SourceRef::StateDbTurn {
+                root_id,
+                db_rel_path,
+                ..
+            } => {
+                let mut items: Vec<(u64, u32, PointerId)> = self
+                    .records
+                    .iter()
+                    .filter(|r| !matches!(r.state, PointerState::Stale { .. } | PointerState::Tombstoned))
+                    .filter_map(|r| match &r.source {
+                        SourceRef::StateDbTurn {
+                            root_id: rid,
+                            db_rel_path: dbp,
+                            turn_id,
+                            lead_in_k,
+                            ..
+                        } if rid == root_id && dbp == db_rel_path => {
+                            Some((*turn_id, *lead_in_k, r.pointer_id))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                items.sort_by_key(|&(t, k, pid)| (t, k, pid));
+                items.into_iter().map(|(_, _, pid)| pid).collect()
+            }
+            SourceRef::EphemeralArtifact { .. } => vec![*id],
+        };
+        let pos = ordered.iter().position(|pid| pid == id)?;
+        Some((ordered, pos))
+    }
+
+    /// Returns deterministic chunk-chain coordinates for a live pointer (`0`-indexed `chunk_index`).
+    pub fn chunk_position(&self, pointer_id: &str) -> Option<ChunkPosition> {
+        let pid = self.resolve_pointer_id(pointer_id)?;
+        self.chunk_position_by_id(&pid)
+    }
+
+    /// Convenience typed variant of `chunk_position`.
+    pub fn chunk_position_by_id(&self, id: &PointerId) -> Option<ChunkPosition> {
+        let (chain, pos) = self.live_chunk_chain(id)?;
+        let total = chain.len();
+        Some(ChunkPosition {
+            chunk_index: pos,
+            total_chunks: total,
+            has_prev: pos > 0,
+            has_next: pos.saturating_add(1) < total,
+        })
+    }
+
+    /// Safely steps `delta` chunks (`+1` / `-1` etc.) along the live logical source chain using
+    /// checked arithmetic. Returns `None` on missing/stale/tombstoned pointers, `delta == 0`, or boundaries.
+    pub fn adjacent_chunk(&self, pointer_id: &str, delta: isize) -> Option<String> {
+        let pid = self.resolve_pointer_id(pointer_id)?;
+        self.adjacent_chunk_by_id(&pid, delta).map(|id| id.to_hex())
+    }
+
+    /// Convenience typed variant of `adjacent_chunk`.
+    pub fn adjacent_chunk_by_id(&self, id: &PointerId, delta: isize) -> Option<PointerId> {
+        if delta == 0 {
+            return None;
+        }
+        let (chain, pos) = self.live_chunk_chain(id)?;
+        let target = pos.checked_add_signed(delta)?;
+        chain.get(target).copied()
+    }
+
     pub fn insert(&mut self, mut record: PointerRecord) -> Result<PointerId> {
         if record.source.expected_sha256() != record.source_sha256 {
             return Err(Error::IntegrityMismatch {
@@ -511,6 +660,65 @@ impl PointerIndex {
         hits
     }
 
+    /// 1-indexed paginated search across all live (non-stale, non-tombstoned) pointers with
+    /// deterministic total ordering, zero duplicate hits across pages, and panic-free bounds checks.
+    pub fn search_paged(
+        &self,
+        query_projector: Option<(&[u16; JEPA_DIM], JepaSourceTag, [u8; 8])>,
+        query_jepa_text: &[u16; JEPA_DIM],
+        query_key_a2: &[(u64, u16)],
+        use_lex_gated: bool,
+        page: usize,
+        page_size: usize,
+    ) -> Result<PagedSearchResult> {
+        if page == 0 {
+            return Err(Error::InvalidArg("search_paged page must be >= 1".into()));
+        }
+        if page_size == 0 || page_size > MAX_SEARCH_PAGE_SIZE {
+            return Err(Error::InvalidArg(format!(
+                "search_paged page_size must be in 1..={MAX_SEARCH_PAGE_SIZE}, got {page_size}"
+            )));
+        }
+        let all_hits = if use_lex_gated {
+            self.search_lex_gated(query_projector, query_jepa_text, query_key_a2, usize::MAX)
+        } else {
+            self.search_hybrid(
+                query_projector,
+                query_jepa_text,
+                query_key_a2,
+                0.35,
+                0.65,
+                usize::MAX,
+            )
+        };
+        let total_hits = all_hits.len();
+        let total_pages = if total_hits == 0 {
+            0
+        } else {
+            total_hits.div_ceil(page_size)
+        };
+        let start_opt = page.saturating_sub(1).checked_mul(page_size);
+        let hits = match start_opt {
+            Some(start) if start < total_hits => {
+                let end = start.saturating_add(page_size).min(total_hits);
+                all_hits
+                    .get(start..end)
+                    .map(|s| s.to_vec())
+                    .unwrap_or_default()
+            }
+            _ => Vec::new(),
+        };
+        let has_more = page < total_pages;
+        Ok(PagedSearchResult {
+            hits,
+            page,
+            page_size,
+            total_hits,
+            total_pages,
+            has_more,
+        })
+    }
+
     /// Serializes the entire index into compact checksummed `ANMP0002` binary bytes
     /// (CRC-32 and SHA-256 authenticate both header prefix `0..28` and payload `64..`).
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
@@ -644,6 +852,15 @@ impl PointerIndex {
     ) -> Result<Self> {
         let (bytes, _hint) = policy.read_all_under_root(root_id, rel_path)?;
         Self::from_bytes(&bytes)
+    }
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 

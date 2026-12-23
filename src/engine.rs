@@ -15,6 +15,9 @@ use crate::gc::{
 use crate::hash::{hex_encode, sha256_bytes};
 use crate::index::{PointerIndex, SearchHit};
 use crate::jepa::{JepaProjector, DETERMINISTIC_PROJECTOR_FP};
+use crate::paginate::{
+    PagedSearchResult, PaginateDecision, PaginatePolicy, PaginateStepOutcome, Paginator, StopReason,
+};
 use crate::pointer::{
     classify_git_cat_file_failure, format_memory_page, resolve_source_live, validate_git_rel_path,
     validate_git_sha, ArtifactLifecycle, BirthRole, MountMode, PointerId, PointerRecord,
@@ -50,6 +53,9 @@ pub struct EngineConfig {
     /// Optional pluggable Good-View JEPA projector weights (`.safetensors` or `ANMJ0001` `.bin`).
     /// `None` uses the zero-training deterministic `W_sig -> 512` projection.
     pub jepa_projector_path: Option<PathBuf>,
+    /// Engine-level pagination policy (default: `PaginatePolicy::Off` so external orchestrators
+    /// never encounter hidden background pagination).
+    pub paginate_policy: PaginatePolicy,
     /// Explicit named logical store roots (e.g. `(ROOT_WORKSPACE, dir)`, `(ROOT_STATE_DB, dir)`, `(ROOT_REPO, dir)`).
     pub logical_roots: Vec<(String, PathBuf)>,
     /// Additional allowed root directories (registered as `workspace` if unset, or `root_<n>`).
@@ -67,6 +73,7 @@ impl EngineConfig {
             index_path: None,
             clippings_dir: None,
             jepa_projector_path: None,
+            paginate_policy: PaginatePolicy::Off,
             logical_roots: Vec::new(),
             allowed_roots: Vec::new(),
         }
@@ -117,6 +124,7 @@ pub struct AnamnesisV2Engine {
     warm: WarmCacheManager,
     policy: RootPolicy,
     ephemeral_policy: EphemeralPolicy,
+    paginate_policy: PaginatePolicy,
     jepa_projector: Option<JepaProjector>,
     fail_next_wsig_projection: AtomicBool,
     index_filename: Option<String>,
@@ -142,6 +150,7 @@ impl AnamnesisV2Engine {
                 cfg.fovea_cfg.ngl
             )));
         }
+        cfg.paginate_policy.validate()?;
         cfg.fovea_cfg.ngl = cfg.n_gpu_layers;
 
         // Fail-fast on corrupt/NaN/FIFO JEPA projector weights before loading the LLM.
@@ -252,6 +261,7 @@ impl AnamnesisV2Engine {
             warm,
             policy,
             ephemeral_policy,
+            paginate_policy: cfg.paginate_policy,
             jepa_projector,
             fail_next_wsig_projection: AtomicBool::new(false),
             index_filename,
@@ -283,6 +293,61 @@ impl AnamnesisV2Engine {
 
     pub fn set_tier_policy(&mut self, tp: TierPolicy) {
         self.warm.set_max_warm_bytes(tp.max_warm_bytes);
+    }
+
+    pub fn paginate_policy(&self) -> PaginatePolicy {
+        self.paginate_policy
+    }
+
+    pub fn set_paginate_policy(&mut self, policy: PaginatePolicy) -> Result<()> {
+        policy.validate()?;
+        self.paginate_policy = policy;
+        Ok(())
+    }
+
+    pub fn create_paginator(&self, initial_candidates: Vec<String>) -> Paginator {
+        Paginator::new(self.paginate_policy, initial_candidates)
+    }
+
+    /// Advances `paginator` by one bounded step and, if `PaginatePolicy::Auto` is active and a
+    /// next unvisited candidate is selected, wakes and mounts it into Band-1 KV cleanly.
+    /// Always returns `PaginateDecision::Stop(StopReason::Disabled)` when `paginate_policy` is `Off`.
+    pub fn paginate_step(
+        &mut self,
+        paginator: &mut Paginator,
+        current_pointer: &str,
+        band1_gaze: f32,
+        seam_or_abstain: bool,
+        mount_mode: MountMode,
+        rope_delta: i32,
+    ) -> Result<PaginateStepOutcome> {
+        if !self.paginate_policy.is_enabled() {
+            let _ = paginator.mark_visited(current_pointer);
+            return Ok(PaginateStepOutcome {
+                decision: PaginateDecision::Stop(StopReason::Disabled),
+                mounted: None,
+            });
+        }
+        let decision = paginator.step(&self.index, current_pointer, band1_gaze, seam_or_abstain);
+        match decision {
+            PaginateDecision::Mount {
+                ref pointer_id, ..
+            } => {
+                let pid = self
+                    .index
+                    .resolve_pointer_id(pointer_id)
+                    .ok_or_else(|| Error::NotFound(pointer_id.clone()))?;
+                let recall = self.recall_and_mount(pid, mount_mode, rope_delta)?;
+                Ok(PaginateStepOutcome {
+                    decision,
+                    mounted: Some(recall),
+                })
+            }
+            PaginateDecision::Stop(_) => Ok(PaginateStepOutcome {
+                decision,
+                mounted: None,
+            }),
+        }
     }
 
     fn project_wsig(&self, wsig: &[f32]) -> Result<([u16; JEPA_DIM], JepaSourceTag, [u8; 8])> {
@@ -1308,6 +1373,49 @@ impl AnamnesisV2Engine {
                 top_k,
             ))
         }
+    }
+
+    /// 1-indexed paginated hybrid retrieval (`page >= 1`, `page_size` in `1..=64`).
+    pub fn search_paged(
+        &mut self,
+        query_text: &str,
+        capture_query_wsig: bool,
+        page: usize,
+        page_size: usize,
+    ) -> Result<PagedSearchResult> {
+        let query_jepa_text = text_to_jepa512_sketch(query_text);
+        let query_key_a2 = extract_key_a2(query_text);
+        let query_jepa_wsig = if capture_query_wsig {
+            self.fovea.stream_reset()?;
+            let _ = self.fovea.stream_begin(query_text)?;
+            let mut gcfg = GenConfig::default();
+            gcfg.max_tokens = 1;
+            gcfg.temperature = 0.0;
+            gcfg.capture_gaze = false;
+            gcfg.capture_wsig = true;
+            gcfg.capture_eplh = false;
+            let res = self.fovea.stream_generate(&gcfg)?;
+            self.fovea.stream_reset()?;
+            if !res.query_wsig.is_empty() {
+                Some(self.project_wsig(&res.query_wsig)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let query_proj_ref = query_jepa_wsig
+            .as_ref()
+            .map(|(vec512, tag, fp)| (vec512, *tag, *fp));
+
+        self.index.search_paged(
+            query_proj_ref,
+            &query_jepa_text,
+            &query_key_a2,
+            self.jepa_projector.is_some(),
+            page,
+            page_size,
+        )
     }
 
     pub fn generate_and_reinforce(

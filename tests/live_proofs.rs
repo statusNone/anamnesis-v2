@@ -15,8 +15,8 @@ use anamnesis_v2::{
     check_coherency, count_open_nvidia_fds, crc32_ieee_parts, extract_key_a2, parse_pinned_clipping,
     resolve_source_live, sha256_bytes, sha256_parts, summarize_latencies_us, text_to_jepa512_sketch,
     AnamnesisV2Engine, ArtifactLifecycle, BirthRole, CoherencyStatus, EngineConfig, EphemeralPolicy,
-    Error, JepaProjector, JepaSourceTag, MountMode, PointerId, PointerIndex, PointerRecord,
-    PointerState, RootPolicy, SourceRef, StateDb, TierPolicy, WakeupTier,
+    Error, JepaProjector, JepaSourceTag, MountMode, PaginatePolicy, PointerId, PointerIndex,
+    PointerRecord, PointerState, RootPolicy, SourceRef, StateDb, TierPolicy, WakeupTier,
     DETERMINISTIC_PROJECTOR_FP, JEPA_DIM, ROOT_CLIPPINGS, ROOT_EPHEMERAL, ROOT_INDEX, ROOT_REPO,
     ROOT_STATE_DB, ROOT_WORKSPACE,
 };
@@ -115,6 +115,7 @@ fn make_engine_cfg(
         index_path,
         clippings_dir,
         jepa_projector_path: None,
+        paginate_policy: PaginatePolicy::Off,
         logical_roots,
         allowed_roots: Vec::new(),
     }
@@ -1621,6 +1622,7 @@ fn integration_pointer_first_direct_tier0_tier2_zero_ckvp() -> Result<(), Box<dy
         index_path: None,
         clippings_dir: None,
         jepa_projector_path: None,
+        paginate_policy: PaginatePolicy::Off,
         logical_roots: vec![(ROOT_WORKSPACE.into(), ws)],
         allowed_roots: Vec::new(),
     })?;

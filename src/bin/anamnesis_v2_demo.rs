@@ -8,9 +8,9 @@ use anamnesis_v2::{
     check_coherency, count_open_nvidia_fds, extract_key_a2, hex_encode, parse_pinned_clipping,
     resolve_source_live, sha256_bytes, summarize_latencies_us, text_to_jepa512_sketch,
     AnamnesisV2Engine, ArtifactLifecycle, BirthRole, CoherencyStatus, EngineConfig, EphemeralPolicy,
-    Error, MountMode, PointerId, PointerIndex, PointerRecord, PointerState, RootPolicy, SourceRef,
-    StateDb, TierPolicy, WakeupTier, DETERMINISTIC_PROJECTOR_FP, ROOT_CLIPPINGS, ROOT_EPHEMERAL,
-    ROOT_INDEX, ROOT_REPO, ROOT_STATE_DB, ROOT_WORKSPACE,
+    Error, MountMode, PaginatePolicy, PointerId, PointerIndex, PointerRecord, PointerState,
+    RootPolicy, SourceRef, StateDb, TierPolicy, WakeupTier, DETERMINISTIC_PROJECTOR_FP,
+    ROOT_CLIPPINGS, ROOT_EPHEMERAL, ROOT_INDEX, ROOT_REPO, ROOT_STATE_DB, ROOT_WORKSPACE,
 };
 use fovea_kv::{Config as FoveaConfig, GenConfig, PageMode, FOVEA_KV_ABI_VERSION};
 use std::env;
@@ -602,6 +602,7 @@ fn run_proof2_for_model(
         index_path: Some(idx_dir.join("index.anmp")),
         clippings_dir: None,
         jepa_projector_path: None,
+        paginate_policy: PaginatePolicy::Off,
         logical_roots: vec![
             (ROOT_WORKSPACE.to_string(), ws_dir.clone()),
             (ROOT_STATE_DB.to_string(), db_dir.clone()),
@@ -895,6 +896,7 @@ fn run_proof3(artifacts_dir: &Path, model_4b: &Path) -> std::result::Result<(), 
         index_path: None,
         clippings_dir: None,
         jepa_projector_path: None,
+        paginate_policy: PaginatePolicy::Off,
         logical_roots: vec![(ROOT_WORKSPACE.to_string(), ws_dir.clone())],
         allowed_roots: Vec::new(),
     })
@@ -1169,6 +1171,7 @@ fn run_proof4(artifacts_dir: &Path, model_06b: &Path) -> std::result::Result<(),
         index_path: Some(idx_dir.join("index.anmp")),
         clippings_dir: Some(clip_dir.clone()),
         jepa_projector_path: None,
+        paginate_policy: PaginatePolicy::Off,
         logical_roots: vec![(ROOT_WORKSPACE.to_string(), ws_dir.clone())],
         allowed_roots: Vec::new(),
     })

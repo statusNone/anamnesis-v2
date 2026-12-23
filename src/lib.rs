@@ -8,6 +8,7 @@ pub mod gc;
 pub mod hash;
 pub mod index;
 pub mod jepa;
+pub mod paginate;
 pub mod pointer;
 pub mod posix_io;
 pub mod semantic;
@@ -20,6 +21,7 @@ pub use coherency::{check_coherency, summarize_latencies_us, CoherencyStatus, La
 pub use engine::{
     AnamnesisV2Engine, EngineConfig, GazeReinforcement, RecallOutcome, RefreshResult, WakeupTier,
 };
+pub type AnamnesisEngine = AnamnesisV2Engine;
 pub use error::{Error, Result};
 pub use gc::{
     gc_sweep, promote_to_pinned_clipping, prune_unreferenced_clippings, tombstone_pointer,
@@ -33,6 +35,11 @@ pub use index::{PointerIndex, SearchHit, ANMP_HEADER_BYTES, ANMP_MAGIC, ANMP_VER
 pub use jepa::{
     lex_gated_hybrid_scores, JepaProjector, ANMJ_DTYPE_BF16, ANMJ_DTYPE_F32, ANMJ_HEADER_BYTES,
     ANMJ_MAGIC, ANMJ_VERSION, DETERMINISTIC_PROJECTOR_FP, LEX_GATED_ALPHA, LEX_GATED_TAU,
+};
+pub use paginate::{
+    ChunkPosition, PagedSearchResult, PaginateDecision, PaginatePolicy, PaginateStepKind,
+    PaginateStepOutcome, Paginator, StopReason, DEFAULT_COLD_GAZE_THRESHOLD,
+    DEFAULT_MAX_PAGINATE_HOPS, HARD_MAX_PAGINATE_HOPS, MAX_SEARCH_PAGE_SIZE,
 };
 pub use pointer::{
     encode_pinned_clipping_blob, format_memory_page, parse_pinned_clipping, resolve_source_live,

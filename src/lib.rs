@@ -11,6 +11,7 @@ pub mod jepa;
 pub mod paginate;
 pub mod pointer;
 pub mod posix_io;
+pub mod query;
 pub mod semantic;
 pub mod sqlite_store;
 pub mod tiers;
@@ -37,8 +38,8 @@ pub use jepa::{
     ANMJ_MAGIC, ANMJ_VERSION, DETERMINISTIC_PROJECTOR_FP, LEX_GATED_ALPHA, LEX_GATED_TAU,
 };
 pub use paginate::{
-    ChunkPosition, PagedSearchResult, PaginateDecision, PaginatePolicy, PaginateStepKind,
-    PaginateStepOutcome, Paginator, StopReason, DEFAULT_COLD_GAZE_THRESHOLD,
+    is_abstention_response, ChunkPosition, PagedSearchResult, PaginateDecision, PaginatePolicy,
+    PaginateStepKind, PaginateStepOutcome, Paginator, StopReason, DEFAULT_COLD_GAZE_THRESHOLD,
     DEFAULT_MAX_PAGINATE_HOPS, HARD_MAX_PAGINATE_HOPS, MAX_SEARCH_PAGE_SIZE,
 };
 pub use pointer::{
@@ -51,6 +52,7 @@ pub use posix_io::{
     validate_rel_path, RootPolicy, StatHint, ROOT_CLIPPINGS, ROOT_EPHEMERAL, ROOT_INDEX, ROOT_REPO,
     ROOT_STATE_DB, ROOT_WARM_CACHE, ROOT_WORKSPACE,
 };
+pub use query::split_compound_query;
 pub use semantic::{
     extract_key_a2, hash_term_64, jepa512_cosine, key_a2_similarity, project_wsig_to_jepa512,
     text_to_jepa512_sketch, JepaSourceTag, JEPA_DIM, KEY_A2_MAX_TERMS,

@@ -2395,3 +2395,85 @@ fn integration_anmp_header_flags_and_tamper_rejected() -> Result<(), Box<dyn std
     assert_eq!(count_open_nvidia_fds(), 0);
     Ok(())
 }
+
+#[test]
+fn integration_dense_compound_recall() -> Result<(), Box<dyn std::error::Error>> {
+    let Some(path) = std::env::var_os("ANAMNESIS_TEST_DENSE_JEPA_V2_PATH") else {
+        return Ok(());
+    };
+    if !model_4b().is_file() {
+        return Ok(());
+    }
+    let tmp = TmpGuard::new("dense_recall");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws)?;
+    let a = "Kovrin orchard gardener";
+    let b = "Emma village Highbury";
+    fs::write(ws.join("a.txt"), a)?;
+    fs::write(ws.join("b.txt"), b)?;
+    let mut cfg = make_engine_cfg(
+        make_fovea_4b_cfg(),
+        tmp.path().join("warm"),
+        0,
+        None,
+        None,
+        vec![(ROOT_WORKSPACE.into(), ws)],
+    );
+    cfg.jepa_projector_path = Some(path.into());
+    cfg.paginate_policy = PaginatePolicy::auto_default();
+    let mut eng = AnamnesisV2Engine::open(cfg)?;
+    eng.set_sinks_text("Anchor.\n")?;
+    let first =
+        eng.ingest_local_file_rel(ROOT_WORKSPACE, "a.txt", None, BirthRole::External, true)?;
+    let second =
+        eng.ingest_local_file_rel(ROOT_WORKSPACE, "b.txt", None, BirthRole::External, true)?;
+    let fp = eng.jepa_projector().unwrap().fingerprint();
+    for id in [first, second] {
+        assert_eq!(eng.index().get(&id).unwrap().projector_fp, fp);
+    }
+    let original = eng.hybrid_retrieve(a, false, 2)?;
+    let single = eng.search_decomposed(a, false, 2)?;
+    let supplied = eng.search_hybrid_decomposed(&[(a, None)], 2)?;
+    for hits in [single, supplied] {
+        assert_eq!(hits.len(), 2);
+        for (old, new) in original.iter().zip(hits) {
+            assert_eq!(old.pointer_id, new.pointer_id);
+            assert_eq!(old.hybrid_score, new.hybrid_score);
+        }
+    }
+    let query = format!("Across two books in the library: (1) {a}? (2) {b}?");
+    let hits = eng.search_decomposed(&query, true, 2)?;
+    assert_eq!([hits[0].pointer_id, hits[1].pointer_id], [first, second]);
+    assert!(hits.iter().all(|h| h.dense_space_matched));
+    for (text, hit) in [(a, &hits[0]), (b, &hits[1])] {
+        let separate = eng.hybrid_retrieve(&format!("{text}?"), true, 1)?;
+        assert_eq!(hit.pointer_id, separate[0].pointer_id);
+        assert!((hit.semantic_score - separate[0].semantic_score).abs() < 1e-5);
+    }
+    let mounted = eng.recall_decomposed(&query, true, 2, MountMode::Sharp, 0)?;
+    assert_eq!(
+        [mounted[0].pointer_id, mounted[1].pointer_id],
+        [first, second]
+    );
+    for id in [first, second] {
+        assert!(matches!(
+            eng.index().get(&id).unwrap().state,
+            PointerState::HotKv {
+                mode: MountMode::Sharp,
+                ..
+            }
+        ));
+    }
+    let mut pag = eng.create_paginator(vec![second.to_hex()]);
+    let step = eng.paginate_step_for_response(
+        &mut pag,
+        &first.to_hex(),
+        0.95,
+        "The provided text does not explicitly name the gardener.",
+        MountMode::Sharp,
+        0,
+    )?;
+    assert_eq!(step.mounted.unwrap().pointer_id, second);
+    assert_eq!(count_open_nvidia_fds(), 0);
+    Ok(())
+}

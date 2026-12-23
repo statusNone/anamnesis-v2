@@ -13,7 +13,7 @@ use crate::gc::{
     TombstoneEffect,
 };
 use crate::hash::{hex_encode, sha256_bytes};
-use crate::index::{PointerIndex, SearchHit};
+use crate::index::{project_signature, rank_parts, PointerIndex, Projection, SearchHit};
 use crate::jepa::{JepaProjector, DETERMINISTIC_PROJECTOR_FP};
 use crate::paginate::{
     PagedSearchResult, PaginateDecision, PaginatePolicy, PaginateStepOutcome, Paginator, StopReason,
@@ -27,9 +27,7 @@ use crate::posix_io::{
     count_open_nvidia_fds, normalize_rel_path, path_to_strict_utf8, validate_bare_filename,
     RootPolicy, ROOT_CLIPPINGS, ROOT_INDEX, ROOT_WARM_CACHE, ROOT_WORKSPACE,
 };
-use crate::semantic::{
-    extract_key_a2, project_wsig_to_jepa512, text_to_jepa512_sketch, JepaSourceTag, JEPA_DIM,
-};
+use crate::semantic::{extract_key_a2, text_to_jepa512_sketch, JepaSourceTag};
 use crate::tiers::{TierAccounting, TierPolicy, WarmCacheManager};
 use fovea_kv::{Config as FoveaConfig, FoveaKv, GenConfig, GenResult, ModelInfo, PageMeta};
 use std::collections::HashSet;
@@ -309,6 +307,26 @@ impl AnamnesisV2Engine {
         Paginator::new(self.paginate_policy, initial_candidates)
     }
 
+    /// Step standalone pagination using the model's answer as the abstention signal.
+    pub fn paginate_step_for_response(
+        &mut self,
+        paginator: &mut Paginator,
+        current_pointer: &str,
+        band1_gaze: f32,
+        response: &str,
+        mount_mode: MountMode,
+        rope_delta: i32,
+    ) -> Result<PaginateStepOutcome> {
+        self.paginate_step(
+            paginator,
+            current_pointer,
+            band1_gaze,
+            crate::paginate::is_abstention_response(response),
+            mount_mode,
+            rope_delta,
+        )
+    }
+
     /// Advances `paginator` by one bounded step and, if `PaginatePolicy::Auto` is active and a
     /// next unvisited candidate is selected, wakes and mounts it into Band-1 KV cleanly.
     /// Always returns `PaginateDecision::Stop(StopReason::Disabled)` when `paginate_policy` is `Off`.
@@ -350,24 +368,13 @@ impl AnamnesisV2Engine {
         }
     }
 
-    fn project_wsig(&self, wsig: &[f32]) -> Result<([u16; JEPA_DIM], JepaSourceTag, [u8; 8])> {
+    fn project_wsig(&self, wsig: &[f32]) -> Result<Projection> {
         if self.fail_next_wsig_projection.swap(false, Ordering::SeqCst) {
             return Err(Error::CorruptFormat(
                 "injected W_sig projection failure".into(),
             ));
         }
-        match &self.jepa_projector {
-            Some(jepa) => Ok((
-                jepa.project_to_f16(wsig)?,
-                JepaSourceTag::GoodViewJepa512,
-                jepa.fingerprint(),
-            )),
-            None => Ok((
-                project_wsig_to_jepa512(wsig),
-                JepaSourceTag::WsigProjected512,
-                DETERMINISTIC_PROJECTOR_FP,
-            )),
-        }
+        project_signature(wsig, self.jepa_projector.as_ref())
     }
 
     pub fn fovea(&self) -> &FoveaKv {
@@ -1325,54 +1332,82 @@ impl AnamnesisV2Engine {
         }))
     }
 
+    fn capture_projection(&mut self, text: &str, capture: bool) -> Result<Option<Projection>> {
+        if !capture {
+            return Ok(None);
+        }
+        self.fovea.stream_reset()?;
+        self.fovea.stream_begin(text)?;
+        let mut gcfg = GenConfig::default();
+        gcfg.max_tokens = 1;
+        gcfg.temperature = 0.0;
+        gcfg.capture_gaze = false;
+        gcfg.capture_wsig = true;
+        gcfg.capture_eplh = false;
+        let res = self.fovea.stream_generate(&gcfg)?;
+        self.fovea.stream_reset()?;
+        if res.query_wsig.is_empty() {
+            Ok(None)
+        } else {
+            self.project_wsig(&res.query_wsig).map(Some)
+        }
+    }
+
     pub fn hybrid_retrieve(
         &mut self,
         query_text: &str,
         capture_query_wsig: bool,
         top_k: usize,
     ) -> Result<Vec<SearchHit>> {
-        let query_jepa_text = text_to_jepa512_sketch(query_text);
-        let query_key_a2 = extract_key_a2(query_text);
-        let query_jepa_wsig = if capture_query_wsig {
-            self.fovea.stream_reset()?;
-            let _ = self.fovea.stream_begin(query_text)?;
-            let mut gcfg = GenConfig::default();
-            gcfg.max_tokens = 1;
-            gcfg.temperature = 0.0;
-            gcfg.capture_gaze = false;
-            gcfg.capture_wsig = true;
-            gcfg.capture_eplh = false;
-            let res = self.fovea.stream_generate(&gcfg)?;
-            self.fovea.stream_reset()?;
-            if !res.query_wsig.is_empty() {
-                Some(self.project_wsig(&res.query_wsig)?)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let query_proj_ref = query_jepa_wsig
-            .as_ref()
-            .map(|(vec512, tag, fp)| (vec512, *tag, *fp));
+        let projection = self.capture_projection(query_text, capture_query_wsig)?;
+        Ok(self.index.search_projected(
+            query_text,
+            projection.as_ref(),
+            self.jepa_projector.is_some(),
+            top_k,
+        ))
+    }
 
-        if self.jepa_projector.is_some() {
-            Ok(self.index.search_lex_gated(
-                query_proj_ref,
-                &query_jepa_text,
-                &query_key_a2,
-                top_k,
-            ))
-        } else {
-            Ok(self.index.search_hybrid(
-                query_proj_ref,
-                &query_jepa_text,
-                &query_key_a2,
-                0.35,
-                0.65,
-                top_k,
-            ))
-        }
+    /// Automatically split compound prompts. Each part gets its own query
+    /// signature when capture is enabled. Single queries follow hybrid_retrieve.
+    pub fn search_decomposed(
+        &mut self,
+        query_text: &str,
+        capture_query_wsig: bool,
+        top_k: usize,
+    ) -> Result<Vec<SearchHit>> {
+        let Some(parts) = crate::query::compound_parts(query_text) else {
+            return self.hybrid_retrieve(query_text, capture_query_wsig, top_k);
+        };
+        rank_parts(&parts, top_k, |part| {
+            self.hybrid_retrieve(part, capture_query_wsig, top_k)
+        })
+    }
+
+    /// Search with caller-supplied per-part signatures, without running the model.
+    pub fn search_hybrid_decomposed(
+        &self,
+        sub_queries: &[(&str, Option<&[f32]>)],
+        top_k: usize,
+    ) -> Result<Vec<SearchHit>> {
+        self.index
+            .search_decomposed(sub_queries, self.jepa_projector.as_ref(), top_k)
+    }
+
+    /// Search and mount in interleaved order. As with successive recall_and_mount
+    /// calls, a later error leaves any earlier successful mounts in place.
+    pub fn recall_decomposed(
+        &mut self,
+        query_text: &str,
+        capture_query_wsig: bool,
+        top_k: usize,
+        mode: MountMode,
+        rope_delta: i32,
+    ) -> Result<Vec<RecallOutcome>> {
+        self.search_decomposed(query_text, capture_query_wsig, top_k)?
+            .into_iter()
+            .map(|hit| self.recall_and_mount(hit.pointer_id, mode, rope_delta))
+            .collect()
     }
 
     /// 1-indexed paginated hybrid retrieval (`page >= 1`, `page_size` in `1..=64`).
@@ -1385,25 +1420,7 @@ impl AnamnesisV2Engine {
     ) -> Result<PagedSearchResult> {
         let query_jepa_text = text_to_jepa512_sketch(query_text);
         let query_key_a2 = extract_key_a2(query_text);
-        let query_jepa_wsig = if capture_query_wsig {
-            self.fovea.stream_reset()?;
-            let _ = self.fovea.stream_begin(query_text)?;
-            let mut gcfg = GenConfig::default();
-            gcfg.max_tokens = 1;
-            gcfg.temperature = 0.0;
-            gcfg.capture_gaze = false;
-            gcfg.capture_wsig = true;
-            gcfg.capture_eplh = false;
-            let res = self.fovea.stream_generate(&gcfg)?;
-            self.fovea.stream_reset()?;
-            if !res.query_wsig.is_empty() {
-                Some(self.project_wsig(&res.query_wsig)?)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let query_jepa_wsig = self.capture_projection(query_text, capture_query_wsig)?;
         let query_proj_ref = query_jepa_wsig
             .as_ref()
             .map(|(vec512, tag, fp)| (vec512, *tag, *fp));

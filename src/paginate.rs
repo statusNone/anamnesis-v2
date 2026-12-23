@@ -15,6 +15,64 @@ pub const HARD_MAX_PAGINATE_HOPS: usize = 16;
 pub const DEFAULT_COLD_GAZE_THRESHOLD: f32 = 0.08;
 pub const MAX_SEARCH_PAGE_SIZE: usize = 64;
 
+/// Detect explicit admissions of missing evidence using whole words, including
+/// common contractions. A bare "unknown" is a sentinel, while e.g. a book
+/// entitled "The Unknown Soldier" is a substantive answer.
+pub fn is_abstention_response(text: &str) -> bool {
+    let answer = text
+        .rsplit_once("</think>")
+        .map_or(text, |(_, answer)| answer);
+    let normalized = answer.to_ascii_lowercase().replace('’', "'");
+    let words: Vec<_> = normalized
+        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .map(|word| word.trim_matches('\''))
+        .filter(|word| !word.is_empty())
+        .collect();
+    if matches!(
+        words.as_slice(),
+        ["unknown"] | ["unknown", "from" | "based" | "the" | "because", ..]
+    ) {
+        return true;
+    }
+    for i in 0..words.len() {
+        let tail = &words[i..];
+        match tail {
+            ["is" | "are" | "remains" | "answer", "unknown", ..] => return true,
+            ["not", "mentioned" | "found" | "provided" | "stated" | "specified" | "included"
+            | "available", ..]
+            | ["cannot" | "can't", "determine" | "find", ..]
+            | ["unable", "to", "find" | "determine", ..]
+            | ["no", "record" | "information", ..]
+            | ["no", "mention", "of", ..]
+            | ["i", "don't", "know", ..]
+            | ["i", "do", "not", "know", ..] => return true,
+            ["not", "explicitly", ..] if i == 0 || !matches!(words[i - 1], "does" | "do") => {
+                return true
+            }
+            _ => {}
+        }
+        let rest = match tail {
+            ["does" | "do", "not", rest @ ..] | ["doesn't" | "don't", rest @ ..] => rest,
+            _ => continue,
+        };
+        let mut verbs = rest.iter().copied();
+        for _ in 0..=2 {
+            match verbs.next() {
+                Some("explicitly" | "clearly" | "directly" | "specifically" | "actually") => {
+                    continue
+                }
+                Some(
+                    "mention" | "name" | "state" | "specify" | "identify" | "indicate" | "provide"
+                    | "contain" | "include" | "answer" | "say" | "describe" | "give" | "record"
+                    | "appear",
+                ) => return true,
+                _ => break,
+            }
+        }
+    }
+    false
+}
+
 /// Engine-level pagination policy configured on `EngineConfig`.
 /// Defaults to `PaginatePolicy::Off` so external orchestrators (such as `fovea-os`) own
 /// pagination exclusively without hidden background hops.
@@ -358,6 +416,22 @@ impl Paginator {
         self.visited.insert(key);
         self.hops_used = self.hops_used.saturating_add(1);
         Ok(())
+    }
+
+    /// Apply the same bounded transition using the generated answer as evidence.
+    pub fn step_for_response(
+        &mut self,
+        index: &PointerIndex,
+        current_pointer: &str,
+        band1_gaze: f32,
+        response: &str,
+    ) -> PaginateDecision {
+        self.step(
+            index,
+            current_pointer,
+            band1_gaze,
+            is_abstention_response(response),
+        )
     }
 
     /// Evaluates the next pagination transition with strict loop-proof circuit breakers:

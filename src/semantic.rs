@@ -49,7 +49,7 @@ pub fn hash_term_64(term: &str) -> u64 {
     splitmix64(h)
 }
 
-fn is_stopword(w: &str) -> bool {
+pub(crate) fn is_stopword(w: &str) -> bool {
     matches!(
         w,
         "a" | "an"

@@ -52,8 +52,11 @@ export FOVEA_KV_LIB_DIR=/path/to/fovea-kv/build
 export LD_LIBRARY_PATH="${FOVEA_KV_LIB_DIR}:${LD_LIBRARY_PATH:-}"
 export ANAMNESIS_TEST_MODEL_06B=/path/to/Qwen3-0.6B-Q8_0.gguf
 export ANAMNESIS_TEST_MODEL_4B=/path/to/Qwen3-4B-Instruct-2507-Q6_K.gguf
-# Optional: enable live Good-View JEPA weight parity & conceptual retrieval test
+# Optional legacy projector parity and conceptual retrieval
 # export ANAMNESIS_TEST_JEPA_PATH=/path/to/jepa_wsig_domain_balanced.safetensors
+# Optional compact Dense JEPA v2 CPU parity and 4B recall
+# export ANAMNESIS_TEST_DENSE_JEPA_V2_PATH=/path/to/dense_jepa_v2.safetensors
+# export ANAMNESIS_TEST_PARITY_NPZ=/path/to/rust_parity_vectors_100.npz
 
 CUDA_VISIBLE_DEVICES="" RUSTFLAGS="-D warnings" \
   cargo test --offline -- --test-threads=1
@@ -78,10 +81,40 @@ cfg.tier_policy = TierPolicy::pointer_first_direct(); // max_warm_bytes = 0
 let engine = AnamnesisV2Engine::open(cfg)?;
 ```
 
-## Optional Good-View JEPA Projector
+## Retrieval and optional projectors (v1.2.0)
 
-- **Default (`jepa_projector_path: None`):** Uses a zero-training deterministic sparse Johnson-Lindenstrauss projection of `fovea-kv` `W_sig` into `512`-dim IEEE-754 FP16 (`1,024 B/entry`) paired with hashed lexical **Key A2** (`<= 32` term hashes).
-- **Optional Good-View JEPA (`jepa_projector_path: Some(path)`):** Loads a trained `W_sig -> D=512` projector (`RMSNorm -> Linear + tanh(resid_scale) * MLP(GELU) -> L2Norm`) in either sealed `ANMJ0001` binary (header+payload IEEE CRC-32) or `.safetensors` format (strict JSON validation + exact non-overlapping contiguous tensor coverage) via `O_RDONLY | O_NONBLOCK | O_CLOEXEC` + `fstat S_ISREG` + bounded read + finite and non-degenerate weight validation. Every persisted record stores an 8-byte `projector_fp` fingerprint so enabling, disabling, or replacing a projector across reopen never mixes incompatible dense embedding spaces (incompatible records fall back cleanly to lexical Key A2). When loaded, `hybrid_retrieve` automatically switches to **Lex-Gated hybrid fusion (`tau = 0.16`, `alpha = 0.55`)** with Key A2 — preserving high-confidence lexical entity hits while lifting entity-free conceptual paraphrases.
+With `EngineConfig::jepa_projector_path = None`, retrieval uses the raw layer-23 `W_sig` through the existing deterministic sparse projection to 512 FP16 values. Document centering and CSLS reduce hub bias, and Key A2 supplies lexical evidence. This default needs no trained weights.
+
+Set `jepa_projector_path` to a regular file to enable a trained projector. `JepaProjector::load_from_path` automatically recognizes the following formats.
+
+| Checkpoint | Computation | Stored eight-byte fingerprint |
+| --- | --- | --- |
+| Compact Dense JEPA v2 (`dense_swiglu_v2`, FP32 safetensors, 7.77 MiB) | LayerNorm over 2560 inputs, 128-wide SwiGLU plus linear skip, LayerNorm and L2 normalization over 512 outputs | First eight bytes of SHA-256 over the exact file |
+| Good-View MLP (`ANMJ0001` or five-tensor safetensors) | RMSNorm, linear skip plus scaled GELU MLP, L2 normalization | Existing canonical architecture and weight fingerprint |
+
+The loader rejects leaf symlinks, non-regular files, invalid shapes, non-finite weights and degenerate outputs. Safetensors must have unique keys and cover the payload exactly, without gaps or overlaps. Only the MLP supports `to_anmj_bytes`. Both trained paths apply lexical gating (`tau = 0.18`, `alpha = 0.80`). Mismatched projection spaces fall back to Key A2.
+
+With both dense fixture variables set, run `CUDA_VISIBLE_DEVICES="" RUSTFLAGS="-D warnings" cargo test --offline --release --test dense_jepa live_dense_parity -- --nocapture` for timing and parity. The uncompressed NPZ should contain row-major FP32 `x_in` (100 × 2560) and `y_dense` (100 × 512) arrays. The test checks maximum absolute error ≤ 1e-5 and minimum cosine ≥ 0.999999.
+
+## Compound questions and abstention
+
+`split_compound_query` recognizes numbered lists, multiple question marks ending separate questions, and semicolon clauses with distinct content and at least 20 characters each. It returns up to four parts. Ordinary questions return a single trimmed string.
+
+```rust
+use anamnesis_v2::{is_abstention_response, split_compound_query, MountMode};
+
+let prompt = "Across two books in the library: (1) Who is Kovrin? (2) Where does Emma live?";
+assert_eq!(split_compound_query(prompt), ["Who is Kovrin?", "Where does Emma live?"]);
+let hits = engine.search_decomposed(prompt, true, 2)?;
+let mounted = engine.recall_decomposed(prompt, true, 2, MountMode::Sharp, 0)?;
+assert!(is_abstention_response("The provided text does not explicitly name the author."));
+```
+
+Use `search_decomposed` to inspect results or `recall_decomposed` to search and mount them. Passing `true` captures a separate signature for each part. A single query goes directly to `hybrid_retrieve`. Compound results alternate by rank and retain the first occurrence of each canonical `PointerId`. When two parts have distinct top hits, both appear in the first two results. The merge does not enforce a source quota.
+
+For precomputed signatures, pass `&[(&str, Option<&[f32]>)]` to `engine.search_hybrid_decomposed(parts, top_k)` or `index.search_decomposed(parts, projector, top_k)`. An empty slice returns no hits. A missing signature uses the text sketch and lexical evidence where applicable.
+
+`is_abstention_response` checks the final answer for whole-word phrases such as “not mentioned” and “doesn’t explicitly identify”. Standalone callers can pass the response directly to `Paginator::step_for_response` or `AnamnesisV2Engine::paginate_step_for_response`. The original boolean methods remain available for explicit seam signals, and the default pagination policy stays off.
 
 ## EphemeralArtifact Trial & PinnedClipping Lifecycle
 

@@ -682,3 +682,80 @@ fn integration_live_cpu_paginate_auto_cold_tier2_seam_recovery() -> Result<(), B
 
     Ok(())
 }
+
+#[test]
+fn decomposed_ranking_interleaves_canonical_pointers_and_preserves_single_scores() {
+    use anamnesis_v2::project_wsig_to_jepa512;
+    let mut idx = PointerIndex::new();
+    let mut ids = Vec::new();
+    let a = [1.0, 0.0];
+    let b = [0.0, 1.0];
+    for (i, (book, text, sig)) in [
+        ("a", "Kovrin orchard", a),
+        ("a", "Kovrin", a),
+        ("b", "Emma village", b),
+        ("b", "Emma", b),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let source = SourceRef::LocalFile {
+            root_id: ROOT_WORKSPACE.into(),
+            rel_path: format!("{book}.txt"),
+            byte_start: i as u64 * 50,
+            byte_end: (i as u64 + 1) * 50,
+            expected_sha256: sha256_bytes(text.as_bytes()),
+        };
+        let mut rec = make_record(source, text, PointerState::ColdDormant);
+        rec.jepa_source_tag = JepaSourceTag::WsigProjected512;
+        rec.jepa_512 = project_wsig_to_jepa512(&sig);
+        ids.push(idx.insert(rec).unwrap());
+    }
+    let q1 = ("Kovrin orchard", Some(a.as_slice()));
+    let q2 = ("Emma village", Some(b.as_slice()));
+    let single = idx.search_hybrid(
+        Some((
+            &project_wsig_to_jepa512(&a),
+            JepaSourceTag::WsigProjected512,
+            DETERMINISTIC_PROJECTOR_FP,
+        )),
+        &text_to_jepa512_sketch(q1.0),
+        &extract_key_a2(q1.0),
+        0.35,
+        0.65,
+        4,
+    );
+    assert_eq!(
+        [single[0].pointer_id, single[1].pointer_id],
+        [ids[0], ids[1]]
+    );
+    let one = idx.search_decomposed(&[q1], None, 4).unwrap();
+    assert_eq!(one.len(), single.len());
+    for (before, after) in single.iter().zip(one) {
+        assert_eq!(before.pointer_id, after.pointer_id);
+        assert_eq!(before.semantic_score, after.semantic_score);
+        assert_eq!(before.key_a2_score, after.key_a2_score);
+        assert_eq!(before.hybrid_score, after.hybrid_score);
+        assert_eq!(before.dense_space_matched, after.dense_space_matched);
+    }
+    for k in [0, 1, 2, 4, usize::MAX] {
+        let hits = idx.search_decomposed(&[q1, q2, q1], None, k).unwrap();
+        let order: Vec<_> = hits.iter().map(|h| h.pointer_id).collect();
+        assert_eq!(order, [ids[0], ids[2], ids[1], ids[3]][..k.min(4)]);
+    }
+    assert!(idx.search_decomposed(&[], None, 10).unwrap().is_empty());
+    assert!(idx.search_decomposed(&[q1; 5], None, 10).is_err());
+    let mut paginator = Paginator::new(PaginatePolicy::auto_default(), vec![ids[2].to_hex()]);
+    assert!(matches!(
+        paginator.step_for_response(
+            &idx,
+            &ids[0].to_hex(),
+            0.9,
+            "The text does not explicitly name him."
+        ),
+        PaginateDecision::Mount {
+            kind: PaginateStepKind::AdjacentNext,
+            ..
+        }
+    ));
+}

@@ -5,7 +5,10 @@
 
 use crate::error::{Error, Result};
 use crate::hash::{crc32_ieee_parts, f16_to_f32, hex_encode, sha256_parts};
-use crate::jepa::{lex_gated_hybrid_scores, LEX_GATED_ALPHA, LEX_GATED_TAU};
+use crate::jepa::{
+    lex_gated_hybrid_scores, JepaProjector, DETERMINISTIC_PROJECTOR_FP, LEX_GATED_ALPHA,
+    LEX_GATED_TAU,
+};
 use crate::paginate::{ChunkPosition, PagedSearchResult, MAX_SEARCH_PAGE_SIZE};
 use crate::pointer::{
     ArtifactLifecycle, BirthRole, MountMode, PointerId, PointerRecord, PointerState, SourceRef,
@@ -14,9 +17,10 @@ use crate::posix_io::{
     normalize_rel_path, validate_bare_filename, RootPolicy, StatHint,
 };
 use crate::semantic::{
-    jepa512_cosine, key_a2_similarity, JepaSourceTag, JEPA_DIM, KEY_A2_MAX_TERMS,
+    extract_key_a2, jepa512_cosine, key_a2_similarity, project_wsig_to_jepa512,
+    text_to_jepa512_sketch, JepaSourceTag, JEPA_DIM, KEY_A2_MAX_TERMS,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 pub const ANMP_MAGIC: &[u8; 8] = b"ANMP0002";
@@ -214,6 +218,62 @@ impl Clone for PointerIndex {
             debias_cache: Mutex::new(None),
         }
     }
+}
+
+pub(crate) type Projection = ([u16; JEPA_DIM], JepaSourceTag, [u8; 8]);
+
+pub(crate) fn project_signature(
+    wsig: &[f32],
+    projector: Option<&JepaProjector>,
+) -> Result<Projection> {
+    match projector {
+        Some(jepa) => Ok((
+            jepa.project_to_f16(wsig)?,
+            JepaSourceTag::GoodViewJepa512,
+            jepa.fingerprint(),
+        )),
+        None => Ok((
+            project_wsig_to_jepa512(wsig),
+            JepaSourceTag::WsigProjected512,
+            DETERMINISTIC_PROJECTOR_FP,
+        )),
+    }
+}
+
+// Preserve each ranking's order and original scores. A duplicate consumes its
+// rank, so a lower-ranked hit cannot jump ahead of another list's top hit.
+pub(crate) fn rank_parts<T>(
+    parts: &[T],
+    top_k: usize,
+    mut search: impl FnMut(&T) -> Result<Vec<SearchHit>>,
+) -> Result<Vec<SearchHit>> {
+    match parts {
+        [] => return Ok(Vec::new()),
+        [one] => return search(one),
+        _ if parts.len() > crate::query::MAX_PARTS => {
+            return Err(Error::InvalidArg(
+                "expected at most four sub-queries".into(),
+            ));
+        }
+        _ if top_k == 0 => return Ok(Vec::new()),
+        _ => {}
+    }
+    let rankings: Vec<_> = parts.iter().map(search).collect::<Result<_>>()?;
+    let mut seen = HashSet::new();
+    let mut hits = Vec::new();
+    for rank in 0..rankings.iter().map(Vec::len).max().unwrap_or(0) {
+        for ranking in &rankings {
+            if let Some(hit) = ranking.get(rank) {
+                if seen.insert(hit.pointer_id) {
+                    hits.push(hit.clone());
+                    if hits.len() == top_k {
+                        return Ok(hits);
+                    }
+                }
+            }
+        }
+    }
+    Ok(hits)
 }
 
 impl PointerIndex {
@@ -534,6 +594,40 @@ impl PointerIndex {
             }
         }
         (dense_scores, space_matched)
+    }
+
+    /// Search up to four (text, optional raw W_sig) pairs independently and
+    /// interleave their hits by rank. An empty list returns no hits.
+    pub fn search_decomposed(
+        &self,
+        sub_queries: &[(&str, Option<&[f32]>)],
+        projector: Option<&JepaProjector>,
+        top_k: usize,
+    ) -> Result<Vec<SearchHit>> {
+        rank_parts(sub_queries, top_k, |&(text, wsig)| {
+            let projected = wsig
+                .filter(|v| !v.is_empty())
+                .map(|v| project_signature(v, projector))
+                .transpose()?;
+            Ok(self.search_projected(text, projected.as_ref(), projector.is_some(), top_k))
+        })
+    }
+
+    pub(crate) fn search_projected(
+        &self,
+        text: &str,
+        projected: Option<&Projection>,
+        use_lex_gated: bool,
+        top_k: usize,
+    ) -> Vec<SearchHit> {
+        let sketch = text_to_jepa512_sketch(text);
+        let key = extract_key_a2(text);
+        let query = projected.map(|(vec, tag, fp)| (vec, *tag, *fp));
+        if use_lex_gated {
+            self.search_lex_gated(query, &sketch, &key, top_k)
+        } else {
+            self.search_hybrid(query, &sketch, &key, 0.35, 0.65, top_k)
+        }
     }
 
     /// Hybrid (`W_sig/JEPA + Key A2`) retrieval across all live (non-stale, non-tombstoned) pointers

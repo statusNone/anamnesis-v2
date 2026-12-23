@@ -2,7 +2,7 @@
 //! Optional Pluggable Good-View JEPA (`W_sig -> D=512`) Projector & Lex-Gated Hybrid Fusion.
 //!
 //! Zero external crates.io dependencies, zero runtime panics/unwraps, and strict fail-closed
-//! binary loading (`O_RDONLY | O_NONBLOCK | O_CLOEXEC` + `fstat S_ISREG` + bounded read +
+//! binary loading (`O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` + `fstat S_ISREG` + bounded read +
 //! header-and-payload CRC-32 / strict safetensors layout + finite & non-degenerate weight validation).
 //!
 //! Supports:
@@ -11,7 +11,7 @@
 //! - Direct `.safetensors` checkpoints (`in_norm.weight`, `linear.weight`, `mlp_fc1.weight`,
 //!   `mlp_fc2.weight`, `resid_scale`) with strict JSON validation and exact contiguous `0..body.len()`
 //!   non-overlapping tensor coverage.
-//! - Dev-calibrated Lex-Gated hybrid fusion (`tau = 0.16`, `alpha = 0.55`) with Key A2.
+//! - Compact FP32 `dense_swiglu_v2` checkpoints and Lex-Gated hybrid fusion with Key A2.
 
 use crate::error::{Error, Result};
 use crate::hash::{crc32_ieee_parts, f32_to_f16, Sha256};
@@ -48,6 +48,7 @@ pub const LEX_GATED_TAU: f32 = 0.18;
 pub const LEX_GATED_ALPHA: f32 = 0.80;
 
 const LINUX_O_RDONLY: c_int = 0;
+const LINUX_O_NOFOLLOW: c_int = 0o400000;
 const LINUX_O_NONBLOCK: c_int = 0o4000;
 const LINUX_O_CLOEXEC: c_int = 0o2000000;
 const ERRNO_ENOENT: i32 = 2;
@@ -127,20 +128,141 @@ fn compute_projector_fingerprint(
     fp
 }
 
-/// Pure-Rust Good-View JEPA (`RMSNorm -> Linear + tanh(resid_scale) * MLP(GELU) -> L2Norm`)
-/// projector mapping `fovea-kv` `W_sig` (`in_dim`) to unit-normalized `D=512` vectors.
+/// Trained projector mapping W_sig to a unit-normalized 512-dimensional embedding.
 #[derive(Debug, Clone)]
 pub struct JepaProjector {
     in_dim: usize,
     hidden_dim: usize,
     out_dim: usize,
+    fingerprint: [u8; 8],
+    weights: Weights,
+}
+
+#[derive(Debug, Clone)]
+enum Weights {
+    Mlp(Mlp),
+    Dense(Dense),
+}
+
+#[derive(Debug, Clone)]
+struct Mlp {
     rms_eps: f32,
     resid_scale: f32,
-    fingerprint: [u8; 8],
     in_norm_w: Vec<f32>,
     w_lin: Vec<f32>,
     w_fc1: Vec<f32>,
     w_fc2: Vec<f32>,
+}
+
+const DENSE_IN: usize = 2560;
+const DENSE_HIDDEN: usize = 128;
+
+#[derive(Debug, Clone)]
+struct Dense {
+    in_norm: LayerNorm,
+    gate: Vec<f32>,
+    up: Vec<f32>,
+    down: Vec<f32>,
+    skip: Vec<f32>,
+    out_norm: LayerNorm,
+}
+
+#[derive(Debug, Clone)]
+struct LayerNorm {
+    weight: Vec<f32>,
+    bias: Vec<f32>,
+}
+
+impl LayerNorm {
+    // Accumulate population statistics in f64, then apply the affine transform in f32.
+    fn apply(&self, x: &mut [f32]) {
+        let n = x.len() as f64;
+        let mean = x.iter().map(|&v| f64::from(v)).sum::<f64>() / n;
+        let variance = x
+            .iter()
+            .map(|&v| (f64::from(v) - mean).powi(2))
+            .sum::<f64>()
+            / n;
+        let inv_std = (variance + 1e-5).sqrt().recip();
+        for ((v, w), b) in x.iter_mut().zip(&self.weight).zip(&self.bias) {
+            *v = ((f64::from(*v) - mean) * inv_std) as f32 * w + b;
+        }
+    }
+}
+
+impl Dense {
+    fn load(tensors: &BTreeMap<String, StTensorMeta>, body: &[u8]) -> Result<Self> {
+        let read = |name: &str, shape: &[usize]| {
+            let tensor = tensors
+                .get(name)
+                .ok_or_else(|| Error::CorruptFormat(format!("missing dense tensor {name}")))?;
+            if tensor.dtype != "F32" || tensor.shape != shape {
+                return Err(Error::CorruptFormat(format!(
+                    "expected F32 {shape:?} for {name}"
+                )));
+            }
+            extract_st_tensor(body, tensor, shape.iter().product())
+        };
+        Ok(Self {
+            in_norm: LayerNorm {
+                weight: read("in_norm.weight", &[DENSE_IN])?,
+                bias: read("in_norm.bias", &[DENSE_IN])?,
+            },
+            gate: read("ffn.w_gate.weight", &[DENSE_HIDDEN, DENSE_IN])?,
+            up: read("ffn.w_up.weight", &[DENSE_HIDDEN, DENSE_IN])?,
+            down: read("ffn.w_down.weight", &[JEPA_DIM, DENSE_HIDDEN])?,
+            skip: read("skip.weight", &[JEPA_DIM, DENSE_IN])?,
+            out_norm: LayerNorm {
+                weight: read("out_norm.weight", &[JEPA_DIM])?,
+                bias: read("out_norm.bias", &[JEPA_DIM])?,
+            },
+        })
+    }
+
+    fn project(&self, wsig: &[f32]) -> Result<[f32; JEPA_DIM]> {
+        if wsig.iter().any(|v| !v.is_finite()) {
+            return Err(Error::InvalidArg("non-finite float in W_sig input".into()));
+        }
+        let mut x = wsig.to_vec();
+        self.in_norm.apply(&mut x);
+        let mut mid = [0.0; DENSE_HIDDEN];
+        for ((v, gate), up) in mid
+            .iter_mut()
+            .zip(self.gate.chunks_exact(DENSE_IN))
+            .zip(self.up.chunks_exact(DENSE_IN))
+        {
+            let (mut g, mut u) = (0.0f32, 0.0f32);
+            for i in 0..DENSE_IN {
+                g += gate[i] * x[i];
+                u += up[i] * x[i];
+            }
+            *v = g / (1.0 + (-g).exp()) * u;
+        }
+        let mut out = [0.0; JEPA_DIM];
+        for ((v, skip), down) in out
+            .iter_mut()
+            .zip(self.skip.chunks_exact(DENSE_IN))
+            .zip(self.down.chunks_exact(DENSE_HIDDEN))
+        {
+            let residual: f32 = skip.iter().zip(&x).map(|(a, b)| a * b).sum();
+            let ffn: f32 = down.iter().zip(&mid).map(|(a, b)| a * b).sum();
+            *v = residual + ffn;
+        }
+        self.out_norm.apply(&mut out);
+        let norm = out
+            .iter()
+            .map(|&v| f64::from(v).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        if !norm.is_finite() || norm < 1e-6 {
+            return Err(Error::CorruptFormat("degenerate dense JEPA output".into()));
+        }
+        let inv = norm.recip() as f32;
+        for v in &mut out {
+            *v *= inv;
+        }
+        Ok(out)
+    }
 }
 
 impl JepaProjector {
@@ -228,30 +350,33 @@ impl JepaProjector {
             in_dim,
             hidden_dim,
             out_dim,
-            rms_eps,
-            resid_scale,
             fingerprint,
-            in_norm_w,
-            w_lin,
-            w_fc1,
-            w_fc2,
+            weights: Weights::Mlp(Mlp {
+                rms_eps,
+                resid_scale,
+                in_norm_w,
+                w_lin,
+                w_fc1,
+                w_fc2,
+            }),
         };
+        proj.validate_output()
+    }
 
-        // Fail-fast non-degeneracy probe: reject all-zero or collapsed projectors at load time!
-        let probe: Vec<f32> = (0..in_dim)
+    fn validate_output(self) -> Result<Self> {
+        // Reject weights that produce a zero or non-finite output on a fixed probe.
+        let probe: Vec<f32> = (0..self.in_dim)
             .map(|i| ((i as f32) * 0.13 + 0.5).sin())
             .collect();
-        let _ = proj.project_f32(&probe).map_err(|_| {
+        self.project_f32(&probe).map_err(|_| {
             Error::CorruptFormat("degenerate zero-norm JEPA projector weights rejected".into())
         })?;
 
-        Ok(proj)
+        Ok(self)
     }
 
-    /// Strictly opens `path` with `O_RDONLY | O_NONBLOCK | O_CLOEXEC`, verifies `fstat S_ISREG`
-    /// (rejecting FIFOs, directories, sockets, devices, and dangling symlinks fail-closed without
-    /// blocking; `O_NOFOLLOW` is intentionally omitted so model-cache symlinks to regular weight
-    /// files work), enforces `JEPA_MAX_FILE_BYTES` both before and during reading via `.take()`,
+    /// Strictly opens `path` with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, verifies `fstat S_ISREG`
+    /// and rejects leaf symlinks. Enforces `JEPA_MAX_FILE_BYTES` before and during reading
     /// and parses either `ANMJ0001` binary or `.safetensors`.
     pub fn load_from_path(path: &Path) -> Result<Self> {
         let pstr = path_to_strict_utf8(path)?;
@@ -263,7 +388,7 @@ impl JepaProjector {
         let raw_fd = unsafe {
             open(
                 cpath.as_ptr(),
-                LINUX_O_RDONLY | LINUX_O_NONBLOCK | LINUX_O_CLOEXEC,
+                LINUX_O_RDONLY | LINUX_O_NOFOLLOW | LINUX_O_NONBLOCK | LINUX_O_CLOEXEC,
             )
         };
         if raw_fd < 0 {
@@ -338,25 +463,30 @@ impl JepaProjector {
     /// authenticating header bytes `0..36` (magic, version, dtype, dims, `rms_eps`, `resid_scale`)
     /// concatenated with payload bytes `40..`.
     pub fn to_anmj_bytes(&self, use_bf16: bool) -> Result<Vec<u8>> {
+        let Weights::Mlp(mlp) = &self.weights else {
+            return Err(Error::InvalidArg(
+                "ANMJ0001 only supports MLP weights".into(),
+            ));
+        };
         let dtype_code = if use_bf16 {
             ANMJ_DTYPE_BF16
         } else {
             ANMJ_DTYPE_F32
         };
         let elem_bytes = if use_bf16 { 2usize } else { 4usize };
-        let total_elems = self
+        let total_elems = mlp
             .in_norm_w
             .len()
-            .checked_add(self.w_lin.len())
-            .and_then(|v| v.checked_add(self.w_fc1.len()))
-            .and_then(|v| v.checked_add(self.w_fc2.len()))
+            .checked_add(mlp.w_lin.len())
+            .and_then(|v| v.checked_add(mlp.w_fc1.len()))
+            .and_then(|v| v.checked_add(mlp.w_fc2.len()))
             .ok_or(Error::ArithmeticOverflow("anmj total elems"))?;
         let payload_bytes = total_elems
             .checked_mul(elem_bytes)
             .ok_or(Error::ArithmeticOverflow("anmj payload bytes"))?;
 
         let mut payload = Vec::with_capacity(payload_bytes);
-        for slice in [&self.in_norm_w, &self.w_lin, &self.w_fc1, &self.w_fc2] {
+        for slice in [&mlp.in_norm_w, &mlp.w_lin, &mlp.w_fc1, &mlp.w_fc2] {
             if use_bf16 {
                 for &v in slice {
                     payload.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
@@ -378,8 +508,8 @@ impl JepaProjector {
         header_prefix.extend_from_slice(&in_dim_u32.to_le_bytes());
         header_prefix.extend_from_slice(&hid_u32.to_le_bytes());
         header_prefix.extend_from_slice(&out_u32.to_le_bytes());
-        header_prefix.extend_from_slice(&self.rms_eps.to_le_bytes());
-        header_prefix.extend_from_slice(&self.resid_scale.to_le_bytes());
+        header_prefix.extend_from_slice(&mlp.rms_eps.to_le_bytes());
+        header_prefix.extend_from_slice(&mlp.resid_scale.to_le_bytes());
 
         let crc = crc32_ieee_parts(&[&header_prefix, &payload]);
 
@@ -514,10 +644,11 @@ impl JepaProjector {
             .get(data_start..)
             .ok_or_else(|| Error::CorruptFormat("missing safetensors data section".into()))?;
 
-        let tensors = parse_safetensors_header(header_str)?;
-        if tensors.len() != 5 {
+        let mut metadata = BTreeMap::new();
+        let tensors = parse_safetensors_header(header_str, &mut metadata)?;
+        if !matches!(tensors.len(), 5 | 8) {
             return Err(Error::CorruptFormat(format!(
-                "expected exactly 5 JEPA tensors in safetensors, got {}",
+                "expected 5 MLP or 8 dense JEPA tensors in safetensors, got {}",
                 tensors.len()
             )));
         }
@@ -545,6 +676,35 @@ impl JepaProjector {
                 "safetensors trailing unreferenced bytes: covered={cursor} body_len={}",
                 body.len()
             )));
+        }
+
+        if tensors.len() == 8 {
+            for (key, value) in [
+                ("arch", "dense_swiglu_v2"),
+                ("in_dim", "2560"),
+                ("hidden_dim", "128"),
+                ("out_dim", "512"),
+            ] {
+                if metadata.get(key).is_some_and(|v| v != value) {
+                    return Err(Error::CorruptFormat(format!(
+                        "inconsistent dense metadata {key}"
+                    )));
+                }
+            }
+            let dense = Dense::load(&tensors, body)?;
+            let mut fingerprint = [0; 8];
+            fingerprint.copy_from_slice(&crate::hash::sha256_bytes(data)[..8]);
+            if fingerprint == DETERMINISTIC_PROJECTOR_FP {
+                return Err(Error::CorruptFormat("reserved dense fingerprint".into()));
+            }
+            return Self {
+                in_dim: DENSE_IN,
+                hidden_dim: DENSE_HIDDEN,
+                out_dim: JEPA_DIM,
+                fingerprint,
+                weights: Weights::Dense(dense),
+            }
+            .validate_output();
         }
 
         let t_norm = tensors
@@ -640,18 +800,22 @@ impl JepaProjector {
         self.out_dim
     }
 
+    /// Raw MLP residual parameter, or the fixed multiplier 1.0 for dense SwiGLU.
     pub fn resid_scale(&self) -> f32 {
-        self.resid_scale
+        match &self.weights {
+            Weights::Mlp(mlp) => mlp.resid_scale,
+            Weights::Dense(_) => 1.0,
+        }
     }
 
-    /// Canonical 8-byte SHA-256 fingerprint of this projector's architecture and weights
+    /// First eight SHA-256 bytes of the exact dense checkpoint or canonical MLP weights
     /// (guaranteed non-zero so it never collides with `DETERMINISTIC_PROJECTOR_FP`).
     pub fn fingerprint(&self) -> [u8; 8] {
         self.fingerprint
     }
 
     /// Projects a `W_sig` vector (`wsig.len() == self.in_dim`) to a unit-normalized `D=512` `f32`
-    /// embedding (`RMSNorm -> Linear + tanh(resid_scale) * MLP(GELU) -> L2Norm`).
+    /// embedding using the architecture selected at load time.
     pub fn project_f32(&self, wsig: &[f32]) -> Result<[f32; JEPA_DIM]> {
         if wsig.len() != self.in_dim {
             return Err(Error::InvalidArg(format!(
@@ -660,6 +824,10 @@ impl JepaProjector {
                 self.in_dim
             )));
         }
+        let mlp = match &self.weights {
+            Weights::Mlp(mlp) => mlp,
+            Weights::Dense(dense) => return dense.project(wsig),
+        };
         let mut sq_sum = 0.0f32;
         for &v in wsig {
             if !v.is_finite() {
@@ -667,15 +835,15 @@ impl JepaProjector {
             }
             sq_sum += v * v;
         }
-        let inv_rms = 1.0f32 / (sq_sum / (self.in_dim as f32) + self.rms_eps).sqrt();
+        let inv_rms = 1.0f32 / (sq_sum / (self.in_dim as f32) + mlp.rms_eps).sqrt();
         let mut h_norm = vec![0.0f32; self.in_dim];
         for i in 0..self.in_dim {
-            h_norm[i] = wsig[i] * inv_rms * self.in_norm_w[i];
+            h_norm[i] = wsig[i] * inv_rms * mlp.in_norm_w[i];
         }
 
         let mut z_out = [0.0f32; JEPA_DIM];
         for (o, out_slot) in z_out.iter_mut().enumerate() {
-            let row = &self.w_lin[o * self.in_dim..(o + 1) * self.in_dim];
+            let row = &mlp.w_lin[o * self.in_dim..(o + 1) * self.in_dim];
             let mut acc = 0.0f32;
             for i in 0..self.in_dim {
                 acc += row[i] * h_norm[i];
@@ -685,7 +853,7 @@ impl JepaProjector {
 
         let mut hid = vec![0.0f32; self.hidden_dim];
         for (h, hid_slot) in hid.iter_mut().enumerate() {
-            let row = &self.w_fc1[h * self.in_dim..(h + 1) * self.in_dim];
+            let row = &mlp.w_fc1[h * self.in_dim..(h + 1) * self.in_dim];
             let mut acc = 0.0f32;
             for i in 0..self.in_dim {
                 acc += row[i] * h_norm[i];
@@ -693,10 +861,10 @@ impl JepaProjector {
             *hid_slot = gelu_exact(acc);
         }
 
-        let scale = self.resid_scale.tanh();
+        let scale = mlp.resid_scale.tanh();
         let mut norm_sq = 0.0f32;
         for (o, out_slot) in z_out.iter_mut().enumerate() {
-            let row = &self.w_fc2[o * self.hidden_dim..(o + 1) * self.hidden_dim];
+            let row = &mlp.w_fc2[o * self.hidden_dim..(o + 1) * self.hidden_dim];
             let mut acc = 0.0f32;
             for h in 0..self.hidden_dim {
                 acc += row[h] * hid[h];
@@ -1189,7 +1357,7 @@ impl<'a> JsonCursor<'a> {
                 let _ = self.parse_string()?;
                 Ok(())
             }
-            Some(b'{') => self.parse_strict_json_object(depth + 1),
+            Some(b'{') => self.parse_strict_json_object(depth + 1, None),
             Some(b'[') => {
                 self.pos += 1;
                 if self.peek() == Some(b']') {
@@ -1222,7 +1390,11 @@ impl<'a> JsonCursor<'a> {
         }
     }
 
-    fn parse_strict_json_object(&mut self, depth: usize) -> Result<()> {
+    fn parse_strict_json_object(
+        &mut self,
+        depth: usize,
+        mut metadata: Option<&mut BTreeMap<String, String>>,
+    ) -> Result<()> {
         if depth > JSON_MAX_DEPTH {
             return Err(Error::CorruptFormat(
                 "JSON nesting depth exceeded in safetensors __metadata__".into(),
@@ -1242,7 +1414,19 @@ impl<'a> JsonCursor<'a> {
                 )));
             }
             self.expect_byte(b':')?;
-            self.parse_strict_json_value(depth)?;
+            // Only top-level metadata describes the architecture. Preserve legacy
+            // acceptance of arbitrary nested JSON while checking any dense declarations.
+            if let Some(fields) = metadata.as_deref_mut() {
+                let value = if self.peek() == Some(b'"') {
+                    self.parse_string()?
+                } else {
+                    self.parse_strict_json_value(depth)?;
+                    String::new()
+                };
+                fields.insert(key, value);
+            } else {
+                self.parse_strict_json_value(depth)?;
+            }
             match self.peek() {
                 Some(b',') => self.pos += 1,
                 Some(b'}') => {
@@ -1329,7 +1513,10 @@ impl<'a> JsonCursor<'a> {
     }
 }
 
-fn parse_safetensors_header(header: &str) -> Result<BTreeMap<String, StTensorMeta>> {
+fn parse_safetensors_header(
+    header: &str,
+    metadata: &mut BTreeMap<String, String>,
+) -> Result<BTreeMap<String, StTensorMeta>> {
     let mut cur = JsonCursor::new(header);
     cur.expect_byte(b'{')?;
     let mut map = BTreeMap::new();
@@ -1354,7 +1541,7 @@ fn parse_safetensors_header(header: &str) -> Result<BTreeMap<String, StTensorMet
                 ));
             }
             seen_metadata = true;
-            cur.parse_strict_json_object(1)?;
+            cur.parse_strict_json_object(1, Some(metadata))?;
         } else {
             if map.contains_key(&key) {
                 return Err(Error::CorruptFormat(format!(

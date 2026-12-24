@@ -17,11 +17,14 @@ use crate::posix_io::{
     normalize_rel_path, validate_bare_filename, RootPolicy, StatHint,
 };
 use crate::semantic::{
-    extract_key_a2, jepa512_cosine, key_a2_similarity, project_wsig_to_jepa512,
+    extract_key_a2, key_a2_similarity, project_wsig_to_jepa512,
     text_to_jepa512_sketch, JepaSourceTag, JEPA_DIM, KEY_A2_MAX_TERMS,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
+
+#[cfg(test)]
+use crate::semantic::jepa512_cosine;
 
 pub const ANMP_MAGIC: &[u8; 8] = b"ANMP0002";
 pub const ANMP_VERSION: u32 = 4;
@@ -45,8 +48,8 @@ struct DebiasedSpaceEntry {
 #[derive(Debug, Clone)]
 struct DenseDebiasCache {
     revision: u64,
-    /// Per dense space `(jepa_source_tag, projector_fp)`, maps `PointerId -> DebiasedSpaceEntry`.
-    spaces: HashMap<DenseSpaceKey, HashMap<PointerId, DebiasedSpaceEntry>>,
+    /// Sequential scan per projection space, indexed by live-record ordinal.
+    spaces: HashMap<DenseSpaceKey, Vec<(usize, DebiasedSpaceEntry)>>,
 }
 
 fn decode_unit_f32(v16: &[u16; JEPA_DIM]) -> [f32; JEPA_DIM] {
@@ -76,7 +79,7 @@ fn dot_512(a: &[f32; JEPA_DIM], b: &[f32; JEPA_DIM]) -> f32 {
     s
 }
 
-fn build_space_entries(items: &[(PointerId, [u16; JEPA_DIM])]) -> HashMap<PointerId, DebiasedSpaceEntry> {
+fn build_space_entries(items: &[(usize, [u16; JEPA_DIM])]) -> Vec<(usize, DebiasedSpaceEntry)> {
     let m = items.len();
     let mut raw: Vec<[f32; JEPA_DIM]> = Vec::with_capacity(m);
     for (_, v16) in items {
@@ -177,17 +180,14 @@ fn build_space_entries(items: &[(PointerId, [u16; JEPA_DIM])]) -> HashMap<Pointe
         }
     }
 
-    let mut map = HashMap::with_capacity(m);
-    for i in 0..m {
-        map.insert(
-            items[i].0,
-            DebiasedSpaceEntry {
-                vec: centered[i],
-                r_t_penalty: penalties[i],
-            },
-        );
-    }
-    map
+    items
+        .iter()
+        .zip(centered)
+        .zip(penalties)
+        .map(|(((ordinal, _), vec), r_t_penalty)| {
+            (*ordinal, DebiasedSpaceEntry { vec, r_t_penalty })
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -195,6 +195,7 @@ pub struct SearchHit {
     pub pointer_id: PointerId,
     pub hybrid_score: f32,
     pub semantic_score: f32,
+    /// Lexical cosine for legacy searches, raw Okapi BM25 for RRF searches.
     pub key_a2_score: f32,
     /// True when the record's dense vector space (`jepa_source_tag` + `projector_fp`) matched the
     /// active query projection; false when an incompatible record fell back cleanly to Key A2.
@@ -205,7 +206,8 @@ pub struct SearchHit {
 pub struct PointerIndex {
     records: Vec<PointerRecord>,
     by_id: HashMap<PointerId, usize>,
-    revision: u64,
+    pub(crate) revision: u64,
+    pub(crate) lexical: Mutex<crate::bm25::Cache>,
     debias_cache: Mutex<Option<DenseDebiasCache>>,
 }
 
@@ -215,6 +217,7 @@ impl Clone for PointerIndex {
             records: self.records.clone(),
             by_id: self.by_id.clone(),
             revision: self.revision,
+            lexical: Mutex::new(self.lexical.lock().unwrap_or_else(|e| e.into_inner()).clone()),
             debias_cache: Mutex::new(None),
         }
     }
@@ -520,13 +523,13 @@ impl PointerIndex {
     }
 
     fn build_debias_cache(&self, live: &[&PointerRecord]) -> DenseDebiasCache {
-        let mut grouped: HashMap<DenseSpaceKey, Vec<(PointerId, [u16; JEPA_DIM])>> = HashMap::new();
-        for rec in live {
+        let mut grouped: HashMap<DenseSpaceKey, Vec<(usize, [u16; JEPA_DIM])>> = HashMap::new();
+        for (ordinal, rec) in live.iter().enumerate() {
             let key: DenseSpaceKey = (rec.jepa_source_tag as u8, rec.projector_fp);
             grouped
                 .entry(key)
                 .or_default()
-                .push((rec.pointer_id, rec.jepa_512));
+                .push((ordinal, rec.jepa_512));
         }
         let mut spaces = HashMap::with_capacity(grouped.len());
         for (key, items) in grouped {
@@ -538,7 +541,7 @@ impl PointerIndex {
         }
     }
 
-    fn compute_debiased_dense_scores(
+    pub(crate) fn compute_debiased_dense_scores(
         &self,
         live: &[&PointerRecord],
         query_projector: Option<(&[u16; JEPA_DIM], JepaSourceTag, [u8; 8])>,
@@ -559,38 +562,23 @@ impl PointerIndex {
             *guard = Some(self.build_debias_cache(live));
         }
 
-        let mut dense_scores = Vec::with_capacity(live.len());
-        let mut space_matched = Vec::with_capacity(live.len());
+        let mut dense_scores = vec![0.; live.len()];
+        let mut space_matched = vec![false; live.len()];
         if let Some(cache) = guard.as_ref() {
-            for rec in live {
-                let space_key: DenseSpaceKey = (rec.jepa_source_tag as u8, rec.projector_fp);
-                let (sem, matched) = match rec.jepa_source_tag {
-                    JepaSourceTag::TextSketch512 => {
-                        let s = cache
-                            .spaces
-                            .get(&space_key)
-                            .and_then(|m| m.get(&rec.pointer_id))
-                            .map(|e| dot_512(&q_text_u, &e.vec) - e.r_t_penalty)
-                            .unwrap_or_else(|| jepa512_cosine(query_jepa_text, &rec.jepa_512));
-                        (s, true)
-                    }
-                    tag @ (JepaSourceTag::WsigProjected512 | JepaSourceTag::GoodViewJepa512) => {
-                        match &q_proj_u {
-                            Some((qvu, qtag, qfp)) if *qtag == tag && rec.projector_fp == *qfp => {
-                                let s = cache
-                                    .spaces
-                                    .get(&space_key)
-                                    .and_then(|m| m.get(&rec.pointer_id))
-                                    .map(|e| dot_512(qvu, &e.vec) - e.r_t_penalty)
-                                    .unwrap_or(0.0);
-                                (s, true)
-                            }
-                            _ => (0.0, false),
-                        }
-                    }
+            for (&(tag, fp), entries) in &cache.spaces {
+                let query = if tag == JepaSourceTag::TextSketch512 as u8 {
+                    &q_text_u
+                } else if let Some((q, _, _)) = q_proj_u.as_ref()
+                    .filter(|(_, t, f)| *t as u8 == tag && *f == fp)
+                {
+                    q
+                } else {
+                    continue;
                 };
-                dense_scores.push(sem);
-                space_matched.push(matched);
+                for (i, e) in entries {
+                    dense_scores[*i] = dot_512(query, &e.vec) - e.r_t_penalty;
+                    space_matched[*i] = true;
+                }
             }
         }
         (dense_scores, space_matched)

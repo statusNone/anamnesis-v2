@@ -152,23 +152,19 @@ pub(crate) fn is_stopword(w: &str) -> bool {
     )
 }
 
+/// Byte offsets and normalized tokens shared by Key A2, BM25 and viewport matching.
+pub(crate) fn terms(text: &str) -> impl Iterator<Item = (usize, String)> + '_ {
+    text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|word| word.len() >= 2)
+        .filter_map(move |word| {
+            let offset = word.as_ptr() as usize - text.as_ptr() as usize;
+            let normalized = word.to_ascii_lowercase();
+            (!is_stopword(&normalized)).then_some((offset, normalized))
+        })
+}
+
 fn normalize_tokens(text: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut cur = String::new();
-    for ch in text.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '_' {
-            cur.push(ch.to_ascii_lowercase());
-        } else if !cur.is_empty() {
-            if cur.len() >= 2 && !is_stopword(&cur) {
-                tokens.push(cur.clone());
-            }
-            cur.clear();
-        }
-    }
-    if !cur.is_empty() && cur.len() >= 2 && !is_stopword(&cur) {
-        tokens.push(cur);
-    }
-    tokens
+    terms(text).map(|(_, word)| word).collect()
 }
 
 /// Computes compact hashed lexical Key A2 signature (`<= 32` `(u64_hash, u16_tf)` pairs).

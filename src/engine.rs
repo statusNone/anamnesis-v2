@@ -1332,7 +1332,7 @@ impl AnamnesisV2Engine {
         }))
     }
 
-    fn capture_projection(&mut self, text: &str, capture: bool) -> Result<Option<Projection>> {
+    pub(crate) fn capture_projection(&mut self, text: &str, capture: bool) -> Result<Option<Projection>> {
         if !capture {
             return Ok(None);
         }

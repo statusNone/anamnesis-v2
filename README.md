@@ -22,6 +22,7 @@ Instead of duplicating prose, source code, or chat transcripts into a shadow vec
 |    - Three-tier KV cache (TierPolicy: Hot / bounded Warm / Cold)      |
 |    - EphemeralPolicy trial -> ANMC0001 PinnedClipping + WeakRef GC    |
 |    - Optional Good-View JEPA projector + Lex-Gated Key A2 fusion      |
+|    - Okapi BM25 + dense RRF and verified dynamic UTF-8 windows        |
 +-----------------------------------------------------------------------+
                                   |
                                   v
@@ -81,7 +82,7 @@ cfg.tier_policy = TierPolicy::pointer_first_direct(); // max_warm_bytes = 0
 let engine = AnamnesisV2Engine::open(cfg)?;
 ```
 
-## Retrieval and optional projectors (v1.2.0)
+## Retrieval and optional projectors (v1.3.0)
 
 With `EngineConfig::jepa_projector_path = None`, retrieval uses the raw layer-23 `W_sig` through the existing deterministic sparse projection to 512 FP16 values. Document centering and CSLS reduce hub bias, and Key A2 supplies lexical evidence. This default needs no trained weights.
 
@@ -92,9 +93,67 @@ Set `jepa_projector_path` to a regular file to enable a trained projector. `Jepa
 | Compact Dense JEPA v2 (`dense_swiglu_v2`, FP32 safetensors, 7.77 MiB) | LayerNorm over 2560 inputs, 128-wide SwiGLU plus linear skip, LayerNorm and L2 normalization over 512 outputs | First eight bytes of SHA-256 over the exact file |
 | Good-View MLP (`ANMJ0001` or five-tensor safetensors) | RMSNorm, linear skip plus scaled GELU MLP, L2 normalization | Existing canonical architecture and weight fingerprint |
 
-The loader rejects leaf symlinks, non-regular files, invalid shapes, non-finite weights and degenerate outputs. Safetensors must have unique keys and cover the payload exactly, without gaps or overlaps. Only the MLP supports `to_anmj_bytes`. Both trained paths apply lexical gating (`tau = 0.18`, `alpha = 0.80`). Mismatched projection spaces fall back to Key A2.
+The loader rejects leaf symlinks, non-regular files, invalid shapes, non-finite weights and degenerate outputs. Safetensors must have unique keys and cover the payload exactly, without gaps or overlaps. Only the MLP supports `to_anmj_bytes`. In the legacy hybrid search, both trained paths apply lexical gating (`tau = 0.18`, `alpha = 0.80`). Mismatched projection spaces fall back to Key A2.
 
 With both dense fixture variables set, run `CUDA_VISIBLE_DEVICES="" RUSTFLAGS="-D warnings" cargo test --offline --release --test dense_jepa live_dense_parity -- --nocapture` for timing and parity. The uncompressed NPZ should contain row-major FP32 `x_in` (100 × 2560) and `y_dense` (100 × 512) arrays. The test checks maximum absolute error ≤ 1e-5 and minimum cosine ≥ 0.999999.
+
+### Okapi BM25 and reciprocal rank fusion
+
+Existing `ANMP0002` v4 indexes work unchanged. The default hybrid APIs keep their previous IDF-weighted lexical cosine and dense scoring. Choose `search_rrf` explicitly for BM25 and rank fusion.
+
+```rust
+use anamnesis_v2::{Bm25Sidecar, RrfConfig};
+
+// Optional full-term coverage. Omit these two lines to use stored Key A2.
+let full = Bm25Sidecar::build(engine.index(), engine.policy())?;
+engine.index().set_bm25_sidecar(Some(full))?;
+
+let cfg = RrfConfig::default();
+let hits = engine.search_rrf("Where is Thule?", true, cfg, 5)?;
+let parts = engine.search_rrf_decomposed("Who is Kovrin? Where is Thule?", true, cfg, 5)?;
+```
+
+- `index.bm25_index()` lazily caches statistics for active records. Stale and tombstoned entries are excluded. Key A2 retains up to 32 hashes with actual saturating `u16` frequencies. Length is the sum of retained frequencies. Queries use all normalized terms, including repeats. The tokenizer lowercases ASCII alphanumerics and underscores, discards short tokens and applies the same stop list as ingestion.
+- `Bm25Config` defaults to `k1 = 1.5` and `b = 0.75`. Each query occurrence contributes `ln(1 + (M - df + 0.5)/(df + 0.5)) × tf × (k1 + 1)/(tf + k1 × (1 - b + b × dl/avgdl))`. For direct lexical scores in active-record order use `index.bm25_index().scores(query, cfg.bm25)?`.
+- RRF sums `weight / (k_rrf + rank)` with one-based ranks, `k_rrf = 60` and unit weights. Only compatible dense spaces and positive lexical matches earn rank credit. With zero matches the dense order wins. Ties use ascending pointer ID. In RRF results `hybrid_score` is the fused score and `key_a2_score` is raw BM25. Use `index.search_rrf(text, wsig, projector, cfg, top_k)` or `index.search_rrf_decomposed(parts, projector, cfg, top_k)` with precaptured signatures.
+- The optional `ANMB0001` sidecar reads each verified source span once during construction. It stores document lengths, sorted 64-bit hashes, delta-coded posting ordinals and exact frequencies. No raw tokens, paths or prose are serialized. Hashed terms can still reveal vocabulary through guessing. Protect sidecars like the pointer index.
+- Persist with `full.save_atomic_under_root(policy, root_id, rel_path)?` before attachment. Reload via `Bm25Sidecar::load_verified_under_root(policy, root_id, rel_path)?`. Directory-FD traversal rejects symlinks. CRC32 and SHA-256 detect corruption. Attachment checks a digest of the ordered live pointer IDs and source hashes. Changes to that corpus automatically restore stored-term scoring until you attach a rebuilt sidecar. Pass `None` to detach manually.
+
+### Dynamic viewports
+
+```rust
+use anamnesis_v2::{ViewportAction, ViewportConfig};
+
+let cfg = ViewportConfig::default();
+let first = engine.materialize_viewport(pointer_id, query, cfg)?;
+let wider = engine.adjust_viewport(&first.state, ViewportAction::Widen, cfg)?;
+let next = engine.adjust_viewport(&wider.state, ViewportAction::PanRight, cfg)?;
+let unique = engine.merge_or_dedup_viewports(&wider.state, &next.state, cfg)?;
+```
+
+Each local read opens a regular file under its registered root, checks the saved stat hint when present, hashes the indexed span and rechecks metadata on the same descriptor. Changes to the saved file identity, size or timestamp invalidate the view even if the original span is intact. Only the indexed span has a stored content digest. Missing, symlinked, stale and invalid UTF-8 sources fail closed.
+
+The locator searches the span plus half the target width on each side. It scores IDF-weighted matches within 96 bytes of each token start and falls back to the span midpoint. Use `materialize_viewport_at(pointer_id, absolute_byte, cfg)` to supply an offset. The default center targets 1,400 bytes with sentence or newline snapping within 160 bytes. Widen grows to 3,200 bytes and pans move 700 bytes by default. The center cap is configurable from 4 to 65,536 bytes. Each optional flank defaults to 1,200 bytes and can be disabled with zero. Ranges are half-open and UTF-8 aligned.
+
+Use `center_text` for SHARP and the adjoining left and right flanks for BOKEH. Materialization leaves the KV pool unchanged. For overlapping centers in one file the merge helper preserves the first center and extends toward the second up to the cap. Git blobs, database turns and ephemeral artifacts return the exact verified span without flanks or navigation.
+
+### CPU retrieval check on the sealed 30-book corpus
+
+The index contains 5,444 chunks with deterministic raw W_sig projections. Each of the 40 factual questions (20 A, 10 B, 10 S) used one CPU-captured Qwen3-4B-Instruct-2507-Q6_K signature shared across methods. The table counts questions with **every expected anchor pointer** in the first K hits, including both pointers for Part B. Part S counts top-one dynamic centers containing the gold anchor and all required answer groups in the correct book.
+
+| Ranking | All @1 | All @2 | All @5 | All @10 | All @30 | Part S center |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| v1.2 hybrid | 14 | 16 | 18 | 19 | 24 | 7/10 |
+| Stored BM25 | 15 | 20 | 27 | 31 | 33 | 8/10 |
+| Stored BM25 + equal RRF | 2 | 4 | 13 | 20 | 31 | 3/10 |
+| Full BM25 | 20 | 30 | 35 | 37 | 38 | 10/10 |
+| Full BM25 + equal RRF | 2 | 4 | 16 | 31 | 37 | 3/10 |
+
+Full BM25 gave the best early factual precision here. Equal-weight RRF demoted strong lexical hits, even though its top-30 coverage improved over the legacy hybrid. For factual lookups, `RrfConfig { w_dense: 0.0, ..Default::default() }` selects lexical ranking when terms match. Given the expected Part S anchor pointer, the original fixed span contained both anchor and answer in 0/10 cases and the default dynamic center in 10/10.
+
+A separate CPU check with the trained Stage 74 projector showed why zero lexical hits matter. The conceptual Landauer question with “memory” had no shared terms and retained the correct dense winner. With “memory state”, the lone match on “state” promoted an unrelated page to first under equal RRF. The existing gated hybrid retained the correct result on the original prompt. Keep that path for conceptual workloads with incidental lexical overlap.
+
+The full sidecar occupied 1,209,000 bytes. In a release build, 120 warm top-30 searches per RRF mode measured 1.90/2.01 ms median/p95 for stored terms and 1.96/2.02 ms for full terms. These timings exclude signature capture and first-use cache construction. The initial legacy search including CSLS construction took 1.73 s. Fast-path coherency across 5,444 records measured 3.01/3.25 µs median/p95.
 
 ## Compound questions and abstention
 

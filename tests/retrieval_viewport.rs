@@ -1,0 +1,561 @@
+// SPDX-License-Identifier: MIT
+use anamnesis_v2::*;
+use std::{fs, os::unix::fs::symlink, path::PathBuf, sync::Arc};
+
+struct Fixture {
+    dir: PathBuf,
+    policy: RootPolicy,
+    index: PointerIndex,
+}
+
+impl Fixture {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("anmv13-{}-{name}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let mut policy = RootPolicy::new();
+        policy.register_root(ROOT_WORKSPACE, &dir).unwrap();
+        Self {
+            dir,
+            policy,
+            index: PointerIndex::new(),
+        }
+    }
+
+    fn add(&mut self, name: &str, text: &str) -> PointerId {
+        fs::write(self.dir.join(name), text).unwrap();
+        self.span(name, 0, text.len())
+    }
+
+    fn span(&mut self, name: &str, start: usize, end: usize) -> PointerId {
+        let (bytes, hint) = self
+            .policy
+            .read_slice_under_root(ROOT_WORKSPACE, name, start as u64, end as u64)
+            .unwrap();
+        let source_sha256 = sha256_bytes(&bytes);
+        let text = String::from_utf8_lossy(&bytes);
+        let source = SourceRef::LocalFile {
+            root_id: ROOT_WORKSPACE.into(),
+            rel_path: name.into(),
+            byte_start: start as u64,
+            byte_end: end as u64,
+            expected_sha256: source_sha256,
+        };
+        let birth_role = BirthRole::External;
+        let pointer_id = PointerId::derive(&source, birth_role);
+        self.index
+            .insert(PointerRecord {
+                source,
+                birth_role,
+                pointer_id,
+                source_sha256,
+                stat_hint: Some(hint),
+                created_at_ns: 0,
+                created_step: 0,
+                last_access_step: 0,
+                access_count: 0,
+                peak_gaze_mass: 0.,
+                jepa_source_tag: JepaSourceTag::TextSketch512,
+                projector_fp: [0; 8],
+                jepa_512: text_to_jepa512_sketch(&text),
+                key_a2: extract_key_a2(&text),
+                state: PointerState::ColdDormant,
+            })
+            .unwrap()
+    }
+
+    fn view(&self, id: PointerId, q: &str, cfg: ViewportConfig) -> Result<MaterializedViewport> {
+        self.index
+            .materialize_viewport(&self.policy, id, q, None, cfg)
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn exact_bm25_query_tf_and_live_revision() {
+    let mut f = Fixture::new("tf");
+    let a = f.add("a", "Common rare RARE");
+    let rare = hash_term_64("rare");
+    let old = f.index.bm25_index();
+    assert!(Arc::ptr_eq(&old, &f.index.bm25_index()));
+    let b = f.add("b", "common");
+    f.add("c", "COMMON");
+    let stats = f.index.bm25_index();
+    assert_eq!(old.document_count(), 1);
+    assert_eq!(stats.document_count(), 3);
+    assert_eq!(stats.df(rare), 1);
+    assert_eq!(stats.avgdl(), 5. / 3.);
+    assert!((stats.idf(rare) - (4f64 / 1.5).ln()).abs() < 1e-12);
+    let scores = stats.scores("the rare RARE", Default::default()).unwrap();
+    let expected = 2. * (4f64 / 1.5).ln() * 5. / (2. + 1.5 * (0.25 + 0.75 * 3. * 3. / 5.));
+    assert!((scores[0] - expected).abs() < 1e-12);
+    assert!(scores[0] > 5. * stats.scores("common", Default::default()).unwrap()[1]);
+    f.index.get_mut(&b).unwrap().state = PointerState::Tombstoned;
+    assert_eq!(f.index.bm25_index().document_count(), 2);
+    f.index.get_mut(&a).unwrap().key_a2 = extract_key_a2("changed");
+    assert_eq!(f.index.bm25_index().df(rare), 0);
+    f.index.records_mut()[0].state = PointerState::Stale {
+        old_sha256: [0; 32],
+        observed_sha256: [1; 32],
+    };
+    assert_eq!(f.index.compact_tombstones(), 1);
+    assert_eq!(f.index.bm25_index().document_count(), 1);
+}
+
+#[test]
+fn rrf_only_rewards_positive_matches_and_orders_ties() {
+    let mut f = Fixture::new("rrf");
+    let lexical = f.add("a", "Bezaleel");
+    let b = f.add("b", "other");
+    let c = f.add("c", "other");
+    for r in f.index.records_mut() {
+        r.jepa_512 = if r.pointer_id == lexical {
+            [0; 512]
+        } else {
+            text_to_jepa512_sketch("bezaleel")
+        };
+    }
+    let cfg = RrfConfig::default();
+    let hits = f.index.search_rrf("Bezaleel", None, None, cfg, 3).unwrap();
+    assert_eq!(hits[0].pointer_id, lexical);
+    assert!((hits[0].hybrid_score - (1. / 63. + 1. / 61.)).abs() < 1e-7);
+    assert_eq!(hits[1].pointer_id, b.min(c));
+    assert_eq!(hits[2].pointer_id, b.max(c));
+    assert_eq!(hits[1].key_a2_score, 0.);
+    assert_eq!(hits[1].hybrid_score, 1. / 61.);
+    assert_eq!(hits[2].hybrid_score, 1. / 62.);
+    let parts = f
+        .index
+        .search_rrf_decomposed(&[("Bezaleel", None), ("other", None)], None, cfg, 3)
+        .unwrap();
+    assert_eq!(parts.len(), 3);
+    assert_eq!(parts[0].pointer_id, lexical);
+    assert_ne!(parts[1].pointer_id, lexical);
+    for bad in [f32::NAN, f32::INFINITY, -1.] {
+        assert!(f
+            .index
+            .search_rrf(
+                "x",
+                None,
+                None,
+                RrfConfig {
+                    w_dense: bad,
+                    ..cfg
+                },
+                1
+            )
+            .is_err());
+        assert!(f
+            .index
+            .bm25_index()
+            .scores("x", Bm25Config { k1: bad, b: 0.75 })
+            .is_err());
+    }
+    let huge = RrfConfig {
+        w_dense: f32::MAX,
+        w_bm25: f32::MAX,
+        k_rrf: 0.,
+        ..cfg
+    };
+    assert!(f
+        .index
+        .search_rrf("Bezaleel", None, None, huge, 3)
+        .unwrap()
+        .iter()
+        .all(|h| h.hybrid_score.is_finite()));
+}
+
+#[test]
+fn raw_wsig_dense_order_survives_no_lexical_hits() {
+    let mut f = Fixture::new("dense");
+    for i in 0..12 {
+        let id = f.add(&i.to_string(), "entity");
+        let r = f.index.get_mut(&id).unwrap();
+        r.jepa_source_tag = JepaSourceTag::WsigProjected512;
+        let mut x = [0.; 64];
+        x[i] = 1.;
+        r.jepa_512 = project_wsig_to_jepa512(&x);
+    }
+    let mut q = [0.; 64];
+    q[7] = 1.;
+    let v = project_wsig_to_jepa512(&q);
+    let dense = f.index.search_hybrid(
+        Some((&v, JepaSourceTag::WsigProjected512, [0; 8])),
+        &[0; 512],
+        &[],
+        1.,
+        0.,
+        12,
+    );
+    let hits = f
+        .index
+        .search_rrf(
+            "unseen conceptual question",
+            Some(&q),
+            None,
+            Default::default(),
+            12,
+        )
+        .unwrap();
+    assert_eq!(hits.len(), dense.len());
+    for (a, b) in dense.iter().zip(hits) {
+        assert_eq!(a.pointer_id, b.pointer_id);
+        assert_eq!(a.semantic_score, b.semantic_score);
+        assert_eq!(b.key_a2_score, 0.);
+    }
+}
+
+#[test]
+fn sidecar_preserves_rare_terms_and_rejects_corruption_and_wrong_corpus() {
+    let mut f = Fixture::new("sidecar");
+    let mut text = String::from("Bezaleel ");
+    for n in 0..40 {
+        text.push_str(&format!("term{n} term{n} "));
+    }
+    let id = f.add("a", &text);
+    let h = hash_term_64("bezaleel");
+    let idx = PointerIndex::from_bytes(&f.index.to_bytes().unwrap()).unwrap();
+    assert_eq!(idx.bm25_index().df(h), 0);
+    let sc = Bm25Sidecar::build(&idx, &f.policy).unwrap();
+    sc.save_atomic_under_root(&f.policy, ROOT_WORKSPACE, "terms")
+        .unwrap();
+    let bytes = sc.to_bytes();
+    assert!(!bytes
+        .windows(8)
+        .any(|w| w.eq_ignore_ascii_case(b"bezaleel")));
+    assert_eq!(bytes, Bm25Sidecar::from_bytes(&bytes).unwrap().to_bytes());
+    for n in 0..bytes.len() {
+        assert!(Bm25Sidecar::from_bytes(&bytes[..n]).is_err());
+    }
+    for i in [0, 40, bytes.len() - 36, bytes.len() - 1] {
+        let mut bad = bytes.clone();
+        bad[i] ^= 1;
+        assert!(Bm25Sidecar::from_bytes(&bad).is_err());
+    }
+    symlink("terms", f.dir.join("link")).unwrap();
+    assert!(Bm25Sidecar::load_verified_under_root(&f.policy, ROOT_WORKSPACE, "link").is_err());
+    assert!(sc
+        .save_atomic_under_root(&f.policy, ROOT_WORKSPACE, "link")
+        .is_err());
+    let loaded = Bm25Sidecar::load_verified_under_root(&f.policy, ROOT_WORKSPACE, "terms").unwrap();
+    f.index.set_bm25_sidecar(Some(loaded)).unwrap();
+    assert_eq!(f.index.bm25_index().df(h), 1);
+    assert_eq!(f.index.bm25_index().avgdl(), 81.);
+    f.index.get_mut(&id).unwrap().access_count += 1;
+    assert_eq!(f.index.bm25_index().df(h), 1);
+    f.add("b", "extra");
+    assert!(f.index.set_bm25_sidecar(Some(sc)).is_err());
+    assert_eq!(f.index.bm25_index().df(h), 0);
+    fs::write(f.dir.join("a"), "wrong").unwrap();
+    assert!(Bm25Sidecar::build(&idx, &f.policy).is_err());
+}
+
+fn check(v: &MaterializedViewport, text: &str, cfg: ViewportConfig) {
+    let s = &v.state;
+    assert_eq!(
+        v.center_text,
+        &text[s.center_start as usize..s.center_end as usize]
+    );
+    assert!(v.center_text.len() <= cfg.max_bytes);
+    assert!(s.center_start <= s.anchor_byte && s.anchor_byte <= s.center_end);
+    assert!(text.is_char_boundary(s.anchor_byte as usize));
+    assert_eq!(v.has_left, s.center_start > 0);
+    assert_eq!(v.has_right, s.center_end < s.file_len);
+    if let Some(l) = &v.left_flank {
+        assert_eq!(l.end, s.center_start);
+    }
+    if let Some(r) = &v.right_flank {
+        assert_eq!(r.start, s.center_end);
+    }
+    for x in [&v.left_flank, &v.right_flank].into_iter().flatten() {
+        assert_eq!(x.text, &text[x.start as usize..x.end as usize]);
+        assert!(x.text.len() <= cfg.flank_bytes);
+    }
+}
+
+#[test]
+fn first_shot_crosses_seam_and_navigation_clamps() {
+    let mut f = Fixture::new("seam");
+    let text = format!(
+        "{} Bezaleel found the tablet. {}",
+        "x".repeat(200),
+        "y".repeat(200)
+    );
+    fs::write(f.dir.join("book"), &text).unwrap();
+    let id = f.span("book", 70, 210);
+    let next = f.span("book", 210, 285);
+    let cfg = ViewportConfig {
+        target_bytes: 64,
+        max_bytes: 104,
+        snap_to_sentence: false,
+        flank_bytes: 22,
+        pan_step_bytes: 50,
+    };
+    let v = f.view(id, "bezaleel", cfg).unwrap();
+    check(&v, &text, cfg);
+    assert_eq!(v.state.anchor_byte, 201);
+    assert_eq!(v.state.center_start, 169);
+    assert!(v.center_text.contains("Bezaleel found the tablet."));
+    assert!(v.left_flank.is_some() && v.right_flank.is_some());
+    assert_eq!(f.view(id, "unmatched", cfg).unwrap().state.anchor_byte, 140);
+    let adjust = |s: &ViewportState, a| f.index.adjust_viewport(&f.policy, s, a, cfg).unwrap();
+    let mut wide = adjust(&v.state, ViewportAction::Widen);
+    assert_eq!(wide.center_text.len(), 104);
+    assert_eq!(wide.state.center_start, 149);
+    for (action, edge) in [
+        (ViewportAction::PanRight, true),
+        (ViewportAction::PanLeft, false),
+    ] {
+        for _ in 0..12 {
+            wide = adjust(&wide.state, action);
+            check(&wide, &text, cfg);
+        }
+        assert_eq!(wide.has_left, edge);
+        assert_eq!(wide.has_right, !edge);
+    }
+    let second = f
+        .index
+        .materialize_viewport(&f.policy, next, "", Some(227), cfg)
+        .unwrap();
+    let merged = f
+        .index
+        .merge_or_dedup_viewports(&f.policy, &v.state, &second.state, cfg)
+        .unwrap();
+    assert_eq!(merged.len(), 1);
+    check(&merged[0], &text, cfg);
+    assert_eq!(merged[0].state.center_start, v.state.center_start);
+    assert_eq!(merged[0].state.center_end, second.state.center_end);
+    assert_eq!(
+        f.index
+            .merge_or_dedup_viewports(&f.policy, &v.state, &wide.state, cfg)
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn utf8_every_byte_tiny_empty_and_sentence_snapping() {
+    let mut f = Fixture::new("unicode");
+    for (n, text) in ["", "🪐", "“天地”—— 😄. 未来\n\nHello! Who? Foo. 🪐“字” 🪐"]
+        .iter()
+        .enumerate()
+    {
+        let id = f.add(&n.to_string(), text);
+        for offset in 0..=text.len() + 1 {
+            for width in [1, 4, 8, 15, 32] {
+                let cfg = ViewportConfig {
+                    target_bytes: width,
+                    max_bytes: width.max(4) + 3,
+                    flank_bytes: 9,
+                    pan_step_bytes: usize::MAX,
+                    snap_to_sentence: true,
+                };
+                let view = f
+                    .index
+                    .materialize_viewport(&f.policy, id, "", Some(offset as u64), cfg)
+                    .unwrap();
+                check(&view, text, cfg);
+                for action in [
+                    ViewportAction::PanLeft,
+                    ViewportAction::PanRight,
+                    ViewportAction::Widen,
+                ] {
+                    let moved = f
+                        .index
+                        .adjust_viewport(&f.policy, &view.state, action, cfg)
+                        .unwrap();
+                    check(&moved, text, cfg);
+                }
+            }
+        }
+    }
+    let id = f.add("snap", "Outside. Center text! End.");
+    let v = f
+        .index
+        .materialize_viewport(
+            &f.policy,
+            id,
+            "",
+            Some(15),
+            ViewportConfig {
+                target_bytes: 14,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(v.center_text, "Center text! ");
+}
+
+#[test]
+fn stale_missing_symlink_and_nonlocal() {
+    let mut f = Fixture::new("stale");
+    let id = f.add("a", "unabridged original");
+    let cfg = ViewportConfig {
+        target_bytes: 4,
+        max_bytes: 8,
+        ..Default::default()
+    };
+    let mut r = f.index.get(&id).unwrap().clone();
+    r.source = SourceRef::EphemeralArtifact {
+        root_id: ROOT_WORKSPACE.into(),
+        rel_path: "a".into(),
+        origin_uri: None,
+        captured_at_ns: 0,
+        lifecycle: ArtifactLifecycle::Ephemeral,
+        expected_sha256: r.source_sha256,
+    };
+    r.pointer_id = PointerId::derive(&r.source, r.birth_role);
+    let artifact = f.index.insert(r).unwrap();
+    let v = f.view(artifact, "", cfg).unwrap();
+    assert_eq!(v.center_text, "unabridged original");
+    assert_eq!(
+        v,
+        f.index
+            .adjust_viewport(&f.policy, &v.state, ViewportAction::PanRight, cfg)
+            .unwrap()
+    );
+    let old = f.view(id, "", cfg).unwrap();
+    fs::write(f.dir.join("a"), "changed").unwrap();
+    assert!(matches!(
+        f.view(id, "", cfg),
+        Err(Error::PointerStale { .. })
+    ));
+    assert!(f
+        .index
+        .adjust_viewport(&f.policy, &old.state, ViewportAction::Widen, cfg)
+        .is_err());
+    fs::remove_file(f.dir.join("a")).unwrap();
+    assert!(matches!(
+        f.view(id, "", cfg),
+        Err(Error::SourceMissing { .. })
+    ));
+    symlink("elsewhere", f.dir.join("a")).unwrap();
+    assert!(matches!(
+        f.view(id, "", cfg),
+        Err(Error::PathOutsideAllowedRoot { .. })
+    ));
+}
+
+#[test]
+fn single_byte_pan_advances_across_emoji_and_cjk() {
+    let mut f = Fixture::new("pan");
+    let text = "a字“🪐”天地🪐";
+    let id = f.add("a", text);
+    let cfg = ViewportConfig {
+        target_bytes: 1,
+        max_bytes: 4,
+        flank_bytes: 0,
+        pan_step_bytes: 1,
+        snap_to_sentence: false,
+    };
+    let mut v = f
+        .index
+        .materialize_viewport(&f.policy, id, "", Some(0), cfg)
+        .unwrap();
+    for action in [ViewportAction::PanRight, ViewportAction::PanLeft] {
+        for _ in 0..text.len() {
+            let before = v.state.center_start;
+            let has_more = if action == ViewportAction::PanLeft {
+                v.has_left
+            } else {
+                v.has_right
+            };
+            v = f
+                .index
+                .adjust_viewport(&f.policy, &v.state, action, cfg)
+                .unwrap();
+            check(&v, text, cfg);
+            assert!(!v.center_text.is_empty());
+            if has_more {
+                assert_ne!(before, v.state.center_start);
+            }
+        }
+        if action == ViewportAction::PanLeft {
+            assert!(!v.has_left);
+        } else {
+            assert!(!v.has_right);
+        }
+    }
+}
+
+#[test]
+fn bounded_merge_and_idf_density() {
+    let mut f = Fixture::new("merge");
+    let text = format!(
+        "common {} Thule {} common",
+        "x".repeat(180),
+        "x".repeat(180)
+    );
+    let id = f.add("a", &text);
+    f.add("b", "common");
+    f.add("c", "common");
+    let cfg = ViewportConfig {
+        target_bytes: 80,
+        max_bytes: 90,
+        snap_to_sentence: false,
+        ..Default::default()
+    };
+    let a = f.view(id, "common Thule", cfg).unwrap();
+    assert_eq!(a.state.anchor_byte, text.find("Thule").unwrap() as u64);
+    let b = f
+        .index
+        .materialize_viewport(&f.policy, id, "", Some(a.state.anchor_byte + 50), cfg)
+        .unwrap();
+    let merged = f
+        .index
+        .merge_or_dedup_viewports(&f.policy, &a.state, &b.state, cfg)
+        .unwrap();
+    assert_eq!(merged.len(), 1);
+    check(&merged[0], &text, cfg);
+    assert_eq!(merged[0].center_text.len(), 90);
+    assert!(merged[0].center_text.contains(&a.center_text));
+    let mut bad = a.state;
+    bad.center_start = u64::MAX;
+    assert!(f
+        .index
+        .adjust_viewport(&f.policy, &bad, ViewportAction::PanLeft, cfg)
+        .is_err());
+}
+
+#[test]
+fn cpu_engine_rrf_and_viewport() {
+    let Some(model) = std::env::var_os("ANAMNESIS_TEST_MODEL_06B") else {
+        return;
+    };
+    let f = Fixture::new("engine");
+    let mut model = fovea_kv::Config::new(model.to_string_lossy());
+    model.ngl = 0;
+    model.n_ctx = 2048;
+    model.band0_sink_cap = 128;
+    model.band1_pool_cap = 1024;
+    model.band1_max_slots = 6;
+    model.band2_ring_cap = 512;
+    let mut config = EngineConfig::cpu_default(model, f.dir.join("warm"));
+    config
+        .logical_roots
+        .push((ROOT_WORKSPACE.into(), f.dir.clone()));
+    let mut engine = AnamnesisEngine::open(config).unwrap();
+    fs::write(f.dir.join("book"), "Thule lies across the sea").unwrap();
+    let id = engine
+        .ingest_local_file_rel(
+            ROOT_WORKSPACE,
+            "book",
+            Some((0, 5)),
+            BirthRole::External,
+            false,
+        )
+        .unwrap();
+    let hits = engine
+        .search_rrf("Thule", false, Default::default(), 1)
+        .unwrap();
+    assert_eq!(hits[0].pointer_id, id);
+    let v = engine
+        .materialize_viewport(id, "Thule", Default::default())
+        .unwrap();
+    assert_eq!(v.center_text, "Thule lies across the sea");
+    assert_eq!(count_open_nvidia_fds(), 0);
+}

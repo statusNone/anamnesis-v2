@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Anamnesis v2 Pointer Architecture — Safe Rust prototype built directly on standalone `fovea-kv`.
 
+pub mod bm25;
 pub mod coherency;
 pub mod engine;
 pub mod error;
@@ -15,9 +16,11 @@ pub mod query;
 pub mod semantic;
 pub mod sqlite_store;
 pub mod tiers;
+pub mod viewport;
 
 pub use fovea_kv;
 
+pub use bm25::{Bm25Config, Bm25Index, Bm25Sidecar, RrfConfig};
 pub use coherency::{check_coherency, summarize_latencies_us, CoherencyStatus, LatencySummary};
 pub use engine::{
     AnamnesisV2Engine, EngineConfig, GazeReinforcement, RecallOutcome, RefreshResult, WakeupTier,
@@ -58,6 +61,9 @@ pub use semantic::{
     text_to_jepa512_sketch, JepaSourceTag, JEPA_DIM, KEY_A2_MAX_TERMS,
 };
 pub use sqlite_store::{format_turn_window, SessionTurn, StateDb};
-pub use tiers::{
-    TierAccounting, TierPolicy, WarmCacheManager, WarmEntryInfo, MAX_CKVP_READ_BYTES,
+pub use tiers::{TierAccounting, TierPolicy, WarmCacheManager, WarmEntryInfo, MAX_CKVP_READ_BYTES};
+
+pub use viewport::{
+    AnchorLocator, MaterializedViewport, ViewportAction, ViewportConfig, ViewportFlank,
+    ViewportState, MAX_VIEWPORT_BYTES,
 };

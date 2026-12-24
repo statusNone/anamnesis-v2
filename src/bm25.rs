@@ -168,11 +168,11 @@ pub(crate) struct Cache {
 }
 
 impl PointerIndex {
-    fn live(&self) -> impl Iterator<Item = &PointerRecord> {
+    pub(crate) fn live(&self) -> impl Iterator<Item = &PointerRecord> {
         self.records().iter().filter(|r| active(r))
     }
 
-    fn corpus_digest(&self) -> [u8; 32] {
+    pub(crate) fn corpus_digest(&self) -> [u8; 32] {
         let mut sha = Sha256::new();
         for r in self.live() {
             sha.update(&r.pointer_id.0);
@@ -225,6 +225,21 @@ impl PointerIndex {
         cfg: RrfConfig,
         top_k: usize,
     ) -> Result<Vec<SearchHit>> {
+        Ok(self
+            .search_rrf_detailed(text, wsig, projector, cfg, top_k)?
+            .into_iter()
+            .map(|h| h.hit)
+            .collect())
+    }
+
+    pub fn search_rrf_detailed(
+        &self,
+        text: &str,
+        wsig: Option<&[f32]>,
+        projector: Option<&JepaProjector>,
+        cfg: RrfConfig,
+        top_k: usize,
+    ) -> Result<Vec<crate::DenseHit>> {
         let projected = wsig
             .filter(|s| !s.is_empty())
             .map(|s| project_signature(s, projector))
@@ -250,7 +265,7 @@ impl PointerIndex {
         projected: Option<&Projection>,
         cfg: RrfConfig,
         top_k: usize,
-    ) -> Result<Vec<SearchHit>> {
+    ) -> Result<Vec<crate::DenseHit>> {
         if [cfg.k_rrf, cfg.w_dense, cfg.w_bm25]
             .iter()
             .any(|v| !v.is_finite() || *v < 0.)
@@ -263,7 +278,7 @@ impl PointerIndex {
         let bm = self.bm25_index().scores(text, cfg.bm25)?;
         let live: Vec<_> = self.live().collect();
         let query = projected.map(|(v, t, f)| (v, *t, *f));
-        let (dense, matched) =
+        let (dense, matched, aliases) =
             self.compute_debiased_dense_scores(&live, query, &text_to_jepa512_sketch(text));
         let mut order: Vec<_> = (0..live.len()).filter(|&i| matched[i]).collect();
         let by_id = |i: usize, j: usize| live[i].pointer_id.cmp(&live[j].pointer_id);
@@ -298,12 +313,15 @@ impl PointerIndex {
         Ok(order
             .into_iter()
             .take(top_k)
-            .map(|i| SearchHit {
-                pointer_id: live[i].pointer_id,
-                hybrid_score: fused[i].min(f32::MAX as f64) as f32,
-                semantic_score: dense[i],
-                key_a2_score: bm[i] as f32,
-                dense_space_matched: matched[i],
+            .map(|i| crate::DenseHit {
+                matched_realized_alias: aliases[i],
+                hit: SearchHit {
+                    pointer_id: live[i].pointer_id,
+                    hybrid_score: fused[i].min(f32::MAX as f64) as f32,
+                    semantic_score: dense[i],
+                    key_a2_score: bm[i] as f32,
+                    dense_space_matched: matched[i],
+                },
             })
             .collect())
     }
@@ -317,6 +335,20 @@ impl AnamnesisEngine {
         cfg: RrfConfig,
         top_k: usize,
     ) -> Result<Vec<SearchHit>> {
+        Ok(self
+            .search_rrf_detailed(text, capture_query_wsig, cfg, top_k)?
+            .into_iter()
+            .map(|h| h.hit)
+            .collect())
+    }
+
+    pub fn search_rrf_detailed(
+        &mut self,
+        text: &str,
+        capture_query_wsig: bool,
+        cfg: RrfConfig,
+        top_k: usize,
+    ) -> Result<Vec<crate::DenseHit>> {
         let projection = self.capture_projection(text, capture_query_wsig)?;
         self.index()
             .rrf_projected(text, projection.as_ref(), cfg, top_k)

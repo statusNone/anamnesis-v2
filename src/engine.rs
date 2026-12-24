@@ -38,6 +38,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
+    /// Optional fovea calibration. Verify the model hash by default.
+    pub profile_path: Option<PathBuf>,
+    pub profile_strict_hash: bool,
     pub fovea_cfg: FoveaConfig,
     /// Number of transformer layers to offload to GPU (`0` = CPU-only default; e.g. `99` for GPU).
     /// When `0`, `AnamnesisV2Engine::open` strictly enforces `0` open `/dev/nvidia*` FDs.
@@ -70,6 +73,8 @@ impl EngineConfig {
             tier_policy: TierPolicy::default(),
             index_path: None,
             clippings_dir: None,
+            profile_path: None,
+            profile_strict_hash: true,
             jepa_projector_path: None,
             paginate_policy: PaginatePolicy::Off,
             logical_roots: Vec::new(),
@@ -115,10 +120,13 @@ pub struct GazeReinforcement {
 }
 
 pub struct AnamnesisV2Engine {
-    fovea: FoveaKv,
+    pub(crate) fovea: FoveaKv,
     model_info: ModelInfo,
     n_gpu_layers: i32,
-    index: PointerIndex,
+    pub(crate) index: PointerIndex,
+    arch: fovea_kv::ArchInfo,
+    bokeh_delta: i32,
+    layers: (i32, i32),
     warm: WarmCacheManager,
     policy: RootPolicy,
     ephemeral_policy: EphemeralPolicy,
@@ -150,6 +158,14 @@ impl AnamnesisV2Engine {
         }
         cfg.paginate_policy.validate()?;
         cfg.fovea_cfg.ngl = cfg.n_gpu_layers;
+
+        // The native reader opens with O_NOFOLLOW | O_NONBLOCK and checks fstat.
+        let delta = match &cfg.profile_path {
+            Some(path) => cfg
+                .fovea_cfg
+                .load_profile(path_to_strict_utf8(path)?, cfg.profile_strict_hash)?,
+            None => 1024,
+        };
 
         // Fail-fast on corrupt/NaN/FIFO JEPA projector weights before loading the LLM.
         let jepa_projector = match &cfg.jepa_projector_path {
@@ -211,7 +227,14 @@ impl AnamnesisV2Engine {
 
         let fovea = FoveaKv::open(&cfg.fovea_cfg)?;
         let model_info = fovea.model_info()?;
-        if cfg.n_gpu_layers == 0 && (model_info.open_nvidia_fds != 0 || count_open_nvidia_fds() != 0)
+        let arch = fovea.arch_info()?;
+        if cfg.profile_path.is_some() && arch.rope_bokeh_supported != (delta > 0) {
+            return Err(Error::InvalidArg(
+                "profile bokeh mode disagrees with model".into(),
+            ));
+        }
+        if cfg.n_gpu_layers == 0
+            && (model_info.open_nvidia_fds != 0 || count_open_nvidia_fds() != 0)
         {
             return Err(Error::InvalidArg(format!(
                 "GPU FD violation in CPU-only mode: model_info.open_nvidia_fds={} proc_fds={}",
@@ -252,6 +275,9 @@ impl AnamnesisV2Engine {
         warm.reconcile_on_reopen(&mut index, &policy, restored_step)?;
 
         Ok(Self {
+            bokeh_delta: if arch.rope_bokeh_supported { delta } else { 0 },
+            arch,
+            layers: (cfg.fovea_cfg.gaze_layer, cfg.fovea_cfg.wsig_layer),
             fovea,
             model_info,
             n_gpu_layers: cfg.n_gpu_layers,
@@ -270,6 +296,19 @@ impl AnamnesisV2Engine {
             tier1_loads: 0,
             tier2_wakeups: 0,
         })
+    }
+
+    pub fn arch_info(&self) -> &fovea_kv::ArchInfo {
+        &self.arch
+    }
+
+    pub fn bokeh_delta(&self) -> i32 {
+        self.bokeh_delta
+    }
+
+    /// Configured gaze and signature layers, in that order.
+    pub fn capture_layers(&self) -> (i32, i32) {
+        self.layers
     }
 
     pub fn n_gpu_layers(&self) -> i32 {
@@ -887,6 +926,16 @@ impl AnamnesisV2Engine {
         mode: MountMode,
         rope_delta: i32,
     ) -> Result<RecallOutcome> {
+        self.recall_protected(pointer_id, mode, rope_delta, &mut HashSet::new())
+    }
+
+    pub(crate) fn recall_protected(
+        &mut self,
+        pointer_id: PointerId,
+        mode: MountMode,
+        rope_delta: i32,
+        protected: &mut HashSet<PointerId>,
+    ) -> Result<RecallOutcome> {
         self.step_counter = self.step_counter.saturating_add(1);
         let rec_clone = self
             .index
@@ -1017,7 +1066,6 @@ impl AnamnesisV2Engine {
 
         // 2. Tier-specific load/wake-up
         let page_id = pointer_id.to_page_id();
-        let mut protected = HashSet::new();
         protected.insert(pointer_id);
 
         let (source_tier, updated_wsig, warm_to_remove, newly_loaded_hot) = match rec_clone.state {
@@ -1038,7 +1086,7 @@ impl AnamnesisV2Engine {
                     &ckvp_sha256,
                     &self.policy,
                 )?;
-                self.ensure_hot_capacity(n_tokens, &protected)?;
+                self.ensure_hot_capacity(n_tokens, protected)?;
                 let fd_path = format!("/proc/self/fd/{}", verified_file.as_raw_fd());
                 let _meta = self.fovea.pool_load_ckvp(&page_id, &fd_path)?;
                 drop(verified_file);
@@ -1068,7 +1116,7 @@ impl AnamnesisV2Engine {
                 let formatted =
                     format_memory_page(rec_clone.birth_role, &rec_clone.source, &resolved.bytes);
                 let est_tokens = self.fovea.tokenize(&formatted, false)?.len() as u32;
-                self.ensure_hot_capacity(est_tokens, &protected)?;
+                self.ensure_hot_capacity(est_tokens, protected)?;
                 let _meta = self.fovea.pool_encode_page(&page_id, &formatted)?;
                 let wsig = self.fovea.pool_get_wsig(&page_id).ok();
                 (WakeupTier::Tier2ColdReencode, wsig, None, true)
@@ -1144,7 +1192,7 @@ impl AnamnesisV2Engine {
     }
 
     /// Detects stale `LocalFile` / `EphemeralArtifact`, transitions old pointer to `Stale`,
-    /// optionally keeps old KV mounted at `BOKEH (Delta = +1024)` for `[compare]` history,
+    /// optionally keeps old KV mounted at calibrated `BOKEH` on RoPE for `[compare]` history,
     /// and ingests + mounts the fresh content at `SHARP (Delta = 0)` **strictly preserving
     /// `[byte_start, byte_end)` slice coordinates** (never silently widening a byte slice!).
     pub fn refresh_if_stale(
@@ -1248,16 +1296,16 @@ impl AnamnesisV2Engine {
         };
 
         if let Some(page_id) = existing_hot_pid {
-            if keep_old_as_bokeh_compare {
+            if keep_old_as_bokeh_compare && self.arch.rope_bokeh_supported {
                 self.fovea
-                    .pool_set_state(&page_id, fovea_kv::PageMode::Bokeh, 1024)?;
+                    .pool_set_state(&page_id, fovea_kv::PageMode::Bokeh, self.bokeh_delta)?;
                 old_bokeh_page_id = Some(page_id);
-                old_bokeh_delta = Some(1024);
+                old_bokeh_delta = Some(self.bokeh_delta);
             } else {
                 let _ = self.fovea.pool_evict(&page_id);
             }
         } else if let Some(warm_info) = self.warm.get(&pointer_id).cloned() {
-            if keep_old_as_bokeh_compare {
+            if keep_old_as_bokeh_compare && self.arch.rope_bokeh_supported {
                 let verified_file = self.warm.verify_and_open_ckvp(
                     &warm_info.ckvp_filename,
                     &warm_info.ckvp_sha256,
@@ -1269,10 +1317,10 @@ impl AnamnesisV2Engine {
                 let _ = self.fovea.pool_load_ckvp(&old_pid, &fd_path)?;
                 drop(verified_file);
                 self.fovea
-                    .pool_set_state(&old_pid, fovea_kv::PageMode::Bokeh, 1024)?;
+                    .pool_set_state(&old_pid, fovea_kv::PageMode::Bokeh, self.bokeh_delta)?;
                 let _ = self.warm.remove_warm(&pointer_id, &self.policy)?;
                 old_bokeh_page_id = Some(old_pid);
-                old_bokeh_delta = Some(1024);
+                old_bokeh_delta = Some(self.bokeh_delta);
             } else {
                 let _ = self.warm.remove_warm(&pointer_id, &self.policy)?;
             }
@@ -1361,6 +1409,21 @@ impl AnamnesisV2Engine {
     ) -> Result<Vec<SearchHit>> {
         let projection = self.capture_projection(query_text, capture_query_wsig)?;
         Ok(self.index.search_projected(
+            query_text,
+            projection.as_ref(),
+            self.jepa_projector.is_some(),
+            top_k,
+        ))
+    }
+
+    pub fn hybrid_retrieve_detailed(
+        &mut self,
+        query_text: &str,
+        capture_query_wsig: bool,
+        top_k: usize,
+    ) -> Result<Vec<crate::DenseHit>> {
+        let projection = self.capture_projection(query_text, capture_query_wsig)?;
+        Ok(self.index.projected_detailed(
             query_text,
             projection.as_ref(),
             self.jepa_projector.is_some(),

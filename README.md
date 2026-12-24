@@ -1,8 +1,8 @@
-# Anamnesis v2 — Content-Addressed KV Pointer Architecture
+# Anamnesis v2 — Content-Addressed KV Pointer Architecture (v1.4.0)
 
-Zero-duplication, content-addressed KV pointer index and three-tier cache manager written in safe, zero-dependency Rust on top of standalone `fovea-kv`.
+Zero-duplication, content-addressed KV pointer index and three-tier cache manager written in Rust on top of standalone `fovea-kv`, with no crates.io dependencies.
 
-Instead of duplicating prose, source code, or chat transcripts into a shadow vector database, `anamnesis-v2` stores compact (`~1.3 KB/entry`) logical root-relative pointers (`LocalFile`, `GitBlob`, `StateDbTurn`, `EphemeralArtifact`), verifies live file coherency in `< 50 us` via Dir-FD `openat(O_NOFOLLOW)`, and wakes dormant pointers on demand directly into `fovea-kv` Band-1 KV slots (`SHARP` or `+1024` `BOKEH` `[compare]`).
+Instead of duplicating prose, source code, or chat transcripts into a shadow vector database, `anamnesis-v2` stores compact (`~1.3 KB/entry`) logical root-relative pointers (`LocalFile`, `GitBlob`, `StateDbTurn`, `EphemeralArtifact`), verifies live file coherency in `< 50 us` via Dir-FD `openat(O_NOFOLLOW)`, and wakes dormant pointers on demand directly into `fovea-kv` Band-1 KV slots (`SHARP` or `BOKEH` `[compare]`).
 
 ## 4-Layer Architecture
 
@@ -18,7 +18,7 @@ Instead of duplicating prose, source code, or chat transcripts into a shadow vec
 | 2. Anamnesis v2 (Pure Rust, zero crates.io dependencies)              |
 |    - ANMP0002 compact pointer index (~1.3 KB/entry, zero raw text)    |
 |    - Dir-FD RootPolicy (openat O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)   |
-|    - < 50 us coherency + slice-preserving stale refresh (+1024 Bokeh) |
+|    - < 50 us coherency + slice-preserving stale refresh (RoPE Bokeh)  |
 |    - Three-tier KV cache (TierPolicy: Hot / bounded Warm / Cold)      |
 |    - EphemeralPolicy trial -> ANMC0001 PinnedClipping + WeakRef GC    |
 |    - Optional Good-View JEPA projector + Lex-Gated Key A2 fusion      |
@@ -82,9 +82,76 @@ cfg.tier_policy = TierPolicy::pointer_first_direct(); // max_warm_bytes = 0
 let engine = AnamnesisV2Engine::open(cfg)?;
 ```
 
-## Retrieval and optional projectors (v1.3.0)
+## Calibration and revision-aware recall
 
-With `EngineConfig::jepa_projector_path = None`, retrieval uses the raw layer-23 `W_sig` through the existing deterministic sparse projection to 512 FP16 values. Document centering and CSLS reduce hub bias, and Key A2 supplies lexical evidence. This default needs no trained weights.
+Use the Rust binding and native library from `fovea-kv` v2.0.0. `EngineConfig::cpu_default` still starts with zero offloaded layers and no profile. Existing exhaustive Rust struct literals need two more fields, `profile_path: None` and `profile_strict_hash: true`. The `ANMP0002` v4 and `ANMB0001` layouts, dynamic viewports and `SearchHit` are unchanged.
+
+```rust
+use anamnesis_v2::{AnamnesisEngine, EngineConfig, Revision, fovea_kv::Config};
+
+let mut cfg = EngineConfig::cpu_default(Config::new(model), warm_dir);
+cfg.profile_path = Some(profile_path); // <gguf_sha256>.fovea.json
+let mut engine = AnamnesisEngine::open(cfg)?;
+engine.register_revision(old, Revision {
+    lineage_id: "manual".into(), supersedes: None, captured_at_ns: 1,
+})?;
+engine.register_revision(new, Revision {
+    lineage_id: "manual".into(), supersedes: Some(old), captured_at_ns: 2,
+})?;
+let (plan, outcomes) = engine.recall_with_supersession(&[old, new, old])?;
+```
+
+The v1.1 and v2.0 profile readers reject leaf symlinks and non-regular files. Strict mode verifies the GGUF hash before applying gaze and signature layers. `capture_layers()`, `bokeh_delta()` and `arch_info()` expose the settings and the model's global attention count, hybrid status and RoPE capabilities. Without calibration, RoPE recall defaults to a delta of 1,024.
+
+`TemporalLineage` is in memory. Register each chain oldest first after opening an index. Each append must name its current tip, preventing cycles, forks and missing parents. Explicit edges determine succession even with clock skew. `revisions()` lists metadata by lineage, capture time and pointer ID. `resolve_supersession` plans without touching KV. Recall promotes the newest active revision to SHARP at zero delta, once per chain. It skips stale and tombstoned records. RoPE models mount older active revisions as BOKEH. NoPE models deactivate previously mounted older pages and return their IDs in `offstage_superseded` for pagination or comparison. Size the hot pool for the complete plan.
+
+## Dense sidecars and ★ realized concepts
+
+Both optional formats store numeric data only. They bind to the ordered live pointer IDs and source hashes and use a versioned header, CRC32 and trailing SHA-256. Use `save_atomic_under_root` and `load_verified_under_root` with a registered directory. The 64 MiB read limit applies to each file.
+
+- **Sub-anchors** (`ANMS0001`). Call `SubAnchorSidecar::build(index, projector.fingerprint(), &rows, debias)` with one row per active pointer in index order. Each row contains one to four 512-dimensional vectors. The builder normalizes them and stores FP16 on disk. Install the result with `set_sub_anchors(Some(bank))`. Matching dense searches take the maximum dot product over each pointer's anchors. Optional centering and CSLS exclude sibling anchors from the neighborhood and subtract the penalty before taking the maximum. A corpus or projector mismatch falls back to ordinary ingest scoring.
+- **Aliases** (`ANMR0001`). Call `engine.attach_realized_concept(id, &vector, captured_at_ns, peak_gaze_mass, entropy_nats)` with raw W_sig or an already projected 512-vector in the active space. A standalone index interprets 512-vectors in the record's space and accepts raw signatures for deterministic projections. Each pointer keeps up to four aliases ordered by descending gaze mass and then recency. A cosine above 0.98 counts as a duplicate. The return value indicates whether the store changed. The ingest vector stays intact.
+- Use `realized_aliases(id)` or `iter_realized_pointers()` for the ★ filter. Save with `index.realized.save_atomic_under_root(policy, root, path, index)`. Restore with `RealizedConceptSidecar::load_verified_under_root(policy, root, path, index)` and `engine.set_realized_concepts(sidecar)`. Search takes the best compatible dense score. `hybrid_retrieve_detailed`, `search_rrf_detailed` and saturated hits expose `matched_realized_alias` alongside the original hit.
+
+## Saturation-aware retrieval
+
+```rust
+use anamnesis_v2::SaturationGateConfig;
+let cfg = SaturationGateConfig::default();
+let hits = engine.search_saturated(query, true, cfg, 5)?;
+let parts = engine.search_saturated_decomposed(compound_query, true, cfg, 5)?;
+```
+
+Each result includes the hit and its originating subquery's `RetrievalRegime`. The gate uses raw Okapi scores to choose a pool, then min-max normalizes both channels within it. Exact ties use ascending pointer ID. A constant channel contributes zero.
+
+| Regime | Default condition | Pool | BM25 weight |
+| --- | --- | --- | ---: |
+| Blind | peak below 8 | all active | 0.15, or 0 at zero peak |
+| Saturated | peak at least 8 and third/first at least 0.80 | up to 32 positive BM25 leaders | 0.35 |
+| Sharp | remaining high peaks | all active | 0.65 |
+
+### CPU replay with JEPA v3.1
+
+Each cell counts queries with **any** gold target at rank 1 / within the first 5. This differs from the all-anchor v1.3.0 scoreboard below. Book searches used archived BM25 and four-anchor scores. B1 and B2 used per-vault BM25 and MaxSim from archived signature vectors. No parameters were fit on these suites.
+
+| Suite | Queries | BM25 | MaxSim | Gate | Blind / saturated / sharp |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 30 books | 40 | 27 / 38 | 7 / 22 | 27 / 36 | 0 / 4 / 36 |
+| 5 books | 35 | 26 / 34 | 16 / 26 | 29 / 34 | 0 / 6 / 29 |
+| B1, entity-bearing | 66 | 59 / 65 | 54 / 63 | 61 / 66 | 0 / 5 / 61 |
+| B2, entity-free | 48 | 24 / 40 | 37 / 44 | 33 / 45 | 15 / 7 / 26 |
+
+Across the 189 queries, the gate placed a gold target first 150 times, compared with 136 for BM25. It improved first-hit accuracy on three suites. On 30 books it tied BM25 at rank one and lost two top-five hits. Dense-only led B2 at rank one.
+
+Set `ANAMNESIS_TEST_MAXSIM_DIR` to a directory containing `v31_maxsim_std.safetensors`, `rust_parity_vectors_100.npz` and `v31_winner_maxsim_30book_bank_f32.npz`. Run `cargo test --release --offline --test dense_jepa live_maxsim -- --nocapture`. The 600 projected vectors had maximum absolute error 5.22e-7 and minimum cosine above 0.99999999999. A prepared FP32 scan of 21,776 anchors reproduced all 40 ordered top-five lists in 6.41–6.47 ms median and 6.48–6.89 ms p95 per query across two runs, excluding projection and sorting. This parity check precedes optional FP16 storage.
+
+For live recall tests, set `ANAMNESIS_TEST_PROFILE` alongside the small model, or pair `ANAMNESIS_TEST_MODEL_PARTIAL` and `ANAMNESIS_TEST_MODEL_NOPE` with their corresponding `ANAMNESIS_TEST_PROFILE_PARTIAL` and `ANAMNESIS_TEST_PROFILE_NOPE`. Each run needs a compatible native backend. With the 4B model, `ANAMNESIS_TEST_PROFILE_4B` and the MaxSim directory enabled, the layer-30 alias regression promoted the third-ranked pointer to first without changing the serialized ingest index.
+
+For the separate gate regression, set `ANAMNESIS_TEST_SCORE_ROWS` to the exported binary rows and run `cargo test --release --offline --test replay -- --nocapture`. Each little-endian row starts with a suite byte (30, 5, 1 or 2) and a u32 candidate count. Each candidate contains a 16-byte pointer ID, f64 BM25 score, f32 dense score and one gold-membership byte. Vault rows use the original page ordinal as a big-endian 16-byte ID for stable ties.
+
+## Retrieval and optional projectors
+
+With `EngineConfig::jepa_projector_path = None`, retrieval uses the configured layer's raw `W_sig` through the existing deterministic sparse projection to 512 FP16 values. Document centering and CSLS reduce hub bias, and Key A2 supplies lexical evidence. This default needs no trained weights.
 
 Set `jepa_projector_path` to a regular file to enable a trained projector. `JepaProjector::load_from_path` automatically recognizes the following formats.
 
@@ -137,7 +204,7 @@ The locator searches the span plus half the target width on each side. It scores
 
 Use `center_text` for SHARP and the adjoining left and right flanks for BOKEH. Materialization leaves the KV pool unchanged. For overlapping centers in one file the merge helper preserves the first center and extends toward the second up to the cap. Git blobs, database turns and ephemeral artifacts return the exact verified span without flanks or navigation.
 
-### CPU retrieval check on the sealed 30-book corpus
+### v1.3.0 CPU retrieval check on the sealed 30-book corpus
 
 The index contains 5,444 chunks with deterministic raw W_sig projections. Each of the 40 factual questions (20 A, 10 B, 10 S) used one CPU-captured Qwen3-4B-Instruct-2507-Q6_K signature shared across methods. The table counts questions with **every expected anchor pointer** in the first K hits, including both pointers for Part B. Part S counts top-one dynamic centers containing the gold anchor and all required answer groups in the correct book.
 
@@ -151,7 +218,7 @@ The index contains 5,444 chunks with deterministic raw W_sig projections. Each o
 
 Full BM25 gave the best early factual precision here. Equal-weight RRF demoted strong lexical hits, even though its top-30 coverage improved over the legacy hybrid. For factual lookups, `RrfConfig { w_dense: 0.0, ..Default::default() }` selects lexical ranking when terms match. Given the expected Part S anchor pointer, the original fixed span contained both anchor and answer in 0/10 cases and the default dynamic center in 10/10.
 
-A separate CPU check with the trained Stage 74 projector showed why zero lexical hits matter. The conceptual Landauer question with “memory” had no shared terms and retained the correct dense winner. With “memory state”, the lone match on “state” promoted an unrelated page to first under equal RRF. The existing gated hybrid retained the correct result on the original prompt. Keep that path for conceptual workloads with incidental lexical overlap.
+A separate CPU check with the trained Good-View projector showed why zero lexical hits matter. The conceptual Landauer question with “memory” had no shared terms and retained the correct dense winner. With “memory state”, the lone match on “state” promoted an unrelated page to first under equal RRF. The existing gated hybrid retained the correct result on the original prompt. Keep that path for conceptual workloads with incidental lexical overlap.
 
 The full sidecar occupied 1,209,000 bytes. In a release build, 120 warm top-30 searches per RRF mode measured 1.90/2.01 ms median/p95 for stored terms and 1.96/2.02 ms for full terms. These timings exclude signature capture and first-use cache construction. The initial legacy search including CSLS construction took 1.73 s. Fast-path coherency across 5,444 records measured 3.01/3.25 µs median/p95.
 

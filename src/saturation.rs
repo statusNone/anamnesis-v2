@@ -1,0 +1,255 @@
+// SPDX-License-Identifier: MIT
+//! BM25 confidence gating with local reranking of a saturated lexical pool.
+use crate::{
+    index::{project_signature, Projection},
+    *,
+};
+use std::collections::HashSet;
+
+#[derive(Debug, Clone, Copy)]
+pub struct SaturationGateConfig {
+    pub tau_low: f64,
+    pub tau_sat: f64,
+    pub sat_pool_k: usize,
+    pub sharp_w_bm25: f64,
+    pub sat_w_bm25: f64,
+    pub blind_w_bm25: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetrievalRegime {
+    Blind,
+    Saturated,
+    Sharp,
+}
+
+#[derive(Debug, Clone)]
+pub struct DenseHit {
+    pub hit: SearchHit,
+    pub matched_realized_alias: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SaturatedHit {
+    pub hit: SearchHit,
+    pub regime: RetrievalRegime,
+    pub matched_realized_alias: bool,
+}
+
+impl Default for SaturationGateConfig {
+    fn default() -> Self {
+        Self {
+            tau_low: 8.,
+            tau_sat: 0.80,
+            sat_pool_k: 32,
+            sharp_w_bm25: 0.65,
+            sat_w_bm25: 0.35,
+            blind_w_bm25: 0.15,
+        }
+    }
+}
+
+impl SaturationGateConfig {
+    pub fn validate(&self) -> Result<()> {
+        if !self.tau_low.is_finite()
+            || self.tau_low <= 0.
+            || self.sat_pool_k == 0
+            || self.tau_sat <= 0.
+            || [
+                self.tau_sat,
+                self.sharp_w_bm25,
+                self.sat_w_bm25,
+                self.blind_w_bm25,
+            ]
+            .iter()
+            .any(|v| !(0.0..=1.).contains(v))
+        {
+            return Err(Error::InvalidArg("invalid saturation configuration".into()));
+        }
+        Ok(())
+    }
+
+    /// Score aligned, already computed rows, e.g. for replaying a frozen bank.
+    pub fn rank(
+        &self,
+        ids: &[PointerId],
+        bm: &[f64],
+        dense: &[f32],
+        top_k: usize,
+    ) -> Result<Vec<SaturatedHit>> {
+        self.fuse(ids, bm, dense, None, top_k)
+    }
+
+    fn fuse(
+        &self,
+        ids: &[PointerId],
+        bm: &[f64],
+        dense: &[f32],
+        flags: Option<(&[bool], &[bool])>,
+        top_k: usize,
+    ) -> Result<Vec<SaturatedHit>> {
+        self.validate()?;
+        if flags.is_some_and(|(m, a)| m.len() != ids.len() || a.len() != ids.len())
+            || ids.len() != bm.len()
+            || bm.len() != dense.len()
+            || bm.iter().any(|&b| !(0.0..=f32::MAX as f64).contains(&b))
+            || dense.iter().any(|d| !d.is_finite())
+        {
+            return Err(Error::InvalidArg("invalid saturation score row".into()));
+        }
+        if ids.is_empty() || top_k == 0 {
+            return Ok(Vec::new());
+        }
+        let mut pool: Vec<_> = (0..ids.len()).collect();
+        pool.sort_unstable_by(|&a, &b| bm[b].total_cmp(&bm[a]).then(ids[a].cmp(&ids[b])));
+        let peak = bm[pool[0]];
+        let (regime, w) = if peak < self.tau_low {
+            (
+                RetrievalRegime::Blind,
+                if peak == 0. { 0. } else { self.blind_w_bm25 },
+            )
+        } else if pool.get(2).is_some_and(|&i| bm[i] / peak >= self.tau_sat) {
+            pool.truncate(self.sat_pool_k);
+            pool.retain(|&i| bm[i] > 0.);
+            (RetrievalRegime::Saturated, self.sat_w_bm25)
+        } else {
+            (RetrievalRegime::Sharp, self.sharp_w_bm25)
+        };
+        let matched = |i: usize| flags.is_none_or(|(m, _)| m[i]);
+        let min_bm = pool.last().map_or(0., |&i| bm[i]);
+        let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+        for &i in &pool {
+            if matched(i) {
+                low = low.min(dense[i] as f64);
+                high = high.max(dense[i] as f64);
+            }
+        }
+        let norm = |x: f64, l: f64, h: f64| if h > l { (x - l) / (h - l) } else { 0. };
+        let mut ranked: Vec<_> = pool
+            .into_iter()
+            .map(|i| {
+                let d = if matched(i) {
+                    norm(dense[i] as f64, low, high)
+                } else {
+                    0.
+                };
+                (i, w * norm(bm[i], min_bm, peak) + (1. - w) * d)
+            })
+            .collect();
+        ranked.sort_unstable_by(|&(a, x), &(b, y)| y.total_cmp(&x).then(ids[a].cmp(&ids[b])));
+        Ok(ranked
+            .into_iter()
+            .take(top_k)
+            .map(|(i, score)| SaturatedHit {
+                hit: SearchHit {
+                    pointer_id: ids[i],
+                    hybrid_score: score as f32,
+                    semantic_score: dense[i],
+                    key_a2_score: bm[i] as f32,
+                    dense_space_matched: matched(i),
+                },
+                regime,
+                matched_realized_alias: flags.is_some_and(|(_, a)| a[i]),
+            })
+            .collect())
+    }
+}
+
+fn decompose<T>(
+    parts: &[T],
+    cfg: SaturationGateConfig,
+    k: usize,
+    mut search: impl FnMut(&T) -> Result<Vec<SaturatedHit>>,
+) -> Result<Vec<SaturatedHit>> {
+    cfg.validate()?;
+    if parts.len() > query::MAX_PARTS {
+        return Err(Error::InvalidArg(
+            "expected at most four sub-queries".into(),
+        ));
+    }
+    let rows: Vec<_> = parts.iter().map(&mut search).collect::<Result<_>>()?;
+    let mut seen = HashSet::new();
+    let depth = rows.iter().map(Vec::len).max().unwrap_or_default();
+    Ok((0..depth)
+        .flat_map(|rank| rows.iter().filter_map(move |row| row.get(rank)))
+        .filter(|h| seen.insert(h.hit.pointer_id))
+        .take(k)
+        .cloned()
+        .collect())
+}
+
+impl PointerIndex {
+    pub fn search_saturated(
+        &self,
+        text: &str,
+        wsig: Option<&[f32]>,
+        projector: Option<&JepaProjector>,
+        cfg: SaturationGateConfig,
+        k: usize,
+    ) -> Result<Vec<SaturatedHit>> {
+        if wsig.is_some_and(|v| v.iter().any(|x| !x.is_finite())) {
+            return Err(Error::InvalidArg("invalid query signature".into()));
+        }
+        let projected = wsig
+            .filter(|v| !v.is_empty())
+            .map(|v| project_signature(v, projector))
+            .transpose()?;
+        self.saturated_projected(text, projected.as_ref(), cfg, k)
+    }
+    fn saturated_projected(
+        &self,
+        text: &str,
+        projected: Option<&Projection>,
+        cfg: SaturationGateConfig,
+        k: usize,
+    ) -> Result<Vec<SaturatedHit>> {
+        cfg.validate()?;
+        if k == 0 {
+            return Ok(Vec::new());
+        }
+        let bm = self.bm25_index().scores(text, Bm25Config::default())?;
+        let live: Vec<_> = self.live().collect();
+        let ids: Vec<_> = live.iter().map(|r| r.pointer_id).collect();
+        let query = projected.map(|(v, t, f)| (v, *t, *f));
+        let (dense, matched, aliases) =
+            self.compute_debiased_dense_scores(&live, query, &text_to_jepa512_sketch(text));
+        cfg.fuse(&ids, &bm, &dense, Some((&matched, &aliases)), k)
+    }
+    pub fn search_saturated_decomposed(
+        &self,
+        parts: &[(&str, Option<&[f32]>)],
+        projector: Option<&JepaProjector>,
+        cfg: SaturationGateConfig,
+        k: usize,
+    ) -> Result<Vec<SaturatedHit>> {
+        decompose(parts, cfg, k, |&(text, sig)| {
+            self.search_saturated(text, sig, projector, cfg, k)
+        })
+    }
+}
+impl AnamnesisEngine {
+    pub fn search_saturated(
+        &mut self,
+        text: &str,
+        capture: bool,
+        cfg: SaturationGateConfig,
+        k: usize,
+    ) -> Result<Vec<SaturatedHit>> {
+        cfg.validate()?;
+        let projected = self.capture_projection(text, capture)?;
+        self.index
+            .saturated_projected(text, projected.as_ref(), cfg, k)
+    }
+    pub fn search_saturated_decomposed(
+        &mut self,
+        text: &str,
+        capture: bool,
+        cfg: SaturationGateConfig,
+        k: usize,
+    ) -> Result<Vec<SaturatedHit>> {
+        let parts = split_compound_query(text);
+        decompose(&parts, cfg, k, |part| {
+            self.search_saturated(part, capture, cfg, k)
+        })
+    }
+}

@@ -38,11 +38,11 @@ const CSLS_ANCHOR_SAMPLE: usize = 1024;
 type DenseSpaceKey = (u8, [u8; 8]);
 
 #[derive(Debug, Clone)]
-struct DebiasedSpaceEntry {
-    /// Unit-normalized (and corpus-mean-centered when M >= 3) document vector.
-    vec: [f32; JEPA_DIM],
-    /// Local CSLS hubness penalty `0.5 * (r_T(d) - mean_r_T)` (0.0 when M < CSLS_MIN_DOCS).
-    r_t_penalty: f32,
+pub(crate) struct DebiasedSpaceEntry {
+    /// Unit-normalized document or sub-anchor vector.
+    pub(crate) vec: [f32; JEPA_DIM],
+    /// Local CSLS hubness penalty `0.5 * (r_T(d) - mean_r_T)`.
+    pub(crate) r_t_penalty: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -52,7 +52,7 @@ struct DenseDebiasCache {
     spaces: HashMap<DenseSpaceKey, Vec<(usize, DebiasedSpaceEntry)>>,
 }
 
-fn decode_unit_f32(v16: &[u16; JEPA_DIM]) -> [f32; JEPA_DIM] {
+pub(crate) fn decode_unit_f32(v16: &[u16; JEPA_DIM]) -> [f32; JEPA_DIM] {
     let mut out = [0.0f32; JEPA_DIM];
     let mut norm_sq = 0.0f64;
     for i in 0..JEPA_DIM {
@@ -71,7 +71,7 @@ fn decode_unit_f32(v16: &[u16; JEPA_DIM]) -> [f32; JEPA_DIM] {
 }
 
 #[inline]
-fn dot_512(a: &[f32; JEPA_DIM], b: &[f32; JEPA_DIM]) -> f32 {
+pub(crate) fn dot_512(a: &[f32; JEPA_DIM], b: &[f32; JEPA_DIM]) -> f32 {
     let mut s = 0.0f32;
     for i in 0..JEPA_DIM {
         s += a[i] * b[i];
@@ -79,18 +79,22 @@ fn dot_512(a: &[f32; JEPA_DIM], b: &[f32; JEPA_DIM]) -> f32 {
     s
 }
 
-fn build_space_entries(items: &[(usize, [u16; JEPA_DIM])]) -> Vec<(usize, DebiasedSpaceEntry)> {
+pub(crate) fn build_space_entries(
+    items: &[(usize, [u16; JEPA_DIM])],
+    sub: bool,
+) -> Vec<(usize, DebiasedSpaceEntry)> {
     let m = items.len();
     let mut raw: Vec<[f32; JEPA_DIM]> = Vec::with_capacity(m);
     for (_, v16) in items {
         raw.push(decode_unit_f32(v16));
     }
 
+    let debias = m >= CSLS_MIN_DOCS || (sub && m > 1);
     // 1. Document corpus mean-centering (`d_c = normalize(d - mu)`) for M >= CSLS_MIN_DOCS (8)
     //    removes shared format/anisotropy cones on multi-document corpora without introducing
     //    high-variance sample-mean distortion on tiny (< 8 doc) indexes or query vectors.
     let mut centered: Vec<[f32; JEPA_DIM]> = Vec::with_capacity(m);
-    if m >= CSLS_MIN_DOCS {
+    if debias {
         let mut mu = [0.0f64; JEPA_DIM];
         for v in &raw {
             for d in 0..JEPA_DIM {
@@ -126,7 +130,7 @@ fn build_space_entries(items: &[(usize, [u16; JEPA_DIM])]) -> Vec<(usize, Debias
     // 2. Local CSLS neighborhood mean `r_T(d)` for M >= 8 (`K = min(10, M / 4)`):
     //    penalizes high-density hub chunks while keeping mean penalty zero-centered.
     let mut penalties = vec![0.0f32; m];
-    if m >= CSLS_MIN_DOCS {
+    if debias {
         let k = (m / 4).clamp(2, CSLS_MAX_K);
         let anchor_indices: Vec<usize> = if m <= CSLS_EXACT_LIMIT {
             (0..m).collect()
@@ -142,7 +146,8 @@ fn build_space_entries(items: &[(usize, [u16; JEPA_DIM])]) -> Vec<(usize, Debias
             top_buf.clear();
             let vi = &centered[i];
             for &j in &anchor_indices {
-                if j == i {
+                // Sub-anchors belonging to the same pointer are never neighbors.
+                if items[j].0 == items[i].0 {
                     continue;
                 }
                 let sim = dot_512(vi, &centered[j]);
@@ -204,6 +209,9 @@ pub struct SearchHit {
 
 #[derive(Debug, Default)]
 pub struct PointerIndex {
+    pub(crate) anchors: Option<std::sync::Arc<crate::SubAnchorSidecar>>,
+    pub realized: crate::RealizedConceptSidecar,
+    pub lineage: crate::TemporalLineage,
     records: Vec<PointerRecord>,
     by_id: HashMap<PointerId, usize>,
     pub(crate) revision: u64,
@@ -215,6 +223,9 @@ impl Clone for PointerIndex {
     fn clone(&self) -> Self {
         Self {
             records: self.records.clone(),
+            anchors: self.anchors.clone(),
+            realized: self.realized.clone(),
+            lineage: self.lineage.clone(),
             by_id: self.by_id.clone(),
             revision: self.revision,
             lexical: Mutex::new(self.lexical.lock().unwrap_or_else(|e| e.into_inner()).clone()),
@@ -533,7 +544,7 @@ impl PointerIndex {
         }
         let mut spaces = HashMap::with_capacity(grouped.len());
         for (key, items) in grouped {
-            spaces.insert(key, build_space_entries(&items));
+            spaces.insert(key, build_space_entries(&items, false));
         }
         DenseDebiasCache {
             revision: self.revision,
@@ -546,10 +557,48 @@ impl PointerIndex {
         live: &[&PointerRecord],
         query_projector: Option<(&[u16; JEPA_DIM], JepaSourceTag, [u8; 8])>,
         query_jepa_text: &[u16; JEPA_DIM],
-    ) -> (Vec<f32>, Vec<bool>) {
+    ) -> (Vec<f32>, Vec<bool>, Vec<bool>) {
         let q_text_u = decode_unit_f32(query_jepa_text);
         let q_proj_u = query_projector.map(|(qv, qtag, qfp)| (decode_unit_f32(qv), qtag, qfp));
 
+        let bank = q_proj_u
+            .as_ref()
+            .and_then(|(q, t, f)| self.anchor_scores(q, *t, *f));
+        let (mut dense_scores, mut space_matched) = if let Some(scores) = bank {
+            (scores, vec![true; live.len()])
+        } else {
+            self.ingest_scores(live, &q_text_u, q_proj_u.as_ref())
+        };
+        let mut aliases = vec![false; live.len()];
+        for (i, r) in live.iter().enumerate() {
+            for a in self.realized_aliases(r.pointer_id) {
+                let q = if a.source == JepaSourceTag::TextSketch512 {
+                    &q_text_u
+                } else if let Some((q, _, _)) = q_proj_u
+                    .as_ref()
+                    .filter(|(_, t, f)| *t == a.source && *f == a.projector_fp)
+                {
+                    q
+                } else {
+                    continue;
+                };
+                let score = dot_512(q, &a.vector);
+                if !space_matched[i] || score > dense_scores[i] {
+                    dense_scores[i] = score;
+                    aliases[i] = true;
+                    space_matched[i] = true;
+                }
+            }
+        }
+        (dense_scores, space_matched, aliases)
+    }
+
+    fn ingest_scores(
+        &self,
+        live: &[&PointerRecord],
+        q_text_u: &[f32; JEPA_DIM],
+        q_proj_u: Option<&([f32; JEPA_DIM], JepaSourceTag, [u8; 8])>,
+    ) -> (Vec<f32>, Vec<bool>) {
         let mut guard = match self.debias_cache.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
@@ -567,9 +616,9 @@ impl PointerIndex {
         if let Some(cache) = guard.as_ref() {
             for (&(tag, fp), entries) in &cache.spaces {
                 let query = if tag == JepaSourceTag::TextSketch512 as u8 {
-                    &q_text_u
-                } else if let Some((q, _, _)) = q_proj_u.as_ref()
-                    .filter(|(_, t, f)| *t as u8 == tag && *f == fp)
+                    q_text_u
+                } else if let Some((q, _, _)) =
+                    q_proj_u.filter(|(_, t, f)| *t as u8 == tag && *f == fp)
                 {
                     q
                 } else {
@@ -608,14 +657,24 @@ impl PointerIndex {
         use_lex_gated: bool,
         top_k: usize,
     ) -> Vec<SearchHit> {
+        self.projected_detailed(text, projected, use_lex_gated, top_k)
+            .into_iter()
+            .map(|h| h.hit)
+            .collect()
+    }
+
+    pub(crate) fn projected_detailed(
+        &self,
+        text: &str,
+        projected: Option<&Projection>,
+        use_lex_gated: bool,
+        top_k: usize,
+    ) -> Vec<crate::DenseHit> {
         let sketch = text_to_jepa512_sketch(text);
         let key = extract_key_a2(text);
         let query = projected.map(|(vec, tag, fp)| (vec, *tag, *fp));
-        if use_lex_gated {
-            self.search_lex_gated(query, &sketch, &key, top_k)
-        } else {
-            self.search_hybrid(query, &sketch, &key, 0.35, 0.65, top_k)
-        }
+        let weights = (!use_lex_gated).then_some((0.35, 0.65));
+        self.hybrid_detailed(query, &sketch, &key, weights, top_k)
     }
 
     /// Hybrid (`W_sig/JEPA + Key A2`) retrieval across all live (non-stale, non-tombstoned) pointers
@@ -631,53 +690,16 @@ impl PointerIndex {
         w_lex: f32,
         top_k: usize,
     ) -> Vec<SearchHit> {
-        let live: Vec<&PointerRecord> = self
-            .records
-            .iter()
-            .filter(|r| !matches!(r.state, PointerState::Stale { .. } | PointerState::Tombstoned))
-            .collect();
-        if live.is_empty() || top_k == 0 {
-            return Vec::new();
-        }
-        let mut df: HashMap<u64, usize> = HashMap::new();
-        for rec in &live {
-            for &(h, _) in &rec.key_a2 {
-                *df.entry(h).or_insert(0) += 1;
-            }
-        }
-        let n_docs = live.len();
-        let (dense_scores, space_matched) =
-            self.compute_debiased_dense_scores(&live, query_projector, query_jepa_text);
-
-        let mut hits: Vec<SearchHit> = live
-            .iter()
-            .enumerate()
-            .map(|(i, rec)| {
-                let sem = dense_scores[i];
-                let matched = space_matched[i];
-                let lex = key_a2_similarity(query_key_a2, &rec.key_a2, &df, n_docs);
-                let hybrid = if matched {
-                    w_sem * sem + w_lex * lex
-                } else {
-                    w_lex * lex
-                };
-                SearchHit {
-                    pointer_id: rec.pointer_id,
-                    hybrid_score: hybrid,
-                    semantic_score: sem,
-                    key_a2_score: lex,
-                    dense_space_matched: matched,
-                }
-            })
-            .collect();
-
-        hits.sort_by(|a, b| {
-            b.hybrid_score
-                .total_cmp(&a.hybrid_score)
-                .then_with(|| a.pointer_id.cmp(&b.pointer_id))
-        });
-        hits.truncate(top_k);
-        hits
+        self.hybrid_detailed(
+            query_projector,
+            query_jepa_text,
+            query_key_a2,
+            Some((w_sem, w_lex)),
+            top_k,
+        )
+        .into_iter()
+        .map(|h| h.hit)
+        .collect()
     }
 
     /// Hubness-debiased (`doc mean-centering + local CSLS`) + Absolute-Confidence Lexical-Gated
@@ -691,10 +713,29 @@ impl PointerIndex {
         query_key_a2: &[(u64, u16)],
         top_k: usize,
     ) -> Vec<SearchHit> {
+        self.hybrid_detailed(query_projector, query_jepa_text, query_key_a2, None, top_k)
+            .into_iter()
+            .map(|h| h.hit)
+            .collect()
+    }
+
+    fn hybrid_detailed(
+        &self,
+        query_projector: Option<(&[u16; JEPA_DIM], JepaSourceTag, [u8; 8])>,
+        query_jepa_text: &[u16; JEPA_DIM],
+        query_key_a2: &[(u64, u16)],
+        weights: Option<(f32, f32)>,
+        top_k: usize,
+    ) -> Vec<crate::DenseHit> {
         let live: Vec<&PointerRecord> = self
             .records
             .iter()
-            .filter(|r| !matches!(r.state, PointerState::Stale { .. } | PointerState::Tombstoned))
+            .filter(|r| {
+                !matches!(
+                    r.state,
+                    PointerState::Stale { .. } | PointerState::Tombstoned
+                )
+            })
             .collect();
         if live.is_empty() || top_k == 0 {
             return Vec::new();
@@ -706,7 +747,7 @@ impl PointerIndex {
             }
         }
         let n_docs = live.len();
-        let (dense_scores, space_matched) =
+        let (dense_scores, space_matched, aliases) =
             self.compute_debiased_dense_scores(&live, query_projector, query_jepa_text);
 
         let mut lex_scores = Vec::with_capacity(live.len());
@@ -714,29 +755,45 @@ impl PointerIndex {
             lex_scores.push(key_a2_similarity(query_key_a2, &rec.key_a2, &df, n_docs));
         }
 
-        let fused = if live.len() == 1 && !space_matched[0] {
+        let fused = if let Some((w_sem, w_lex)) = weights {
+            lex_scores
+                .iter()
+                .enumerate()
+                .map(|(i, &lex)| {
+                    if space_matched[i] {
+                        w_sem * dense_scores[i] + w_lex * lex
+                    } else {
+                        w_lex * lex
+                    }
+                })
+                .collect()
+        } else if live.len() == 1 && !space_matched[0] {
             vec![lex_scores[0]]
         } else {
             lex_gated_hybrid_scores(&dense_scores, &lex_scores, LEX_GATED_TAU, LEX_GATED_ALPHA)
                 .unwrap_or_else(|_| lex_scores.clone())
         };
 
-        let mut hits: Vec<SearchHit> = live
+        let mut hits: Vec<crate::DenseHit> = live
             .iter()
             .enumerate()
-            .map(|(i, rec)| SearchHit {
-                pointer_id: rec.pointer_id,
-                hybrid_score: fused[i],
-                semantic_score: dense_scores[i],
-                key_a2_score: lex_scores[i],
-                dense_space_matched: space_matched[i],
+            .map(|(i, rec)| crate::DenseHit {
+                matched_realized_alias: aliases[i],
+                hit: SearchHit {
+                    pointer_id: rec.pointer_id,
+                    hybrid_score: fused[i],
+                    semantic_score: dense_scores[i],
+                    key_a2_score: lex_scores[i],
+                    dense_space_matched: space_matched[i],
+                },
             })
             .collect();
 
         hits.sort_by(|a, b| {
-            b.hybrid_score
-                .total_cmp(&a.hybrid_score)
-                .then_with(|| a.pointer_id.cmp(&b.pointer_id))
+            b.hit
+                .hybrid_score
+                .total_cmp(&a.hit.hybrid_score)
+                .then_with(|| a.hit.pointer_id.cmp(&b.hit.pointer_id))
         });
         hits.truncate(top_k);
         hits

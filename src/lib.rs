@@ -3,6 +3,7 @@
 
 pub mod bm25;
 pub mod coherency;
+mod dense;
 pub mod engine;
 pub mod error;
 pub mod gc;
@@ -13,8 +14,10 @@ pub mod paginate;
 pub mod pointer;
 pub mod posix_io;
 pub mod query;
+mod saturation;
 pub mod semantic;
 pub mod sqlite_store;
+mod temporal;
 pub mod tiers;
 pub mod viewport;
 
@@ -22,6 +25,7 @@ pub use fovea_kv;
 
 pub use bm25::{Bm25Config, Bm25Index, Bm25Sidecar, RrfConfig};
 pub use coherency::{check_coherency, summarize_latencies_us, CoherencyStatus, LatencySummary};
+pub use dense::{maxsim_scores, RealizedAlias, RealizedConceptSidecar, SubAnchorSidecar};
 pub use engine::{
     AnamnesisV2Engine, EngineConfig, GazeReinforcement, RecallOutcome, RefreshResult, WakeupTier,
 };
@@ -56,11 +60,13 @@ pub use posix_io::{
     ROOT_STATE_DB, ROOT_WARM_CACHE, ROOT_WORKSPACE,
 };
 pub use query::split_compound_query;
+pub use saturation::{DenseHit, RetrievalRegime, SaturatedHit, SaturationGateConfig};
 pub use semantic::{
     extract_key_a2, hash_term_64, jepa512_cosine, key_a2_similarity, project_wsig_to_jepa512,
     text_to_jepa512_sketch, JepaSourceTag, JEPA_DIM, KEY_A2_MAX_TERMS,
 };
 pub use sqlite_store::{format_turn_window, SessionTurn, StateDb};
+pub use temporal::{Revision, SupersessionPlan, TemporalLineage};
 pub use tiers::{TierAccounting, TierPolicy, WarmCacheManager, WarmEntryInfo, MAX_CKVP_READ_BYTES};
 
 pub use viewport::{

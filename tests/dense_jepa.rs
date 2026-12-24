@@ -4,7 +4,7 @@ use std::{env, fs, path::Path, time::Instant};
 
 // Read the stored, little-endian FP32 NumPy v1 arrays in the reference NPZ.
 // Use central directory sizes since NumPy can write ZIP64 local headers.
-fn reference(npz: &[u8], name: &str, width: usize) -> Vec<f32> {
+fn reference_shape(npz: &[u8], name: &str, shape: &[usize]) -> Vec<f32> {
     let u16_at = |i| u16::from_le_bytes([npz[i], npz[i + 1]]) as usize;
     let u32_at = |i| u32::from_le_bytes(npz[i..i + 4].try_into().unwrap()) as usize;
     let end = npz.len() - 22;
@@ -25,8 +25,14 @@ fn reference(npz: &[u8], name: &str, width: usize) -> Vec<f32> {
             let header = std::str::from_utf8(&data[10..offset]).unwrap();
             assert!(header.contains("'descr': '<f4'"));
             assert!(header.contains("'fortran_order': False"));
-            assert!(header.contains(&format!("'shape': (100, {width})")));
-            assert_eq!(data.len() - offset, 100 * width * 4);
+            let dims = shape
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let suffix = if shape.len() == 1 { "," } else { "" };
+            assert!(header.contains(&format!("'shape': ({dims}{suffix})")));
+            assert_eq!(data.len() - offset, shape.iter().product::<usize>() * 4);
             return data[offset..]
                 .chunks_exact(4)
                 .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
@@ -53,8 +59,8 @@ fn live_dense_parity() {
         sha256_bytes(&fs::read(weights).unwrap())[..8]
     );
     let npz = fs::read(vectors).unwrap();
-    let x = reference(&npz, "x_in.npy", 2560);
-    let y = reference(&npz, "y_dense.npy", JEPA_DIM);
+    let x = reference_shape(&npz, "x_in.npy", &[100, 2560]);
+    let y = reference_shape(&npz, "y_dense.npy", &[100, JEPA_DIM]);
     let mut max_err = 0.0f32;
     let mut min_cos = 1.0f64;
     let mut times = Vec::new();
@@ -213,4 +219,86 @@ fn dense_file_rejects_symlink_fifo_and_device_without_blocking() {
         assert!(start.elapsed().as_millis() < 500);
     }
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn live_maxsim_parity_and_cpu_scan() {
+    let Some(root) = env::var_os("ANAMNESIS_TEST_MAXSIM_DIR") else {
+        return;
+    };
+    let root = Path::new(&root);
+    assert_eq!(count_open_nvidia_fds(), 0);
+    let proj = JepaProjector::load_from_path(&root.join("v31_maxsim_std.safetensors")).unwrap();
+    let npz = fs::read(root.join("rust_parity_vectors_100.npz")).unwrap();
+    let mut err = 0f32;
+    let mut cos = 1f64;
+    let mut project = |x: &str, y: &str, sub: bool| {
+        let shape = |d| if sub { vec![100, 4, d] } else { vec![100, d] };
+        let inputs = reference_shape(&npz, x, &shape(2560));
+        let expected = reference_shape(&npz, y, &shape(512));
+        inputs
+            .chunks_exact(2560)
+            .zip(expected.chunks_exact(512))
+            .map(|(input, row)| {
+                let actual = proj.project_f32(input).unwrap();
+                let (mut dot, mut aa, mut bb) = (0., 0., 0.);
+                for (&a, &b) in actual.iter().zip(row) {
+                    err = err.max((a - b).abs());
+                    let (a, b) = (a as f64, b as f64);
+                    dot += a * b;
+                    aa += a * a;
+                    bb += b * b;
+                }
+                cos = cos.min(dot / (aa * bb).sqrt());
+                actual
+            })
+            .collect::<Vec<_>>()
+    };
+    let queries = project("x_q.npy", "v31_maxsim_std_yq.npy", false);
+    project("x_d.npy", "v31_maxsim_std_yd.npy", false);
+    let subs = project("x_sub4.npy", "v31_maxsim_std_ysub4.npy", true);
+    let diag = reference_shape(&npz, "v31_maxsim_std_maxsim_diag.npy", &[100]);
+    let mut maxsim_err = 0f32;
+    for ((q, anchors), gold) in queries.iter().zip(subs.chunks_exact(4)).zip(diag) {
+        let score = anamnesis_v2::maxsim_scores(q, anchors, &[0.; 4], &[4]).unwrap()[0];
+        maxsim_err = maxsim_err.max((score - gold).abs());
+    }
+    eprintln!("600 vectors err={err:e} cosine={cos:.12} diagonal={maxsim_err:e}");
+    assert!(err <= 1e-5 && cos >= 0.999999 && maxsim_err <= 1e-5);
+    let bank = fs::read(root.join("v31_winner_maxsim_30book_bank_f32.npz")).unwrap();
+    let queries = reference_shape(&bank, "q_l30_f32.npy", &[40, 2560]);
+    let anchors: Vec<[f32; 512]> = reference_shape(&bank, "u_cent.npy", &[21776, 512])
+        .chunks_exact(512)
+        .map(|a| a.try_into().unwrap())
+        .collect();
+    let penalties = reference_shape(&bank, "pen.npy", &[21776]);
+    let gold = reference_shape(&bank, "scores_ref.npy", &[40, 5444]);
+    let mut times = vec![];
+    let mut score_err = 0f32;
+    let mut exact = 0;
+    for (x, y) in queries.chunks_exact(2560).zip(gold.chunks_exact(5444)) {
+        let q = proj.project_f32(x).unwrap();
+        let start = Instant::now();
+        let scores = anamnesis_v2::maxsim_scores(&q, &anchors, &penalties, &[4; 5444]).unwrap();
+        times.push(start.elapsed());
+        for (s, g) in scores.iter().zip(y) {
+            score_err = score_err.max((s - g).abs());
+        }
+        let top = |v: &[f32]| {
+            let mut ord: Vec<_> = (0..v.len()).collect();
+            ord.sort_by(|&a, &b| v[b].total_cmp(&v[a]));
+            ord.truncate(5);
+            ord
+        };
+        exact += usize::from(top(&scores) == top(y));
+    }
+    times.sort();
+    eprintln!(
+        "bank 21776 median={:?} p95={:?} err={score_err:e} exact_top5={exact}/40",
+        (times[19] + times[20]) / 2,
+        times[37]
+    );
+    assert!(score_err <= 1e-5);
+    assert_eq!(exact, 40);
+    assert_eq!(count_open_nvidia_fds(), 0);
 }

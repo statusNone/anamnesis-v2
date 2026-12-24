@@ -29,11 +29,64 @@ pub struct DenseHit {
     pub matched_realized_alias: bool,
 }
 
+/// Additive options preserve exhaustive v1.4 configuration literals.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GateOptions {
+    pub fusion: SaturationGateConfig,
+    pub diversify_top2_on_disagreement: bool,
+}
+
+pub type GateRegime = RetrievalRegime;
+
+#[derive(Debug, Clone, Copy)]
+pub struct GateTrace {
+    pub regime: GateRegime,
+    pub z_bm25: f64,
+    pub z_jepa: f64,
+    pub bm25_sharp: bool,
+    pub dense_sharp: bool,
+    pub channels_disagree: bool,
+    pub top2_diversified: bool,
+}
+
+// Population moments of the strongest active scores. Normalizing by the
+// largest magnitude first keeps tiny and very large scales equivalent.
+fn shape(scores: impl Iterator<Item = f64>) -> (f64, bool) {
+    let v: Vec<_> = scores.filter(|x| *x != 0.).take(32).collect();
+    let &[peak, second, ..] = v.as_slice() else {
+        return (0., false);
+    };
+    let scale = v.iter().map(|x| x.abs()).fold(0., f64::max);
+    let mean = v.iter().map(|x| x / scale).sum::<f64>() / v.len() as f64;
+    let sd = (v.iter().map(|x| (x / scale - mean).powi(2)).sum::<f64>() / v.len() as f64).sqrt();
+    if sd == 0. || v.first() == v.last() {
+        return (0., false);
+    }
+    let z = (peak / scale - mean) / sd;
+    (z, peak > 0. && z >= 2. && (peak - second) / scale >= sd)
+}
+
 #[derive(Debug, Clone)]
 pub struct SaturatedHit {
     pub hit: SearchHit,
     pub regime: RetrievalRegime,
     pub matched_realized_alias: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct TracedSaturatedHit {
+    pub result: SaturatedHit,
+    pub trace: GateTrace,
+}
+impl std::ops::Deref for TracedSaturatedHit {
+    type Target = SaturatedHit;
+    fn deref(&self) -> &Self::Target {
+        &self.result
+    }
+}
+
+fn results(hits: Vec<TracedSaturatedHit>) -> Vec<SaturatedHit> {
+    hits.into_iter().map(|h| h.result).collect()
 }
 
 impl Default for SaturationGateConfig {
@@ -50,6 +103,12 @@ impl Default for SaturationGateConfig {
 }
 
 impl SaturationGateConfig {
+    pub fn with_top2_diversity(self, enabled: bool) -> GateOptions {
+        GateOptions {
+            fusion: self,
+            diversify_top2_on_disagreement: enabled,
+        }
+    }
     pub fn validate(&self) -> Result<()> {
         if !self.tau_low.is_finite()
             || self.tau_low <= 0.
@@ -77,6 +136,20 @@ impl SaturationGateConfig {
         dense: &[f32],
         top_k: usize,
     ) -> Result<Vec<SaturatedHit>> {
+        self.with_top2_diversity(false)
+            .rank(ids, bm, dense, top_k)
+            .map(results)
+    }
+}
+
+impl GateOptions {
+    pub fn rank(
+        &self,
+        ids: &[PointerId],
+        bm: &[f64],
+        dense: &[f32],
+        top_k: usize,
+    ) -> Result<Vec<TracedSaturatedHit>> {
         self.fuse(ids, bm, dense, None, top_k)
     }
 
@@ -87,8 +160,8 @@ impl SaturationGateConfig {
         dense: &[f32],
         flags: Option<(&[bool], &[bool])>,
         top_k: usize,
-    ) -> Result<Vec<SaturatedHit>> {
-        self.validate()?;
+    ) -> Result<Vec<TracedSaturatedHit>> {
+        self.fusion.validate()?;
         if flags.is_some_and(|(m, a)| m.len() != ids.len() || a.len() != ids.len())
             || ids.len() != bm.len()
             || bm.len() != dense.len()
@@ -103,19 +176,52 @@ impl SaturationGateConfig {
         let mut pool: Vec<_> = (0..ids.len()).collect();
         pool.sort_unstable_by(|&a, &b| bm[b].total_cmp(&bm[a]).then(ids[a].cmp(&ids[b])));
         let peak = bm[pool[0]];
-        let (regime, w) = if peak < self.tau_low {
+        let (regime, w) = if peak < self.fusion.tau_low {
             (
                 RetrievalRegime::Blind,
-                if peak == 0. { 0. } else { self.blind_w_bm25 },
+                if peak == 0. {
+                    0.
+                } else {
+                    self.fusion.blind_w_bm25
+                },
             )
-        } else if pool.get(2).is_some_and(|&i| bm[i] / peak >= self.tau_sat) {
-            pool.truncate(self.sat_pool_k);
+        } else if pool
+            .get(2)
+            .is_some_and(|&i| bm[i] / peak >= self.fusion.tau_sat)
+        {
+            pool.truncate(self.fusion.sat_pool_k);
             pool.retain(|&i| bm[i] > 0.);
-            (RetrievalRegime::Saturated, self.sat_w_bm25)
+            (RetrievalRegime::Saturated, self.fusion.sat_w_bm25)
         } else {
-            (RetrievalRegime::Sharp, self.sharp_w_bm25)
+            (RetrievalRegime::Sharp, self.fusion.sharp_w_bm25)
         };
         let matched = |i: usize| flags.is_none_or(|(m, _)| m[i]);
+        let lexical = pool[0];
+        let mut semantic: Vec<_> = pool
+            .iter()
+            .copied()
+            .filter(|&i| matched(i) && dense[i] != 0.)
+            .collect();
+        let by_dense =
+            |&a: &usize, &b: &usize| dense[b].total_cmp(&dense[a]).then(ids[a].cmp(&ids[b]));
+        if semantic.len() > 32 {
+            semantic.select_nth_unstable_by(32, by_dense);
+            semantic.truncate(32);
+        }
+        semantic.sort_unstable_by(by_dense);
+        let (z_bm25, bm25_sharp) = shape(pool.iter().map(|&i| bm[i]));
+        let (z_jepa, dense_sharp) = shape(semantic.iter().map(|&i| f64::from(dense[i])));
+        let leader = semantic.first().copied().filter(|&i| dense[i] > 0.);
+        let channels_disagree = peak > 0. && leader.is_some_and(|i| i != lexical);
+        let mut trace = GateTrace {
+            regime,
+            z_bm25,
+            z_jepa,
+            bm25_sharp,
+            dense_sharp,
+            channels_disagree,
+            top2_diversified: false,
+        };
         let min_bm = pool.last().map_or(0., |&i| bm[i]);
         let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
         for &i in &pool {
@@ -137,19 +243,32 @@ impl SaturationGateConfig {
             })
             .collect();
         ranked.sort_unstable_by(|&(a, x), &(b, y)| y.total_cmp(&x).then(ids[a].cmp(&ids[b])));
+        if self.diversify_top2_on_disagreement
+            && regime != RetrievalRegime::Sharp
+            && channels_disagree
+            && dense_sharp
+        {
+            // Stable partition: retain fusion's preference between the leaders.
+            let favored = |i| i == lexical || Some(i) == leader;
+            trace.top2_diversified = ranked.iter().take(2).any(|&(i, _)| !favored(i));
+            ranked.sort_by_key(|&(i, _)| !favored(i));
+        }
         Ok(ranked
             .into_iter()
             .take(top_k)
-            .map(|(i, score)| SaturatedHit {
-                hit: SearchHit {
-                    pointer_id: ids[i],
-                    hybrid_score: score as f32,
-                    semantic_score: dense[i],
-                    key_a2_score: bm[i] as f32,
-                    dense_space_matched: matched(i),
+            .map(|(i, score)| TracedSaturatedHit {
+                trace,
+                result: SaturatedHit {
+                    hit: SearchHit {
+                        pointer_id: ids[i],
+                        hybrid_score: score as f32,
+                        semantic_score: dense[i],
+                        key_a2_score: bm[i] as f32,
+                        dense_space_matched: matched(i),
+                    },
+                    regime,
+                    matched_realized_alias: flags.is_some_and(|(_, a)| a[i]),
                 },
-                regime,
-                matched_realized_alias: flags.is_some_and(|(_, a)| a[i]),
             })
             .collect())
     }
@@ -157,11 +276,11 @@ impl SaturationGateConfig {
 
 fn decompose<T>(
     parts: &[T],
-    cfg: SaturationGateConfig,
+    cfg: GateOptions,
     k: usize,
-    mut search: impl FnMut(&T) -> Result<Vec<SaturatedHit>>,
-) -> Result<Vec<SaturatedHit>> {
-    cfg.validate()?;
+    mut search: impl FnMut(&T) -> Result<Vec<TracedSaturatedHit>>,
+) -> Result<Vec<TracedSaturatedHit>> {
+    cfg.fusion.validate()?;
     if parts.len() > query::MAX_PARTS {
         return Err(Error::InvalidArg(
             "expected at most four sub-queries".into(),
@@ -187,6 +306,17 @@ impl PointerIndex {
         cfg: SaturationGateConfig,
         k: usize,
     ) -> Result<Vec<SaturatedHit>> {
+        self.search_saturated_traced(text, wsig, projector, cfg.with_top2_diversity(false), k)
+            .map(results)
+    }
+    pub fn search_saturated_traced(
+        &self,
+        text: &str,
+        wsig: Option<&[f32]>,
+        projector: Option<&JepaProjector>,
+        cfg: GateOptions,
+        k: usize,
+    ) -> Result<Vec<TracedSaturatedHit>> {
         if wsig.is_some_and(|v| v.iter().any(|x| !x.is_finite())) {
             return Err(Error::InvalidArg("invalid query signature".into()));
         }
@@ -200,10 +330,10 @@ impl PointerIndex {
         &self,
         text: &str,
         projected: Option<&Projection>,
-        cfg: SaturationGateConfig,
+        cfg: GateOptions,
         k: usize,
-    ) -> Result<Vec<SaturatedHit>> {
-        cfg.validate()?;
+    ) -> Result<Vec<TracedSaturatedHit>> {
+        cfg.fusion.validate()?;
         if k == 0 {
             return Ok(Vec::new());
         }
@@ -222,8 +352,18 @@ impl PointerIndex {
         cfg: SaturationGateConfig,
         k: usize,
     ) -> Result<Vec<SaturatedHit>> {
+        self.search_saturated_decomposed_traced(parts, projector, cfg.with_top2_diversity(false), k)
+            .map(results)
+    }
+    pub fn search_saturated_decomposed_traced(
+        &self,
+        parts: &[(&str, Option<&[f32]>)],
+        projector: Option<&JepaProjector>,
+        cfg: GateOptions,
+        k: usize,
+    ) -> Result<Vec<TracedSaturatedHit>> {
         decompose(parts, cfg, k, |&(text, sig)| {
-            self.search_saturated(text, sig, projector, cfg, k)
+            self.search_saturated_traced(text, sig, projector, cfg, k)
         })
     }
 }
@@ -235,7 +375,17 @@ impl AnamnesisEngine {
         cfg: SaturationGateConfig,
         k: usize,
     ) -> Result<Vec<SaturatedHit>> {
-        cfg.validate()?;
+        self.search_saturated_traced(text, capture, cfg.with_top2_diversity(false), k)
+            .map(results)
+    }
+    pub fn search_saturated_traced(
+        &mut self,
+        text: &str,
+        capture: bool,
+        cfg: GateOptions,
+        k: usize,
+    ) -> Result<Vec<TracedSaturatedHit>> {
+        cfg.fusion.validate()?;
         let projected = self.capture_projection(text, capture)?;
         self.index
             .saturated_projected(text, projected.as_ref(), cfg, k)
@@ -247,9 +397,19 @@ impl AnamnesisEngine {
         cfg: SaturationGateConfig,
         k: usize,
     ) -> Result<Vec<SaturatedHit>> {
+        self.search_saturated_decomposed_traced(text, capture, cfg.with_top2_diversity(false), k)
+            .map(results)
+    }
+    pub fn search_saturated_decomposed_traced(
+        &mut self,
+        text: &str,
+        capture: bool,
+        cfg: GateOptions,
+        k: usize,
+    ) -> Result<Vec<TracedSaturatedHit>> {
         let parts = split_compound_query(text);
         decompose(&parts, cfg, k, |part| {
-            self.search_saturated(part, capture, cfg, k)
+            self.search_saturated_traced(part, capture, cfg, k)
         })
     }
 }

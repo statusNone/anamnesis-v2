@@ -559,3 +559,242 @@ fn cpu_engine_rrf_and_viewport() {
     assert_eq!(v.center_text, "Thule lies across the sea");
     assert_eq!(count_open_nvidia_fds(), 0);
 }
+
+impl Fixture {
+    fn pack_spec(&self, id: &str) -> PackSpec {
+        let spec = PackSpec::new(id, &self.dir);
+        self.index
+            .save_atomic_under_root(&self.policy, ROOT_WORKSPACE, &spec.index_path)
+            .unwrap();
+        Bm25Sidecar::build(&self.index, &self.policy)
+            .unwrap()
+            .save_atomic_under_root(&self.policy, ROOT_WORKSPACE, &spec.bm25_path)
+            .unwrap();
+        spec
+    }
+}
+
+#[test]
+fn isolated_packs_merge_identical_peaks_and_resolve_collisions() {
+    let mut small = Fixture::new("small-pack");
+    let mut large = Fixture::new("large-pack");
+    let mut ids = Vec::new();
+    for (f, n, label) in [(&mut small, 10, "library"), (&mut large, 500, "compiler")] {
+        fs::create_dir(f.dir.join("src")).unwrap();
+        fs::write(f.dir.join("src/config.rs"), format!("needle {label}")).unwrap();
+        ids.push(f.span("src/config.rs", 0, 6));
+        for i in 1..n {
+            f.add(&format!("noise{i}"), "quartz");
+        }
+    }
+    assert_eq!(ids[0], ids[1]);
+    let mut c = PackCatalog::new();
+    c.mount_pack(small.pack_spec("small")).unwrap();
+    let score = |c: &PackCatalog| {
+        c.search_packs("needle", Some(&[1., 2.]), None, None, 510)
+            .unwrap()
+            .into_iter()
+            .filter(|h| h.id.pack_id == "small")
+            .map(|h| (h.id, h.bm25_score, h.dense_score, h.z_score))
+            .collect::<Vec<_>>()
+    };
+    let prior = score(&c);
+    c.mount_pack(large.pack_spec("large")).unwrap();
+    assert!(prior.iter().any(|h| h.2 > 0.));
+    assert_eq!(score(&c), prior);
+    let scoped = c
+        .search_packs("needle", None, None, Some(&["small", "small"]), 10)
+        .unwrap();
+    assert_eq!(scoped.len(), 1);
+    assert_eq!(scoped[0].id.pack_id, "small");
+    let hits = c.search_packs("needle", None, None, None, 2).unwrap();
+    assert_eq!(hits.len(), 2);
+    assert_ne!(hits[0].bm25_score, hits[1].bm25_score);
+    assert!((hits[0].z_score - hits[1].z_score).abs() < 1e-12);
+    assert_ne!(hits[0].id, hits[1].id);
+    for h in hits {
+        let view = c
+            .materialize_viewport(&h.id, "needle", None, Default::default())
+            .unwrap();
+        assert!(view.center_text.contains(if h.id.pack_id == "small" {
+            "library"
+        } else {
+            "compiler"
+        }));
+    }
+    assert!(c
+        .search_packs("", None, None, Some(&["missing"]), 1)
+        .is_err());
+    assert!(c
+        .search_packs("needle", None, None, Some(&[]), 2)
+        .unwrap()
+        .is_empty());
+    assert!(c.unmount_pack("small").is_some());
+    assert_eq!(c.mounted_packs().count(), 1);
+    assert!(c.pack("small").is_none());
+    assert_eq!(count_open_nvidia_fds(), 0);
+}
+
+#[test]
+fn pack_mount_is_atomic_and_confined() {
+    let mut f = Fixture::new("invalid-pack");
+    f.add("doc", "words");
+    let spec = f.pack_spec("library");
+    let mut c = PackCatalog::new();
+    c.mount_pack(spec.clone()).unwrap();
+    assert!(c.mount_pack(spec.clone()).is_err());
+    for id in ["", "..", "x/y", "bad\0id"] {
+        assert!(c
+            .mount_pack(PackSpec {
+                pack_id: id.into(),
+                ..spec.clone()
+            })
+            .is_err());
+    }
+    let other = PackSpec {
+        pack_id: "other".into(),
+        ..spec.clone()
+    };
+    symlink(&f.dir, f.dir.join("linked")).unwrap();
+    assert!(c
+        .mount_pack(PackSpec {
+            root: f.dir.join("linked"),
+            ..other.clone()
+        })
+        .is_err());
+    symlink("terms.anmb", f.dir.join("link")).unwrap();
+    assert!(c
+        .mount_pack(PackSpec {
+            bm25_path: "link".into(),
+            ..other.clone()
+        })
+        .is_err());
+    assert!(std::process::Command::new("mkfifo")
+        .arg(f.dir.join("pipe"))
+        .status()
+        .unwrap()
+        .success());
+    assert!(c
+        .mount_pack(PackSpec {
+            aliases: Some("pipe".into()),
+            ..other.clone()
+        })
+        .is_err());
+    assert!(c
+        .mount_pack(PackSpec {
+            sub_anchors: Some(("terms.anmb".into(), [0; 8])),
+            ..other.clone()
+        })
+        .is_err());
+    fs::write(f.dir.join("terms.anmb"), b"broken").unwrap();
+    assert!(c.mount_pack(other).is_err());
+    assert_eq!(c.mounted_packs().count(), 1);
+}
+
+#[test]
+fn pack_card_routes_by_terms_and_compatible_centroid() {
+    use std::{hint::black_box, time::Instant};
+    let mut catalog = PackCatalog::new();
+    let mut fixtures = Vec::new();
+    let mut query = Vec::new();
+    for i in 0..12 {
+        let name = format!("shelf{i}");
+        let mut f = Fixture::new(&name);
+        let common = (0..63)
+            .map(|n| format!("shared{n}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let id = f.add("doc", &format!("subject{i} {common}"));
+        let sig: Vec<f32> = (0..2560)
+            .map(|j| ((j + 1) as f32 * (i + 1) as f32).sin())
+            .collect();
+        let r = f.index.get_mut(&id).unwrap();
+        r.jepa_source_tag = JepaSourceTag::WsigProjected512;
+        r.projector_fp = DETERMINISTIC_PROJECTOR_FP;
+        r.jepa_512 = project_wsig_to_jepa512(&sig);
+        if i == 7 {
+            query = sig;
+        }
+        catalog.mount_pack(f.pack_spec(&name)).unwrap();
+        fixtures.push(f);
+    }
+    for (text, sig) in [("subject7", None), ("shared0", Some(query.as_slice()))] {
+        let mut ns = Vec::new();
+        for _ in 0..301 {
+            let start = Instant::now();
+            let routes = catalog
+                .route_packs(black_box(text), black_box(sig), 2)
+                .unwrap();
+            ns.push(start.elapsed().as_nanos());
+            assert_eq!(routes[0], "shelf7");
+        }
+        ns.sort_unstable();
+        eprintln!(
+            "12 cards, signature={} median={} ns p95={} ns",
+            sig.is_some(),
+            ns[150],
+            ns[285]
+        );
+        if !cfg!(debug_assertions) {
+            assert!(ns[150] < 100_000);
+        }
+    }
+    assert!(catalog.route_packs("", Some(&[f32::NAN]), 2).is_err());
+    assert_eq!(count_open_nvidia_fds(), 0);
+}
+
+#[test]
+fn copied_pack_rebinds_hints_and_keeps_verified_sidecars() {
+    let mut f = Fixture::new("portable-original");
+    let id = f.add("page", "original body");
+    let mut axis = [0.; JEPA_DIM];
+    axis[0] = 1.;
+    let mut spec = f.pack_spec("copy");
+    let fp = [3; 8];
+    SubAnchorSidecar::build(&f.index, fp, &[vec![axis]], true)
+        .unwrap()
+        .save_atomic_under_root(&f.policy, ROOT_WORKSPACE, "sub.anms")
+        .unwrap();
+    f.index
+        .attach_realized_concept(id, &axis, 1, 0.9, 0.2)
+        .unwrap();
+    f.index
+        .realized
+        .save_atomic_under_root(&f.policy, ROOT_WORKSPACE, "aliases.anmr", &f.index)
+        .unwrap();
+    let dest = Fixture::new("portable-copy");
+    for path in [
+        "page",
+        "pointers.anmp",
+        "terms.anmb",
+        "sub.anms",
+        "aliases.anmr",
+    ] {
+        fs::copy(f.dir.join(path), dest.dir.join(path)).unwrap();
+    }
+    spec.root = dest.dir.clone();
+    spec.sub_anchors = Some(("sub.anms".into(), fp));
+    spec.aliases = Some("aliases.anmr".into());
+    let mut c = PackCatalog::new();
+    c.mount_pack(spec.clone()).unwrap();
+    assert_eq!(
+        c.pack("copy").unwrap().index().realized_aliases(id).len(),
+        1
+    );
+    let qualified = PackPointerId {
+        pack_id: "copy".into(),
+        pointer_id: id,
+    };
+    assert_eq!(
+        c.materialize_viewport(&qualified, "", None, Default::default())
+            .unwrap()
+            .center_text,
+        "original body"
+    );
+    fs::write(dest.dir.join("page"), "modified body").unwrap();
+    assert!(c
+        .materialize_viewport(&qualified, "", None, Default::default())
+        .is_err());
+    c.unmount_pack("copy");
+    assert!(c.mount_pack(spec).is_err());
+}

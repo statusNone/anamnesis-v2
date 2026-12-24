@@ -285,6 +285,29 @@ impl RootPolicy {
         Ok(canon)
     }
 
+    /// Create a single-root registry by walking from the filesystem root. Each
+    /// directory, including the leaf, is acquired with O_NOFOLLOW.
+    pub(crate) fn pack_scope(root_id: &str, path: &Path) -> Result<Self> {
+        let absolute = std::path::absolute(path).map_err(|e| Error::InvalidArg(e.to_string()))?;
+        let relative = absolute.strip_prefix("/").map_err(|e| Error::InvalidArg(e.to_string()))?;
+        let probe = relative.join("leaf");
+        let mut origin = Self::new();
+        origin.register_root("origin", "/")?;
+        let (dir_fd, _) = origin.open_parent_dir_fd("origin", path_to_strict_utf8(&probe)?)?;
+        let meta = fstat_fd(dir_fd.as_raw_fd(), "pack root")?;
+        let mut scope = Self::new();
+        scope.roots.insert(
+            root_id.into(),
+            RootAnchor {
+                path: absolute,
+                dir_fd,
+                dev: meta.dev(),
+                ino: meta.ino(),
+            },
+        );
+        Ok(scope)
+    }
+
     pub fn root_path(&self, root_id: &str) -> Option<&Path> {
         self.roots.get(root_id).map(|a| a.path.as_path())
     }

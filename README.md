@@ -1,4 +1,4 @@
-# Anamnesis v2 — Content-Addressed KV Pointer Architecture (v1.4.0)
+# Anamnesis v2 — Content-Addressed KV Pointer Architecture (v1.5.0)
 
 Zero-duplication, content-addressed KV pointer index and three-tier cache manager written in Rust on top of standalone `fovea-kv`, with no crates.io dependencies.
 
@@ -113,6 +113,35 @@ Both optional formats store numeric data only. They bind to the ordered live poi
 - **Aliases** (`ANMR0001`). Call `engine.attach_realized_concept(id, &vector, captured_at_ns, peak_gaze_mass, entropy_nats)` with raw W_sig or an already projected 512-vector in the active space. A standalone index interprets 512-vectors in the record's space and accepts raw signatures for deterministic projections. Each pointer keeps up to four aliases ordered by descending gaze mass and then recency. A cosine above 0.98 counts as a duplicate. The return value indicates whether the store changed. The ingest vector stays intact.
 - Use `realized_aliases(id)` or `iter_realized_pointers()` for the ★ filter. Save with `index.realized.save_atomic_under_root(policy, root, path, index)`. Restore with `RealizedConceptSidecar::load_verified_under_root(policy, root, path, index)` and `engine.set_realized_concepts(sidecar)`. Search takes the best compatible dense score. `hybrid_retrieve_detailed`, `search_rrf_detailed` and saturated hits expose `matched_realized_alias` alongside the original hit.
 
+## Portable index packs
+
+A `PackCatalog` mounts independent collections under local names. Each directory contains an ANMP0002 v4 pointer index, an ANMB0001 full-term sidecar and the source files. Each pack owns its BM25 document frequencies, dense centering and CSLS neighborhoods. A `PackPointerId` pairs the mount name with the original pointer ID, so repositories can share both a relative filename and a pointer ID.
+
+```rust
+use anamnesis_v2::{PackCatalog, PackSpec, ViewportConfig};
+
+let mut catalog = PackCatalog::new();
+catalog.mount_pack(PackSpec::new("code", "collections/code"))?;
+catalog.mount_pack(PackSpec::new("docs", "collections/docs"))?;
+
+let query = "retry configuration";
+let routes = catalog.route_packs(query, None, 2)?;
+let hits = catalog.search_packs(query, None, None, Some(&routes), 5)?;
+if let Some(first) = hits.first() {
+    let window = catalog.materialize_viewport(&first.id, query, None, ViewportConfig::default())?;
+    println!("{}", window.center_text);
+}
+catalog.unmount_pack("docs");
+```
+
+`PackSpec::new` expects `pointers.anmp`, `terms.anmb` and the logical source root `workspace`. Set the relative paths and `source_root` to match the collection. Add an optional ANMS0001 bank with `sub_anchors = Some((path, projector.fingerprint()))` and an optional ANMR0001 bank with `aliases = Some(path)`. Mount IDs accept 1–128 ASCII letters, digits, underscores or hyphens. Mounting validates the files before publishing a card. Directory traversal uses anchored file descriptors and rejects symlinks. Active local sources must be regular files. A relocated span must pass its stored SHA-256 check before its metadata hint is rebound. Dynamic viewports verify local-file spans through the selected mount.
+
+`pack(id)` and `mounted_packs()` expose each card's active count, tags, description, 64 highest-IDF term hashes and unit centroids by embedding space. Routing adds query-term coverage weighted by relative IDF to positive cosine in the matching space. Ties use the mount name. Supply raw signatures to `route_packs` for deterministic projection, or use `route_packs_with_projector` for a trained projector. Text alone uses the term cards.
+
+`search_packs` accepts an explicit allowlist or `None` for all mounts. Within each pack it standardizes BM25 and, if a signature is supplied, debiased dense scores separately. Each reference distribution uses the 32 strongest positive scores, padded with zeros. Missing evidence and constant distributions contribute zero. The merged list uses the sum of channel z-scores, with ties resolved by qualified ID. The fixed reference depth gives an isolated lexical match the same normalized score on 10 and 500 documents despite different raw IDFs.
+
+On a Ryzen 7 8845HS, a release build routed over 12 resident cards with 64 terms each. Across 301 calls, lexical routing took **0.812 µs median / 0.831 µs p95**. Lexical plus centroid routing with a dense 2,560-value signature took **43.952 µs / 48.611 µs**, including deterministic projection. These timings cover card lookup and ordering. In the unoptimized test build the corresponding medians were 30.557 µs and 529.586 µs. Trained projection and document search have separate costs. Reproduce with `cargo test --release --offline --test retrieval_viewport pack_card_routes -- --nocapture`.
+
 ## Saturation-aware retrieval
 
 ```rust
@@ -129,6 +158,37 @@ Each result includes the hit and its originating subquery's `RetrievalRegime`. T
 | Blind | peak below 8 | all active | 0.15, or 0 at zero peak |
 | Saturated | peak at least 8 and third/first at least 0.80 | up to 32 positive BM25 leaders | 0.35 |
 | Sharp | remaining high peaks | all active | 0.65 |
+
+`GateOptions::rank`, `search_saturated_traced`, and `search_saturated_decomposed_traced` return each hit with its `GateTrace`. Pass `GateOptions::default()` to inspect the default ranking. For each channel, `z_bm25` and `z_jepa` measure (peak − mean) / population standard deviation over its 32 strongest nonzero eligible scores. Empty, singleton and constant pools return zero. The `bm25_sharp` and `dense_sharp` diagnostics require a positive peak at least two standard deviations above the mean and a top-two margin of at least one standard deviation. `channels_disagree` indicates distinct positive leaders within the regime's pool.
+
+Continuous fusion is the default. To reserve both slots on eligible disagreements, pass `cfg.with_top2_diversity(true)` to the traced search, or set `GateOptions { diversify_top2_on_disagreement: true, ..Default::default() }`. In blind and saturated regimes with a sharp dense peak and two distinct positive leaders, this places both leaders first, ordered by their continuous fusion ranks. A compromise winner can therefore move out of Rank-1. The remaining hits retain their fusion order and scores. `top2_diversified` records whether the policy moved a leader into the first two slots.
+
+### Gate replay results
+
+Each cell gives Rank-1 hits / Top-2 hits / mean reciprocal rank of the first gold pointer. A missing gold pointer contributes zero. The v1.5 default reproduced the v1.4 first-gold rank on every archived query.
+
+| Corpus | Queries | BM25 | v1.4 fusion and v1.5 default | v1.5 diversity enabled |
+| --- | ---: | ---: | ---: | ---: |
+| 30 books | 40 | 27 / 36 / .804245 | 27 / 33 / .782872 | 27 / 33 / .782872 |
+| 5 books | 35 | 26 / 32 / .851190 | 29 / 32 / .890748 | 29 / 32 / .890748 |
+| B1 | 66 | 59 / 63 / .935235 | 61 / 64 / .955051 | 61 / 64 / .955051 |
+| B2 | 48 | 24 / 28 / .633423 | 33 / 41 / .800829 | 33 / 41 / .800829 |
+| **Total** | **189** | **136 / 159 / .815298** | **150 / 170 / .867535** | **150 / 170 / .867535** |
+
+The binary-selector ceiling on these rows is **149/189**. To compute it, credit a sharp query when its lexical leader is gold. In a saturated or blind query, credit it when either the lexical leader or the eligible dense leader is gold. The four ceilings are 27, 27, 60 and 35. This bound assumes the same regimes, candidate pools and tie ordering. Continuous fusion can select a gold pointer that leads neither channel.
+
+The saved-signature CPU replay below used 24 queries per suite, including the archive’s replacement phrasing for the one S query originally classified as sharp. Concentration counts how many Rank-1 slots went to the two most frequent winners for that arm. The lexical arm uses the archived dense fallback at zero lexical peak.
+
+| Suite | Method | Rank-1 | Top-2 | Concentration |
+| --- | --- | ---: | ---: | ---: |
+| S, saturated | BM25 | 19 | 20 | 2/24 |
+| S | v1.4 fusion and v1.5 default | 15 | 23 | 11/24 |
+| S | v1.5 diversity enabled | 14 | 22 | 12/24 |
+| B, blind | BM25 | 2 | 3 | 20/24 |
+| B | v1.4 fusion and v1.5 default | 0 | 5 | 24/24 |
+| B | v1.5 diversity enabled | 0 | 3 | 24/24 |
+
+Diversity lost one Top-2 hit on S and two on B. Both B gate modes selected the same two hubs at Rank-1 across all 24 queries. Within-query sharpness can coexist with repeated hub wins across queries.
 
 ### CPU replay with JEPA v3.1
 

@@ -344,3 +344,68 @@ fn dense_roundtrip_binding_corruption_and_special_files() {
     assert!(search(&idx, [0; 8]).iter().all(|h| h.semantic_score == 0.));
     assert!(idx.get(&b).is_some());
 }
+
+#[test]
+fn two_sided_trace_and_opt_in_slots_are_scale_free() {
+    let ids: Vec<_> = (0..12).map(|i| PointerId([i; 16])).collect();
+    let mut bm = vec![10.; 12];
+    bm[0] = 11.;
+    let mut dense = vec![1.; 12];
+    dense[8] = 20.;
+    dense[4] = 4.;
+    let cfg = SaturationGateConfig::default();
+    let rank = |b: &[f64], d: &[f32], on| cfg.with_top2_diversity(on).rank(&ids, b, d, 12).unwrap();
+    let original = rank(&bm, &dense, false);
+    assert!(original[0].trace.channels_disagree && original[0].trace.dense_sharp);
+    assert!(!original[0].trace.top2_diversified);
+    let pair = rank(&bm, &dense, true);
+    let winners: Vec<_> = pair[..2].iter().map(|h| h.hit.pointer_id).collect();
+    assert!(winners.contains(&ids[0]) && winners.contains(&ids[8]));
+    let scaled = rank(
+        &bm.iter().map(|v| v * 4.).collect::<Vec<_>>(),
+        &dense.iter().map(|v| v * 0.5).collect::<Vec<_>>(),
+        true,
+    );
+    assert_eq!(pair[0].trace.z_bm25, scaled[0].trace.z_bm25);
+    assert_eq!(pair[0].trace.z_jepa, scaled[0].trace.z_jepa);
+    // A compromise leads continuous fusion when the lexical leaders tie.
+    bm.fill(10.);
+    bm[0] = 10.1;
+    bm[4] = 10.1;
+    dense[4] = 19.;
+    dense[0] = 1.;
+    let weak = rank(&bm, &dense, true);
+    assert!(!weak[0].trace.dense_sharp && !weak[0].trace.top2_diversified);
+    for flat in [0., -1., f32::MAX] {
+        let row = rank(&bm, &[flat; 12], true);
+        assert_eq!(row[0].trace.z_jepa, 0.);
+        assert!(!row[0].trace.dense_sharp && !row[0].trace.top2_diversified);
+    }
+    assert!(cfg.rank(&ids, &bm, &[f32::INFINITY; 12], 1).is_err());
+    assert!(cfg.rank(&ids, &[f64::NEG_INFINITY; 12], &dense, 1).is_err());
+}
+
+#[test]
+fn opt_in_promotes_lexical_leader_from_outside_two_slots() {
+    let ids: Vec<_> = (0..32).map(|i| PointerId([i; 16])).collect();
+    let mut bm = vec![9.; 32];
+    bm[31] = 9.001;
+    bm[30] = 9.00099;
+    let mut dense = vec![0.01; 32];
+    dense[1] = 1.;
+    dense[30] = 0.65;
+    let cfg = SaturationGateConfig::default();
+    let base = cfg.rank(&ids, &bm, &dense, 2).unwrap();
+    assert!(!base.iter().any(|h| h.hit.pointer_id == ids[31]));
+    let cfg = cfg.with_top2_diversity(true);
+    let pair = cfg.rank(&ids, &bm, &dense, 2).unwrap();
+    assert!(pair[0].trace.top2_diversified);
+    assert_eq!(
+        [pair[0].hit.pointer_id, pair[1].hit.pointer_id],
+        [ids[1], ids[31]]
+    );
+    assert_eq!(
+        cfg.rank(&ids, &bm, &dense, 1).unwrap()[0].hit.pointer_id,
+        ids[1]
+    );
+}

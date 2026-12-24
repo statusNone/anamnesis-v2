@@ -10,6 +10,7 @@ pub mod gc;
 pub mod hash;
 pub mod index;
 pub mod jepa;
+pub mod packs;
 pub mod paginate;
 pub mod pointer;
 pub mod posix_io;
@@ -44,6 +45,10 @@ pub use jepa::{
     lex_gated_hybrid_scores, JepaProjector, ANMJ_DTYPE_BF16, ANMJ_DTYPE_F32, ANMJ_HEADER_BYTES,
     ANMJ_MAGIC, ANMJ_VERSION, DETERMINISTIC_PROJECTOR_FP, LEX_GATED_ALPHA, LEX_GATED_TAU,
 };
+pub use packs::{
+    MountedPack, MultiPackIndex, PackCard, PackCatalog, PackHit, PackPointerId, PackSpec,
+    RealizedAliasSidecar,
+};
 pub use paginate::{
     is_abstention_response, ChunkPosition, PagedSearchResult, PaginateDecision, PaginatePolicy,
     PaginateStepKind, PaginateStepOutcome, Paginator, StopReason, DEFAULT_COLD_GAZE_THRESHOLD,
@@ -60,7 +65,10 @@ pub use posix_io::{
     ROOT_STATE_DB, ROOT_WARM_CACHE, ROOT_WORKSPACE,
 };
 pub use query::split_compound_query;
-pub use saturation::{DenseHit, RetrievalRegime, SaturatedHit, SaturationGateConfig};
+pub use saturation::{
+    DenseHit, GateOptions, GateRegime, GateTrace, RetrievalRegime, SaturatedHit,
+    SaturationGateConfig, TracedSaturatedHit,
+};
 pub use semantic::{
     extract_key_a2, hash_term_64, jepa512_cosine, key_a2_similarity, project_wsig_to_jepa512,
     text_to_jepa512_sketch, JepaSourceTag, JEPA_DIM, KEY_A2_MAX_TERMS,

@@ -108,6 +108,12 @@ impl Bm25Index {
     pub fn document_count(&self) -> usize {
         self.lengths.len()
     }
+    pub(crate) fn signature_terms(&self, limit: usize) -> Vec<(u64, f64)> {
+        let mut terms: Vec<_> = self.postings.keys().map(|&h| (h, self.idf(h))).collect();
+        terms.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        terms.truncate(limit);
+        terms
+    }
     pub fn avgdl(&self) -> f64 {
         self.avgdl
     }

@@ -20,6 +20,10 @@ fn replay_cpu_gate() {
     let data = std::fs::read(path).unwrap();
     let mut r = &data[..];
     let mut suites = BTreeMap::<u8, ([usize; 3], [usize; 3], [usize; 3], [f64; 3])>::new();
+    let mut ceilings = BTreeMap::<u8, usize>::new();
+    let mut top_two = [0usize; 3];
+    let mut divided_first = 0;
+    let mut divided_rr = 0.;
     while !r.is_empty() {
         let suite = take::<1>(&mut r)[0];
         let n = u32::from_le_bytes(take(&mut r)) as usize;
@@ -46,6 +50,35 @@ fn replay_cpu_gate() {
         lexical.sort_by(|&a, &b| bm[b].total_cmp(&bm[a]).then(ids[a].cmp(&ids[b])));
         let mut semantic = lexical.clone();
         semantic.sort_by(|&a, &b| dense[b].total_cmp(&dense[a]).then(ids[a].cmp(&ids[b])));
+        let divided = SaturationGateConfig::default()
+            .with_top2_diversity(true)
+            .rank(&ids, &bm, &dense, n)
+            .unwrap();
+        let within_pool = hits
+            .iter()
+            .max_by(|a, b| {
+                a.hit
+                    .semantic_score
+                    .total_cmp(&b.hit.semantic_score)
+                    .then(b.hit.pointer_id.cmp(&a.hit.pointer_id))
+            })
+            .unwrap();
+        let can_win = gold.contains(&ids[lexical[0]])
+            || (hits[0].regime != RetrievalRegime::Sharp
+                && gold.contains(&within_pool.hit.pointer_id));
+        *ceilings.entry(suite).or_default() += usize::from(can_win);
+        let divided_rank = divided
+            .iter()
+            .position(|h| gold.contains(&h.hit.pointer_id));
+        divided_first += usize::from(divided_rank == Some(0));
+        divided_rr += divided_rank.map_or(0., |r| 1. / (1 + r) as f64);
+        for (total, rank) in top_two.iter_mut().zip([
+            lexical.iter().position(|&i| gold.contains(&ids[i])),
+            hits.iter().position(|h| gold.contains(&h.hit.pointer_id)),
+            divided_rank,
+        ]) {
+            *total += usize::from(rank.is_some_and(|r| r < 2));
+        }
         for (j, rank) in [
             lexical.iter().position(|&i| gold.contains(&ids[i])),
             semantic.iter().position(|&i| gold.contains(&ids[i])),
@@ -61,6 +94,13 @@ fn replay_cpu_gate() {
             }
         }
     }
+    assert_eq!(
+        ceilings,
+        BTreeMap::from([(30, 27), (5, 27), (1, 60), (2, 35)])
+    );
+    assert_eq!(top_two, [159, 170, 170]);
+    assert_eq!(divided_first, 150);
+    assert!((divided_rr / 189. - 0.867535443).abs() < 1e-9);
     assert_eq!(suites.len(), 4);
     for (s, (regimes, t1, t5, mrr)) in suites {
         let n = regimes.iter().sum::<usize>();

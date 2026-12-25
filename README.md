@@ -2,7 +2,44 @@
 
 Zero-duplication, content-addressed KV pointer index and three-tier cache manager written in Rust on top of standalone `fovea-kv`, with no crates.io dependencies.
 
-Instead of duplicating prose, source code, or chat transcripts into a shadow vector database, `anamnesis-v2` stores compact (`~1.3 KB/entry`) logical root-relative pointers (`LocalFile`, `GitBlob`, `StateDbTurn`, `EphemeralArtifact`), verifies live file coherency in `< 50 us` via Dir-FD `openat(O_NOFOLLOW)`, and wakes dormant pointers on demand directly into `fovea-kv` Band-1 KV slots (`SHARP` or `BOKEH` `[compare]`).
+The `ANMP0002` index stores root-relative pointers. A cold read reopens the source, verifies its identity and reconstructs the passage around the match. Directory-FD coherency probes took **under 50 µs** on the tested local shelf. `PackCatalog` searches across independent packs. Lexical routing over 12 resident `PackCard` summaries took **0.812 µs median**, before document search.
+
+## Matched Band-2 Text RAG on 30 unabridged books
+
+The local RTX 4050 exam used the same 45 questions for every system. The historical text RAG baseline used Qwen3-4B and inserted retrieved prose into Band 2. The Band-1 systems mounted verified viewports and could paginate to more evidence. Paired wins and losses count questions against that baseline. Input savings include every pagination attempt and use each model’s tokenizer.
+
+| System | Correct | Band-2 tokens saved | Wins / losses vs text RAG | Exact two-sided McNemar p |
+| --- | ---: | ---: | ---: | ---: |
+| Matched Band-2 Text RAG | 16/45 | Baseline | — | — |
+| Dory 2.0 4B, Pure Auto | **36/45** | **84.5%** | +20 / −0 | 1/524,288 |
+| Dory 2.0 4B, Shot-1 | 35/45 | 89.7% | — | — |
+| Qwen3-4B, Hybrid Auto + JEPA | **33/45** | **81.1%** | +17 / −0 | 1/65,536 |
+| Qwen3-4B, Pure Auto | 32/45 | 81.3% | — | — |
+
+Dory used `PaginatePolicy::Auto` without training or JEPA. It answered **34/35 (97.1%)** single-book, boundary-crossing and abstention questions, and **2/10** two-book questions. Both Qwen Auto arms answered the same 28/40 factual questions. The one-point difference came from how the rubric scored an abstention.
+
+Cold pointers occupied about **1.5 kB each** on both shelves, with zero source prose duplicated in the index. Materializing the raw FP16 KV would take **29,826×** the pointer-index space on five books and **24,282×** on 30 books. Keep the original source files available for cold reads.
+
+## B200 scale validation against raw full-context attention
+
+Sparse CPU BM25 selected a source pointer and a Chunkless Dynamic Viewport reconstructed a short passage for Band 1. The B200 runs used zero training and zero JEPA. Context rotation placed a synthetic shipment reference in a 32K–256K haystack. The history test asked for the currently approved value after successive revisions.
+
+| Band-1 model | Rotation, 32K–256K | Median prefill at 256K | Evolving histories | Latest revision | Abstention | Exact needle, 1M prefill |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Muse-Glimmer-1.5-30B (SWA-2048) | **24/24 (100%)** | **28.8 ms** | 16/16 | 10/10 | 10/10 | **52.18 ms** |
+| Llama-3.3-70B-Instruct (128K maximum) | **23/24 (95.8%)** | **65.8 ms** | 16/16 | 10/10 | 10/10 | **85.33 ms** |
+
+Llama answered **12/12** mounted trials at 128K and 256K, where the framed raw prompts exceeded its context ceiling. At 64K, its median raw prefill was **131.5 s**, or **1,972×** the mounted prefill. On temporal supersession it improved from **0/10** closed-book to **10/10** mounted.
+
+**One-million-token trial.** Glimmer and Llama each recovered the exact code on one shipment. The common baseline was Qwen4 raw at **1,101,135 ms** prefill and **98,864 MiB (96.5 GiB)** sampled peak VRAM. The raw-to-mounted prefill ratios were **21,102×** for Glimmer and **12,904×** for Llama. Glimmer peaked at **18,524 MiB (18.1 GiB)**, giving a **5.3×** raw-to-mounted VRAM ratio. These cross-model ratios exclude retrieval, page encoding and generation.
+
+**What the comparison measures.** Replacing the haystack with a short BM25 viewport drives the prefill speedup over raw attention. The flagship suite had no matched Band-2 text RAG arm. The 30-book exam above supplies the matched-text system comparison. On the B200, `fovea-kv` kept retrieved prose out of Band 2 (`prompt_tokens=62` on Qwen4’s 1M Top-2 trial), achieved **0.0 SHARP logit error** on all three architectures and measured live per-token gaze. The runner recorded `offstage_superseded` when it excluded a stale revision.
+
+**Where readout failed.** With a second, equally SHARP viewport, Llama fell from **23/24 to 9/24**. Reversed shipment codes in its answers are consistent with near-duplicate decoys crowding the target. On the Tier-2 Qwen4-35B-A3B DeltaNet hybrid, the main mounted arm scored **10/24** on rotation and **2/16** on histories. Short-snippet readout varied with provenance and prompt framing.
+
+### Optional conceptual retrieval
+
+CPU BM25 and dynamic viewports handle exact needles and symbols without a projector. The 90-book pack contained **20,470 pointers**. For entity-free queries, the optional layer-30 JEPA projector compares four sub-anchors per pointer with MaxSim. On 48 such queries, pure dense retrieval placed a gold pointer first **77.1%** of the time, versus **50.0%** for BM25. In a separate four-suite replay, lexical–dense fusion improved first hits from **136/189 to 150/189** and mean reciprocal rank from **0.815 to 0.868**.
 
 ## 4-Layer Architecture
 
@@ -16,7 +53,7 @@ Instead of duplicating prose, source code, or chat transcripts into a shadow vec
                                   v
 +-----------------------------------------------------------------------+
 | 2. Anamnesis v2 (Pure Rust, zero crates.io dependencies)              |
-|    - ANMP0002 compact pointer index (~1.3 KB/entry, zero raw text)    |
+|    - ANMP0002 compact pointer index (no source prose)                 |
 |    - Dir-FD RootPolicy (openat O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)   |
 |    - < 50 us coherency + slice-preserving stale refresh (RoPE Bokeh)  |
 |    - Three-tier KV cache (TierPolicy: Hot / bounded Warm / Cold)      |
@@ -246,7 +283,7 @@ let parts = engine.search_rrf_decomposed("Who is Kovrin? Where is Thule?", true,
 - The optional `ANMB0001` sidecar reads each verified source span once during construction. It stores document lengths, sorted 64-bit hashes, delta-coded posting ordinals and exact frequencies. No raw tokens, paths or prose are serialized. Hashed terms can still reveal vocabulary through guessing. Protect sidecars like the pointer index.
 - Persist with `full.save_atomic_under_root(policy, root_id, rel_path)?` before attachment. Reload via `Bm25Sidecar::load_verified_under_root(policy, root_id, rel_path)?`. Directory-FD traversal rejects symlinks. CRC32 and SHA-256 detect corruption. Attachment checks a digest of the ordered live pointer IDs and source hashes. Changes to that corpus automatically restore stored-term scoring until you attach a rebuilt sidecar. Pass `None` to detach manually.
 
-### Dynamic viewports
+### Chunkless Dynamic Viewports
 
 ```rust
 use anamnesis_v2::{ViewportAction, ViewportConfig};
@@ -261,6 +298,8 @@ let unique = engine.merge_or_dedup_viewports(&wider.state, &next.state, cfg)?;
 Each local read opens a regular file under its registered root, checks the saved stat hint when present, hashes the indexed span and rechecks metadata on the same descriptor. Changes to the saved file identity, size or timestamp invalidate the view even if the original span is intact. Only the indexed span has a stored content digest. Missing, symlinked, stale and invalid UTF-8 sources fail closed.
 
 The locator searches the span plus half the target width on each side. It scores IDF-weighted matches within 96 bytes of each token start and falls back to the span midpoint. Use `materialize_viewport_at(pointer_id, absolute_byte, cfg)` to supply an offset. The default center targets 1,400 bytes with sentence or newline snapping within 160 bytes. Widen grows to 3,200 bytes and pans move 700 bytes by default. The center cap is configurable from 4 to 65,536 bytes. Each optional flank defaults to 1,200 bytes and can be disabled with zero. Ranges are half-open and UTF-8 aligned.
+
+Applications can use **Two-Sided Sharpness** provenance framing to distinguish an exact fetch from an associative memory. The benchmark runner labeled mounted evidence with its pack and source. The caller controls the query framing and page labels.
 
 Use `center_text` for SHARP and the adjoining left and right flanks for BOKEH. Materialization leaves the KV pool unchanged. For overlapping centers in one file the merge helper preserves the first center and extends toward the second up to the cap. Git blobs, database turns and ephemeral artifacts return the exact verified span without flanks or navigation.
 

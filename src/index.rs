@@ -56,8 +56,7 @@ pub(crate) fn decode_unit_f32(v16: &[u16; JEPA_DIM]) -> [f32; JEPA_DIM] {
     let mut out = [0.0f32; JEPA_DIM];
     let mut norm_sq = 0.0f64;
     for i in 0..JEPA_DIM {
-        let f = f16_to_f32(v16[i]);
-        let v = if f.is_finite() { f } else { 0.0 };
+        let v = f16_to_f32(v16[i]);
         out[i] = v;
         norm_sq += (v as f64) * (v as f64);
     }

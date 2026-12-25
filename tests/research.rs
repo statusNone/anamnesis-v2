@@ -237,3 +237,30 @@ fn live_ingest_and_capture_into_realized_sidecar() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn projected_pack_query_validates_raw_half_bits() -> Result<()> {
+    let catalog = PackCatalog::new();
+    for mode in [RetrievalMode::DenseOnly, RetrievalMode::Bm25Hybrid] {
+        let search = |bits| {
+            let mut vector = [0; JEPA_DIM];
+            vector[JEPA_DIM - 1] = bits;
+            catalog.search_packs_with_mode(
+                "query",
+                Some((&vector, JepaSourceTag::GoodViewJepa512, [0; 8])),
+                None,
+                None,
+                mode,
+                1,
+            )
+        };
+        search(0x7bff)?;
+        for bits in [0x7e00, 0x7c00, 0xfc00] {
+            assert!(
+                matches!(search(bits), Err(Error::InvalidArg(_))),
+                "{mode:?} accepted {bits:#06x}"
+            );
+        }
+    }
+    Ok(())
+}

@@ -372,7 +372,7 @@ impl PackCatalog {
         let projected = match (mode, query_jepa) {
             (RetrievalMode::Bm25Only, _) => None,
             (_, Some((v, t, fp))) => {
-                if v.iter().any(|&x| !f16_to_f32(x).is_finite()) {
+                if v.iter().any(|&x| (x & 0x7c00) == 0x7c00) {
                     return Err(Error::InvalidArg("invalid projected signature".into()));
                 }
                 Some((*v, t, fp))

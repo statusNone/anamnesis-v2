@@ -15,6 +15,8 @@ pub mod paginate;
 pub mod pointer;
 pub mod posix_io;
 pub mod query;
+mod research;
+pub use research::*;
 mod saturation;
 pub mod semantic;
 pub mod sqlite_store;
@@ -66,7 +68,7 @@ pub use posix_io::{
 };
 pub use query::split_compound_query;
 pub use saturation::{
-    DenseHit, GateOptions, GateRegime, GateTrace, RetrievalRegime, SaturatedHit,
+    DenseHit, GateOptions, GateRegime, GateTrace, ResearchGateOptions, RetrievalRegime, SaturatedHit,
     SaturationGateConfig, TracedSaturatedHit,
 };
 pub use semantic::{

@@ -719,6 +719,19 @@ impl PointerIndex {
             .collect()
     }
 
+    pub(crate) fn key_scores(live: &[&PointerRecord], query: &[(u64, u16)]) -> Vec<f32> {
+        let mut df: HashMap<u64, usize> = HashMap::new();
+        for rec in live {
+            for &(h, _) in &rec.key_a2 {
+                *df.entry(h).or_insert(0) += 1;
+            }
+        }
+        let n_docs = live.len();
+        live.iter()
+            .map(|rec| key_a2_similarity(query, &rec.key_a2, &df, n_docs))
+            .collect()
+    }
+
     fn hybrid_detailed(
         &self,
         query_projector: Option<(&[u16; JEPA_DIM], JepaSourceTag, [u8; 8])>,
@@ -740,20 +753,9 @@ impl PointerIndex {
         if live.is_empty() || top_k == 0 {
             return Vec::new();
         }
-        let mut df: HashMap<u64, usize> = HashMap::new();
-        for rec in &live {
-            for &(h, _) in &rec.key_a2 {
-                *df.entry(h).or_insert(0) += 1;
-            }
-        }
-        let n_docs = live.len();
+        let lex_scores = Self::key_scores(&live, query_key_a2);
         let (dense_scores, space_matched, aliases) =
             self.compute_debiased_dense_scores(&live, query_projector, query_jepa_text);
-
-        let mut lex_scores = Vec::with_capacity(live.len());
-        for rec in &live {
-            lex_scores.push(key_a2_similarity(query_key_a2, &rec.key_a2, &df, n_docs));
-        }
 
         let fused = if let Some((w_sem, w_lex)) = weights {
             lex_scores

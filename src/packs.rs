@@ -59,7 +59,12 @@ pub struct PackCard {
 }
 
 impl PackCard {
-    fn build(index: &PointerIndex, tags: Vec<String>, description: Option<String>) -> Self {
+    fn build(
+        index: &PointerIndex,
+        tags: Vec<String>,
+        description: Option<String>,
+        mode: RetrievalMode,
+    ) -> Self {
         let mut centroids = BTreeMap::<Space, [f32; JEPA_DIM]>::new();
         for rec in index.live() {
             let center = centroids
@@ -80,7 +85,12 @@ impl PackCard {
         });
         Self {
             pointer_count: index.live().count(),
-            signature_terms: index.bm25_index().signature_terms(64),
+            signature_terms: if matches!(mode, RetrievalMode::Bm25Hybrid | RetrievalMode::Bm25Only)
+            {
+                index.bm25_index().signature_terms(64)
+            } else {
+                Vec::new()
+            },
             centroids,
             tags,
             description,
@@ -121,6 +131,7 @@ impl MountedPack {
 #[derive(Debug, Clone)]
 pub struct PackHit {
     pub id: PackPointerId,
+    /// Pack-normalized fusion in hybrid modes, raw active score in single-channel modes.
     pub z_score: f64,
     pub bm25_score: f64,
     pub dense_score: f32,
@@ -175,6 +186,10 @@ impl PackCatalog {
         Self::default()
     }
     pub fn mount_pack(&mut self, spec: PackSpec) -> Result<()> {
+        self.mount_pack_with_mode(spec, RetrievalMode::Bm25Hybrid)
+    }
+    /// Dense and Key A2 packs may omit the full-term BM25 sidecar.
+    pub fn mount_pack_with_mode(&mut self, spec: PackSpec, mode: RetrievalMode) -> Result<()> {
         if !safe_id(&spec.pack_id)
             || !safe_id(&spec.source_root)
             || self.packs.contains_key(&spec.pack_id)
@@ -216,11 +231,13 @@ impl PackCatalog {
                 }
             }
         }
-        index.set_bm25_sidecar(Some(Bm25Sidecar::load_verified_under_root(
-            &policy,
-            root,
-            &spec.bm25_path,
-        )?))?;
+        if matches!(mode, RetrievalMode::Bm25Hybrid | RetrievalMode::Bm25Only) {
+            index.set_bm25_sidecar(Some(Bm25Sidecar::load_verified_under_root(
+                &policy,
+                root,
+                &spec.bm25_path,
+            )?))?;
+        }
         if let Some((path, fp)) = spec.sub_anchors {
             let bank =
                 SubAnchorSidecar::load_verified_under_root(&policy, root, &path, &index, fp, true)?
@@ -231,7 +248,7 @@ impl PackCatalog {
             index.realized =
                 RealizedConceptSidecar::load_verified_under_root(&policy, root, &path, &index)?;
         }
-        let card = PackCard::build(&index, spec.tags, spec.description);
+        let card = PackCard::build(&index, spec.tags, spec.description, mode);
         let id = spec.pack_id;
         self.packs.insert(
             id.clone(),
@@ -309,6 +326,39 @@ impl PackCatalog {
         allowlist: Option<&[&str]>,
         k: usize,
     ) -> Result<Vec<PackHit>> {
+        self.search_selected(
+            text,
+            None,
+            wsig,
+            projector,
+            allowlist,
+            RetrievalMode::Bm25Hybrid,
+            k,
+        )
+    }
+
+    /// Search all packs. A projected signature carries its source space and fingerprint.
+    pub fn search_packs_with_mode(
+        &self,
+        text: &str,
+        query_jepa: Option<(&[u16; JEPA_DIM], JepaSourceTag, [u8; 8])>,
+        wsig: Option<&[f32]>,
+        projector: Option<&JepaProjector>,
+        mode: RetrievalMode,
+        k: usize,
+    ) -> Result<Vec<PackHit>> {
+        self.search_selected(text, query_jepa, wsig, projector, None, mode, k)
+    }
+    fn search_selected(
+        &self,
+        text: &str,
+        query_jepa: Option<(&[u16; JEPA_DIM], JepaSourceTag, [u8; 8])>,
+        wsig: Option<&[f32]>,
+        projector: Option<&JepaProjector>,
+        allowlist: Option<&[&str]>,
+        mode: RetrievalMode,
+        k: usize,
+    ) -> Result<Vec<PackHit>> {
         let packs = match allowlist {
             Some(ids) => ids
                 .iter()
@@ -319,35 +369,79 @@ impl PackCatalog {
                 .collect::<Result<Vec<_>>>()?,
             None => self.mounted_packs().collect(),
         };
-        let projected = projection(wsig, projector)?;
+        let projected = match (mode, query_jepa) {
+            (RetrievalMode::Bm25Only, _) => None,
+            (_, Some((v, t, fp))) => {
+                if v.iter().any(|&x| !f16_to_f32(x).is_finite()) {
+                    return Err(Error::InvalidArg("invalid projected signature".into()));
+                }
+                Some((*v, t, fp))
+            }
+            _ => projection(wsig, projector)?,
+        };
         if k == 0 {
             return Ok(Vec::new());
         }
-        let text_sketch = text_to_jepa512_sketch(text);
+        let text_sketch = (mode != RetrievalMode::Bm25Only).then(|| match &projected {
+            Some((sketch, JepaSourceTag::TextSketch512, _)) => *sketch,
+            _ => text_to_jepa512_sketch(text),
+        });
+        let keys = (mode == RetrievalMode::KeyA2Hybrid).then(|| extract_key_a2(text));
         let mut all = Vec::new();
         for pack in packs {
             let live: Vec<_> = pack.index.live().collect();
-            let bm = pack.index.bm25_index().scores(text, Default::default())?;
-            let (dense, matched, _) = if let Some((v, tag, fp)) = &projected {
-                pack.index
-                    .compute_debiased_dense_scores(&live, Some((v, *tag, *fp)), &text_sketch)
+            let lexical = match mode {
+                RetrievalMode::Bm25Only | RetrievalMode::Bm25Hybrid => {
+                    pack.index.bm25_index().scores(text, Default::default())?
+                }
+                RetrievalMode::DenseOnly => vec![0.; live.len()],
+                RetrievalMode::KeyA2Hybrid => {
+                    PointerIndex::key_scores(&live, keys.as_deref().unwrap_or_default())
+                        .into_iter()
+                        .map(f64::from)
+                        .collect()
+                }
+            };
+            let (dense, matched, _) = if let Some(sketch) = text_sketch
+                .as_ref()
+                .filter(|_| projected.is_some() || mode != RetrievalMode::Bm25Hybrid)
+            {
+                pack.index.compute_debiased_dense_scores(
+                    &live,
+                    projected.as_ref().map(|(v, t, f)| (v, *t, *f)),
+                    sketch,
+                )
             } else {
                 (vec![0.; live.len()], vec![false; live.len()], Vec::new())
             };
-            let lexical_z = normalizer(bm.iter().copied());
-            let semantic_z = normalizer(dense.iter().copied().map(f64::from));
+            let hybrid = matches!(mode, RetrievalMode::Bm25Hybrid | RetrievalMode::KeyA2Hybrid);
+            let normalize = hybrid.then(|| {
+                (
+                    normalizer(lexical.iter().copied()),
+                    normalizer(dense.iter().copied().map(f64::from)),
+                )
+            });
             for (i, record) in live.into_iter().enumerate() {
-                if bm[i] <= 0. && !(matched[i] && dense[i] > 0.) {
-                    continue;
-                }
-                let z_score = lexical_z(bm[i]) + semantic_z(f64::from(dense[i]));
+                let score = f64::from(dense[i]);
+                let z_score = match &normalize {
+                    Some((lex, sem)) if lexical[i] > 0. || (matched[i] && score > 0.) => {
+                        lex(lexical[i]) + sem(score)
+                    }
+                    None if mode == RetrievalMode::DenseOnly && matched[i] => score,
+                    None if mode == RetrievalMode::Bm25Only && lexical[i] > 0. => lexical[i],
+                    _ => continue,
+                };
                 all.push(PackHit {
                     id: PackPointerId {
                         pack_id: pack.id.clone(),
                         pointer_id: record.pointer_id,
                     },
                     z_score,
-                    bm25_score: bm[i],
+                    bm25_score: if mode == RetrievalMode::KeyA2Hybrid {
+                        0.
+                    } else {
+                        lexical[i]
+                    },
                     dense_score: dense[i],
                 });
             }

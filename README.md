@@ -1,8 +1,45 @@
-# Anamnesis v2 — Content-Addressed KV Pointer Architecture (v1.5.0)
+# Anamnesis v2 — Content-Addressed KV Pointer Architecture (v1.6.0)
 
 Zero-duplication, content-addressed KV pointer index and three-tier cache manager written in Rust on top of standalone `fovea-kv`, with no crates.io dependencies.
 
 The `ANMP0002` index stores root-relative pointers. A cold read reopens the source, verifies its identity and reconstructs the passage around the match. Directory-FD coherency probes took **under 50 µs** on the tested local shelf. `PackCatalog` searches across independent packs. Lexical routing over 12 resident `PackCard` summaries took **0.812 µs median**, before document search.
+
+## Research Controls (`RetrievalMode` & `WsigCapturePolicy`)
+
+Version 1.6.0 keeps the existing engine and gate configuration literals. Choose the channels and capture points explicitly for an experiment.
+
+```rust
+use anamnesis_v2::*;
+
+fn research_engine(config: EngineConfig) -> Result<AnamnesisEngine> {
+    config.open_with_research_options(ResearchOptions {
+        retrieval_mode: RetrievalMode::DenseOnly,
+        wsig_capture: WsigCapturePolicy {
+            ingest: IngestWsigMode::SubAnchors(2),
+            recall: RecallWsigCapture::OnEpistemicClick {
+                min_lock_delta: 0.2,
+                min_gap_drop: 0.2,
+            },
+            layer_override: None,
+        },
+    })
+}
+```
+
+Engine saturated searches inherit this mode. For one index query, pass `GateOptions::default().with_retrieval_mode(mode)` to `search_saturated_with_options(text, wsig, projector, options, k)`. For multiple packs, call `mount_pack_with_mode(spec, mode)` followed by `search_packs_with_mode(text, projected_jepa, wsig, projector, mode, k)`. A supplied projected signature takes precedence over raw W_sig. Legacy Key A2, RRF and pagination entry points retain their own scoring contracts.
+
+| Mode | Evidence |
+| --- | --- |
+| `Bm25Hybrid` (default) | Existing BM25 and dense fusion, including the three-regime saturation gate |
+| `DenseOnly` | Compatible dense signatures, MaxSim anchors and realized aliases |
+| `Bm25Only` | Okapi BM25 over verified full-term statistics or the in-memory BM25 index |
+| `KeyA2Hybrid` | Compact Key A2 features plus dense evidence |
+
+Dense-only and Key A2 pack mounts can omit `terms.anmb`. The default capture policy uses `ChunkMean`, recall `Off` and the configured or calibrated signature layer. `SubAnchors(n)` measures one signature for each of 1–4 contiguous UTF-8 sub-spans. Chunks need at least `n` Unicode scalars. Save the generated ANMS0001 bank via `engine.sub_anchor_sidecar()`. Ingest `None` registers a cold pointer with a text sketch even when immediate encoding is requested. Set `layer_override: Some(layer)` to select a layer after profile loading.
+
+A step-aware decoder calls `capture_recall_step` with the target pointer, previous and current samples, signature, timestamp and gaze mass. Initialize one `CaptureDecision::Pending` per answer. Provide measured entropy for alias metadata. `OnEpistemicClick` uses adjacent valid gap-to-lock readings, and `OnEntropyDrop` takes the first low-entropy token. `AtTokenOffset` uses a zero-based generation step. `OnEos` samples terminal states for a hub-collapse control. Batch generation alone supplies no per-token capture callback.
+
+See the [contributor guide](AGENTS.md) for integration and verification commands.
 
 ## Matched Band-2 Text RAG on 30 unabridged books
 

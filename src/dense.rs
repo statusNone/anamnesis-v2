@@ -111,6 +111,10 @@ pub struct SubAnchorSidecar {
     penalties: Vec<f32>,
 }
 impl SubAnchorSidecar {
+    pub(crate) fn matches_index(&self, index: &PointerIndex) -> bool {
+        self.corpus == index.corpus_digest()
+    }
+
     /// Rows follow active ANMP record order. The file always stores raw unit vectors.
     pub fn build(
         index: &PointerIndex,

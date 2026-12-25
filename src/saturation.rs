@@ -36,6 +36,21 @@ pub struct GateOptions {
     pub diversify_top2_on_disagreement: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ResearchGateOptions {
+    pub gate: GateOptions,
+    pub retrieval_mode: RetrievalMode,
+}
+
+impl GateOptions {
+    pub fn with_retrieval_mode(self, retrieval_mode: RetrievalMode) -> ResearchGateOptions {
+        ResearchGateOptions {
+            gate: self,
+            retrieval_mode,
+        }
+    }
+}
+
 pub type GateRegime = RetrievalRegime;
 
 #[derive(Debug, Clone, Copy)]
@@ -317,6 +332,42 @@ impl PointerIndex {
         cfg: GateOptions,
         k: usize,
     ) -> Result<Vec<TracedSaturatedHit>> {
+        self.search_saturated_traced_with_mode(
+            text,
+            wsig,
+            projector,
+            cfg,
+            RetrievalMode::Bm25Hybrid,
+            k,
+        )
+    }
+    pub fn search_saturated_with_options(
+        &self,
+        text: &str,
+        wsig: Option<&[f32]>,
+        projector: Option<&JepaProjector>,
+        options: ResearchGateOptions,
+        k: usize,
+    ) -> Result<Vec<TracedSaturatedHit>> {
+        self.search_saturated_traced_with_mode(
+            text,
+            wsig,
+            projector,
+            options.gate,
+            options.retrieval_mode,
+            k,
+        )
+    }
+    pub fn search_saturated_traced_with_mode(
+        &self,
+        text: &str,
+        wsig: Option<&[f32]>,
+        projector: Option<&JepaProjector>,
+        cfg: GateOptions,
+        mode: RetrievalMode,
+        k: usize,
+    ) -> Result<Vec<TracedSaturatedHit>> {
+        let wsig = wsig.filter(|_| mode != RetrievalMode::Bm25Only);
         if wsig.is_some_and(|v| v.iter().any(|x| !x.is_finite())) {
             return Err(Error::InvalidArg("invalid query signature".into()));
         }
@@ -324,26 +375,127 @@ impl PointerIndex {
             .filter(|v| !v.is_empty())
             .map(|v| project_signature(v, projector))
             .transpose()?;
-        self.saturated_projected(text, projected.as_ref(), cfg, k)
+        self.saturated_projected(text, projected.as_ref(), cfg, mode, k)
     }
     fn saturated_projected(
         &self,
         text: &str,
         projected: Option<&Projection>,
         cfg: GateOptions,
+        mode: RetrievalMode,
         k: usize,
     ) -> Result<Vec<TracedSaturatedHit>> {
         cfg.fusion.validate()?;
         if k == 0 {
             return Ok(Vec::new());
         }
-        let bm = self.bm25_index().scores(text, Bm25Config::default())?;
+
+        if mode != RetrievalMode::Bm25Hybrid {
+            return self.research_hits(text, projected, mode, k);
+        }
         let live: Vec<_> = self.live().collect();
         let ids: Vec<_> = live.iter().map(|r| r.pointer_id).collect();
+        let bm = self.bm25_index().scores(text, Bm25Config::default())?;
         let query = projected.map(|(v, t, f)| (v, *t, *f));
         let (dense, matched, aliases) =
             self.compute_debiased_dense_scores(&live, query, &text_to_jepa512_sketch(text));
         cfg.fuse(&ids, &bm, &dense, Some((&matched, &aliases)), k)
+    }
+    fn research_hits(
+        &self,
+        text: &str,
+        projected: Option<&Projection>,
+        mode: RetrievalMode,
+        k: usize,
+    ) -> Result<Vec<TracedSaturatedHit>> {
+        let live: Vec<_> = self.live().collect();
+        let mut rows = Vec::new();
+        let mut z_bm25 = 0.;
+        let mut bm25_sharp = false;
+        let mut z_jepa = 0.;
+        let mut dense_sharp = false;
+        if mode == RetrievalMode::Bm25Only {
+            let scores = self.bm25_index().scores(text, Bm25Config::default())?;
+            let mut ranked: Vec<_> = live.iter().zip(scores).filter(|(_, s)| *s > 0.).collect();
+            ranked.sort_by(|(a, x), (b, y)| y.total_cmp(x).then(a.pointer_id.cmp(&b.pointer_id)));
+            (z_bm25, bm25_sharp) = shape(ranked.iter().map(|(_, s)| *s));
+            rows.extend(ranked.into_iter().take(k).map(|(r, s)| DenseHit {
+                hit: SearchHit {
+                    pointer_id: r.pointer_id,
+                    hybrid_score: s as f32,
+                    semantic_score: 0.,
+                    key_a2_score: s as f32,
+                    dense_space_matched: false,
+                },
+                matched_realized_alias: false,
+            }));
+        } else {
+            if mode == RetrievalMode::DenseOnly {
+                let query = projected.map(|(v, t, f)| (v, *t, *f));
+                let (scores, matched, aliases) =
+                    self.compute_debiased_dense_scores(&live, query, &text_to_jepa512_sketch(text));
+                rows.extend(
+                    live.iter()
+                        .enumerate()
+                        .filter(|(i, _)| matched[*i])
+                        .map(|(i, r)| DenseHit {
+                            hit: SearchHit {
+                                pointer_id: r.pointer_id,
+                                hybrid_score: scores[i],
+                                semantic_score: scores[i],
+                                key_a2_score: 0.,
+                                dense_space_matched: true,
+                            },
+                            matched_realized_alias: aliases[i],
+                        }),
+                );
+                rows.sort_by(|a, b| {
+                    b.hit
+                        .hybrid_score
+                        .total_cmp(&a.hit.hybrid_score)
+                        .then(a.hit.pointer_id.cmp(&b.hit.pointer_id))
+                });
+            } else {
+                rows = self.projected_detailed(
+                    text,
+                    projected,
+                    projected.is_some_and(|(_, t, _)| *t == JepaSourceTag::GoodViewJepa512),
+                    live.len(),
+                );
+            }
+            let mut scores: Vec<_> = rows
+                .iter()
+                .map(|h| f64::from(h.hit.semantic_score))
+                .collect();
+            scores.sort_by(|a, b| b.total_cmp(a));
+            (z_jepa, dense_sharp) = shape(scores.into_iter());
+        }
+        let regime = if bm25_sharp {
+            RetrievalRegime::Sharp
+        } else {
+            RetrievalRegime::Blind
+        };
+        let trace = GateTrace {
+            regime,
+            z_bm25,
+            bm25_sharp,
+            z_jepa,
+            dense_sharp,
+            channels_disagree: false,
+            top2_diversified: false,
+        };
+        Ok(rows
+            .into_iter()
+            .take(k)
+            .map(|h| TracedSaturatedHit {
+                trace,
+                result: SaturatedHit {
+                    hit: h.hit,
+                    regime,
+                    matched_realized_alias: h.matched_realized_alias,
+                },
+            })
+            .collect())
     }
     pub fn search_saturated_decomposed(
         &self,
@@ -385,10 +537,27 @@ impl AnamnesisEngine {
         cfg: GateOptions,
         k: usize,
     ) -> Result<Vec<TracedSaturatedHit>> {
+        self.search_saturated_traced_with_mode(
+            text,
+            capture,
+            cfg,
+            self.research_options().retrieval_mode,
+            k,
+        )
+    }
+    pub fn search_saturated_traced_with_mode(
+        &mut self,
+        text: &str,
+        capture: bool,
+        cfg: GateOptions,
+        mode: RetrievalMode,
+        k: usize,
+    ) -> Result<Vec<TracedSaturatedHit>> {
         cfg.fusion.validate()?;
-        let projected = self.capture_projection(text, capture)?;
+        let projected =
+            self.capture_projection(text, capture && mode != RetrievalMode::Bm25Only)?;
         self.index
-            .saturated_projected(text, projected.as_ref(), cfg, k)
+            .saturated_projected(text, projected.as_ref(), cfg, mode, k)
     }
     pub fn search_saturated_decomposed(
         &mut self,

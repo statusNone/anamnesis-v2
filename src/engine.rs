@@ -29,8 +29,12 @@ use crate::posix_io::{
 };
 use crate::semantic::{extract_key_a2, text_to_jepa512_sketch, JepaSourceTag};
 use crate::tiers::{TierAccounting, TierPolicy, WarmCacheManager};
+use crate::{
+    CaptureDecision, CaptureStepSample, IngestWsigMode, ResearchOptions, SubAnchorSidecar,
+    WsigCapturePolicy, JEPA_DIM,
+};
 use fovea_kv::{Config as FoveaConfig, FoveaKv, GenConfig, GenResult, ModelInfo, PageMeta};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -64,6 +68,11 @@ pub struct EngineConfig {
 }
 
 impl EngineConfig {
+    /// Open with explicit retrieval and capture settings.
+    pub fn open_with_research_options(self, options: ResearchOptions) -> Result<AnamnesisV2Engine> {
+        AnamnesisV2Engine::open_with_research_options(self, options)
+    }
+
     /// CPU-safe default configuration (`n_gpu_layers = 0`, bounded Warm cache, deterministic `W_sig -> 512`).
     pub fn cpu_default(fovea_cfg: FoveaConfig, warm_cache_dir: PathBuf) -> Self {
         Self {
@@ -120,6 +129,8 @@ pub struct GazeReinforcement {
 }
 
 pub struct AnamnesisV2Engine {
+    research: ResearchOptions,
+    anchor_rows: HashMap<PointerId, Vec<[f32; JEPA_DIM]>>,
     pub(crate) fovea: FoveaKv,
     model_info: ModelInfo,
     n_gpu_layers: i32,
@@ -143,7 +154,15 @@ pub struct AnamnesisV2Engine {
 }
 
 impl AnamnesisV2Engine {
-    pub fn open(mut cfg: EngineConfig) -> Result<Self> {
+    pub fn open(cfg: EngineConfig) -> Result<Self> {
+        Self::open_with_research_options(cfg, ResearchOptions::default())
+    }
+
+    pub fn open_with_research_options(
+        mut cfg: EngineConfig,
+        research: ResearchOptions,
+    ) -> Result<Self> {
+        research.wsig_capture.validate()?;
         if cfg.n_gpu_layers < 0 {
             return Err(Error::InvalidArg(format!(
                 "n_gpu_layers must be >= 0, got {}",
@@ -166,6 +185,10 @@ impl AnamnesisV2Engine {
                 .load_profile(path_to_strict_utf8(path)?, cfg.profile_strict_hash)?,
             None => 1024,
         };
+
+        if let Some(layer) = research.wsig_capture.layer_override {
+            cfg.fovea_cfg.wsig_layer = layer as i32;
+        }
 
         // Fail-fast on corrupt/NaN/FIFO JEPA projector weights before loading the LLM.
         let jepa_projector = match &cfg.jepa_projector_path {
@@ -275,6 +298,8 @@ impl AnamnesisV2Engine {
         warm.reconcile_on_reopen(&mut index, &policy, restored_step)?;
 
         Ok(Self {
+            research,
+            anchor_rows: HashMap::new(),
             bokeh_delta: if arch.rope_bokeh_supported { delta } else { 0 },
             arch,
             layers: (cfg.fovea_cfg.gaze_layer, cfg.fovea_cfg.wsig_layer),
@@ -296,6 +321,73 @@ impl AnamnesisV2Engine {
             tier1_loads: 0,
             tier2_wakeups: 0,
         })
+    }
+
+    pub fn research_options(&self) -> ResearchOptions {
+        self.research
+    }
+
+    pub fn wsig_capture_policy(&self) -> WsigCapturePolicy {
+        self.research.wsig_capture
+    }
+
+    /// Call for each generated step with a fresh latch per answer. Returns true
+    /// if this sample inserted an alias. A duplicate still consumes the trigger.
+    pub fn capture_recall_step(
+        &mut self,
+        decision: &mut CaptureDecision,
+        id: PointerId,
+        prev: Option<&CaptureStepSample>,
+        cur: &CaptureStepSample,
+        wsig: &[f32],
+        captured_at_ns: u64,
+        peak_gaze_mass: f32,
+    ) -> Result<bool> {
+        if *decision == CaptureDecision::Captured
+            || !self.wsig_capture_policy().should_capture_step(prev, cur)?
+        {
+            return Ok(false);
+        }
+        let entropy = cur
+            .entropy_h
+            .filter(|h| (0.0..=f64::from(f32::MAX)).contains(h))
+            .ok_or_else(|| Error::InvalidArg("alias requires measured entropy".into()))?;
+        let added =
+            self.attach_realized_concept(id, wsig, captured_at_ns, peak_gaze_mass, entropy as f32)?;
+        *decision = CaptureDecision::Captured;
+        Ok(added)
+    }
+
+    fn capture_anchor_row(&mut self, text: &str, count: u8) -> Result<Vec<[f32; JEPA_DIM]>> {
+        let ranges = crate::sub_anchor_ranges_utf8(text, count)?;
+        let scratch = "anamnesis-sub-anchor";
+        match self.fovea.pool_get_page_meta(scratch) {
+            Ok(_) => return Err(Error::InvalidArg("scratch page is in use".into())),
+            Err(e) if e.status == fovea_kv::Status::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+        let mut row = Vec::with_capacity(ranges.len());
+        for span in ranges {
+            let text = &text[span];
+            let tokens = self.fovea.tokenize(text, false)?.len() as u32;
+            self.ensure_hot_capacity(tokens, &HashSet::new())?;
+            self.fovea.pool_encode_page(scratch, text)?;
+            let sig = self.fovea.pool_get_wsig(scratch);
+            self.fovea.pool_evict(scratch)?;
+            let sig = sig?;
+            if sig.is_empty() || sig.iter().any(|x| !x.is_finite()) {
+                return Err(Error::InvalidArg("invalid sub-anchor signature".into()));
+            }
+            row.push(crate::index::decode_unit_f32(&self.project_wsig(&sig)?.0));
+        }
+        Ok(row)
+    }
+
+    pub fn sub_anchor_sidecar(&self) -> Option<&SubAnchorSidecar> {
+        self.index
+            .anchors
+            .as_deref()
+            .filter(|b| b.matches_index(&self.index))
     }
 
     pub fn arch_info(&self) -> &fovea_kv::ArchInfo {
@@ -764,7 +856,29 @@ impl AnamnesisV2Engine {
         let mut state = PointerState::ColdDormant;
         let mut encoded_page_id: Option<String> = None;
 
-        if encode_immediately {
+        let ingest = self.wsig_capture_policy().ingest;
+        let mut new_rows = HashMap::new();
+        if let IngestWsigMode::SubAnchors(count) = ingest {
+            let text = std::str::from_utf8(&resolved.bytes)
+                .map_err(|_| Error::InvalidArg("sub-anchors require UTF-8".into()))?;
+            new_rows.insert(pointer_id, self.capture_anchor_row(text, count)?);
+            // Backfill verified rows when starting from an existing pointer index.
+            let missing: Vec<_> = self
+                .index
+                .live()
+                .filter(|r| {
+                    r.pointer_id != pointer_id && !self.anchor_rows.contains_key(&r.pointer_id)
+                })
+                .cloned()
+                .collect();
+            for r in missing {
+                let bytes = crate::bm25::verified_span(&r, &self.policy)?;
+                let text = std::str::from_utf8(&bytes)
+                    .map_err(|_| Error::InvalidArg("sub-anchors require UTF-8".into()))?;
+                new_rows.insert(r.pointer_id, self.capture_anchor_row(text, count)?);
+            }
+        }
+        if encode_immediately && ingest != IngestWsigMode::None {
             let page_id = pointer_id.to_page_id();
             let formatted = format_memory_page(birth_role, &source, &resolved.bytes);
             let est_tokens = self.fovea.tokenize(&formatted, false)?.len() as u32;
@@ -811,7 +925,36 @@ impl AnamnesisV2Engine {
             key_a2,
             state,
         };
-        if let Err(e) = self.index.insert(rec) {
+        let inserted = if new_rows.is_empty() {
+            self.index.insert(rec)
+        } else {
+            (|| {
+                let mut next = self.index.clone();
+                next.insert(rec)?;
+                let rows: Vec<_> = next
+                    .live()
+                    .map(|r| {
+                        new_rows
+                            .get(&r.pointer_id)
+                            .or_else(|| self.anchor_rows.get(&r.pointer_id))
+                            .cloned()
+                            .ok_or_else(|| Error::InvalidArg("missing anchor row".into()))
+                    })
+                    .collect::<Result<_>>()?;
+                let fp = self
+                    .jepa_projector
+                    .as_ref()
+                    .map_or(DETERMINISTIC_PROJECTOR_FP, JepaProjector::fingerprint);
+                let bank = SubAnchorSidecar::build(&next, fp, &rows, false)?;
+                next.set_sub_anchors(Some(bank));
+                self.anchor_rows
+                    .retain(|id, _| next.get(id).is_some_and(crate::bm25::active));
+                self.anchor_rows.extend(new_rows);
+                self.index = next;
+                Ok(pointer_id)
+            })()
+        };
+        if let Err(e) = inserted {
             if let Some(pid_str) = encoded_page_id {
                 let _ = self.fovea.pool_evict(&pid_str);
             }

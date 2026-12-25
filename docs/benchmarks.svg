@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 374" width="1040" height="374" role="img" aria-label="Anamnesis v2 verified benchmark summary">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#080C13"/>
+      <stop offset="100%" stop-color="#0E1422"/>
+    </linearGradient>
+    <linearGradient id="bar-gold" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#D97706"/>
+      <stop offset="100%" stop-color="#FBBF24"/>
+    </linearGradient>
+    <linearGradient id="bar-cyan" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="bar-emerald" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="2" y="2" width="1036" height="370" rx="16" fill="url(#bg)" stroke="#1E293B" stroke-width="1.5"/>
+
+  <!-- Left Panel: 30-Book Exam -->
+  <rect x="20" y="20" width="490" height="304" rx="12" fill="#0B111E" stroke="#1E293B" stroke-width="1.2"/>
+  <text x="38" y="48" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#F8FAFC">30 Unabridged Books · Matched Text RAG</text>
+  <text x="38" y="68" font-family="ui-monospace, 'JetBrainsMono Nerd Font', 'FiraCode Nerd Font', 'Liberation Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#64748B">RTX 4050 · 4B MODELS · N = 45 QUESTIONS</text>
+
+  <!-- Row 1: Dory 36/45 -->
+  <text x="38" y="102" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#F8FAFC">Dory 2.0 4B, Pure Auto</text>
+  <text x="492" y="102" text-anchor="end" font-family="ui-monospace, 'JetBrainsMono Nerd Font', 'FiraCode Nerd Font', 'Liberation Mono', Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#FBBF24">36/45 · 84.5% B2 saved</text>
+  <rect x="38" y="110" width="320" height="16" rx="5" fill="#162033"/>
+  <rect x="38" y="110" width="256.0" height="16" rx="5" fill="url(#bar-gold)"/>
+  <text x="368" y="122" font-family="ui-monospace, 'JetBrainsMono Nerd Font', 'FiraCode Nerd Font', 'Liberation Mono', Menlo, Consolas, monospace" font-size="11" fill="#FCD34D">p = 1/524,288</text>
+
+  <!-- Row 2: Qwen3 Hybrid Auto 33/45 -->
+  <text x="38" y="156" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600" fill="#E2E8F0">Qwen3-4B, Hybrid Auto + JEPA</text>
+  <text x="492" y="156" text-anchor="end" font-family="ui-monospace, 'JetBrainsMono Nerd Font', 'FiraCode Nerd Font', 'Liberation Mono', Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#7DD3FC">33/45 · 81.1% B2 saved</text>
+  <rect x="38" y="164" width="320" height="16" rx="5" fill="#162033"/>
+  <rect x="38" y="164" width="234.7" height="16" rx="5" fill="url(#bar-cyan)"/>
+  <text x="368" y="176" font-family="ui-monospace, 'JetBrainsMono Nerd Font', 'FiraCode Nerd Font', 'Liberation Mono', Menlo, Consolas, monospace" font-size="11" fill="#7DD3FC">p = 1/65,536</text>
+
+  <!-- Row 3: Qwen3 Pure Auto 32/45 -->
+  <text x="38" y="210" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600" fill="#E2E8F0">Qwen3-4B, Pure Auto (No JEPA)</text>
+  <text x="492" y="210" text-anchor="end" font-family="ui-monospace, 'JetBrainsMono Nerd Font', 'FiraCode Nerd Font', 'Liberation Mono', Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#34D399">32/45 · 81.3% B2 saved</text>
+  <rect x="38" y="218" width="320" height="16" rx="5" fill="#162033"/>
+  <rect x="38" y="218" width="227.6" height="16" rx="5" fill="url(#bar-emerald)"/>
+  <text x="368" y="230" font-family="ui-monospace, 'JetBrainsMono Nerd Font', 'FiraCode Nerd Font', 'Liberation Mono', Menlo, Consolas, monospace" font-size="11" fill="#6EE7B7">0 training</text>
+
+  <!-- Row 4: Baseline Text RAG 16/45 -->
+  <text x="38" y="264" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600" fill="#94A3B8">Matched Band-2 Text RAG (Qwen3-4B)</text>
+  <text x="492" y="264" text-anchor="end" font-family="ui-monospace, 'JetBrainsMono Nerd Font', 'FiraCode Nerd Font', 'Liberation Mono', Menlo, Consolas, monospace" font-size="12" fill="#94A3B8">16/45 · Baseline</text>
+  <rect x="38" y="272" width="320" height="16" rx="5" fill="#162033"/>
+  <rect x="38" y="272" width="113.8" height="16" rx="5" fill="#475569"/>
+  <text x="368" y="284" font-family="ui-monospace, 'JetBrainsMono Nerd Font', 'FiraCode Nerd Font', 'Liberation Mono', Menlo, Consolas, monospace" font-size="11" fill="#64748B">0% saved</text>
+
+  <text x="38" y="312" font-family="ui-monospace, 'JetBrainsMono Nerd Font', 'FiraCode Nerd Font', 'Liberation Mono', Menlo, Consolas, monospace" font-size="11" fill="#64748B">Cold pointers: ~1.5 kB each (24,282&#215; smaller than FP16 KV)</text>
+
+  <!-- Right Panel: B200 Flagship Recall & Optional Dense Fusion -->
+  <rect x="530" y="20" width="490" height="304" rx="12" fill="#0B111E" stroke="#1E293B" stroke-width="1.2"/>
+  <text x="548" y="48" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#F8FAFC">Flagship Scale &amp; Retrieval Breakdown</text>
+  <text x="548" y="68" font-family="ui-monospace, 'JetBrainsMono Nerd Font', 'FiraCode Nerd Font', 'Liberation Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#64748B">BM25 + VIEWPORT &#8594; BAND-1 KV · ZERO TRAINING</text>
+
+  <!-- Card 1: Muse-Glimmer -->
+  <rect x="548" y="86" width="454" height="68" rx="10" fill="#0E1A2B" stroke="#38BDF8" stroke-opacity="0.55" stroke-width="1.2"/>
+  <text x="564" y="110" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#F8FAFC">Muse-Glimmer-1.5-30B (SWA-2048)</text>
+  <text x="986" y="110" text-anchor="end" font-family="ui-monospace, 'JetBrainsMono Nerd Font', 'FiraCode Nerd Font', 'Liberation Mono', Menlo, Consolas, monospace" font-size="13" font-weight="700" fill="#38BDF8">24/24 (100%)</text>
+  <text x="564" y="136" font-family="ui-monospace, 'JetBrainsMono Nerd Font', 'FiraCode Nerd Font', 'Liberation Mono', Menlo, Consolas, monospace" font-size="12" fill="#BAE6FD">32K&#8211;256K rot · 16/16 histories · 10/10 rev · 10/10 abstain</text>
+
+  <!-- Card 2: Llama-3.3-70B -->
+  <rect x="548" y="166" width="454" height="68" rx="10" fill="#101A28" stroke="#34D399" stroke-opacity="0.55" stroke-width="1.2"/>
+  <text x="564" y="190" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#F8FAFC">Llama-3.3-70B-Instruct (128K max)</text>
+  <text x="986" y="190" text-anchor="end" font-family="ui-monospace, 'JetBrainsMono Nerd Font', 'FiraCode Nerd Font', 'Liberation Mono', Menlo, Consolas, monospace" font-size="13" font-weight="700" fill="#34D399">23/24 (95.8%)</text>
+  <text x="564" y="216" font-family="ui-monospace, 'JetBrainsMono Nerd Font', 'FiraCode Nerd Font', 'Liberation Mono', Menlo, Consolas, monospace" font-size="12" fill="#A7F3D0">12/12 past 128K · 0&#8594;10/10 rev · 16/16 hist · 10/10 abstain</text>
+
+  <!-- Card 3: Optional Conceptual Dense Retrieval -->
+  <rect x="548" y="246" width="454" height="64" rx="10" fill="#171326" stroke="#A78BFA" stroke-opacity="0.55" stroke-width="1.2"/>
+  <text x="564" y="270" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#E2E8F0">Optional Layer-30 JEPA 4&#215; MaxSim</text>
+  <text x="986" y="270" text-anchor="end" font-family="ui-monospace, 'JetBrainsMono Nerd Font', 'FiraCode Nerd Font', 'Liberation Mono', Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#C4B5FD">77.1% vs 50.0%</text>
+  <text x="564" y="294" font-family="ui-monospace, 'JetBrainsMono Nerd Font', 'FiraCode Nerd Font', 'Liberation Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#CBD5E1">Entity-free R@1 · Fusion: 136&#8594;150/189 (MRR 0.815&#8594;0.868)</text>
+
+  <!-- Honest scope disclosure footer -->
+  <text x="520" y="352" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', Helvetica, Arial, sans-serif" font-size="12" fill="#94A3B8">B200 flagship runs mounted BM25 + Chunkless Viewports into Band-1 without a B200 text-RAG arm; the 30-book panel provides the matched text-RAG control.</text>
+</svg>

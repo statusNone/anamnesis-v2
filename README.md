@@ -1,3 +1,14 @@
+<p align="center">
+  <img src="docs/hero.svg" alt="anamnesis-v2 — Content-Addressed KV Pointer Architecture" width="100%">
+</p>
+
+<p align="center">
+  <a href="https://github.com/statusNone/anamnesis-v2/releases/tag/v1.6.0"><img src="https://img.shields.io/badge/release-v1.6.0-F59E0B?style=flat-square&labelColor=0F172A" alt="Release v1.6.0"></a>
+  <img src="https://img.shields.io/badge/rust-0%20crates.io%20deps-34D399?style=flat-square&labelColor=0F172A" alt="Pure Rust, 0 crates.io dependencies">
+  <a href="https://github.com/statusNone/fovea-kv"><img src="https://img.shields.io/badge/driver-fovea--kv%20v2.1.0-38BDF8?style=flat-square&labelColor=0F172A" alt="Requires fovea-kv v2.1.0"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748B?style=flat-square&labelColor=0F172A" alt="MIT License"></a>
+</p>
+
 # Anamnesis v2 — Content-Addressed KV Pointer Architecture (v1.6.0)
 
 Zero-duplication, content-addressed KV pointer index and three-tier cache manager written in Rust on top of standalone [`fovea-kv`](https://github.com/statusNone/fovea-kv), with no crates.io dependencies.
@@ -43,6 +54,10 @@ See the [contributor guide](AGENTS.md) for integration and verification commands
 
 ## Matched Band-2 Text RAG on 30 unabridged books
 
+<p align="center">
+  <img src="docs/benchmarks.svg" alt="Anamnesis v2 verified 30-book RTX 4050 and B200 scale benchmark summary" width="100%">
+</p>
+
 The local RTX 4050 exam used the same 45 questions for every system. The historical text RAG baseline used Qwen3-4B and inserted retrieved prose into Band 2. The Band-1 systems mounted verified viewports and could paginate to more evidence. Paired wins and losses count questions against that baseline. Input savings include every pagination attempt and use each model’s tokenizer.
 
 | System | Correct | Band-2 tokens saved | Wins / losses vs text RAG | Exact two-sided McNemar p |
@@ -80,37 +95,9 @@ CPU BM25 and dynamic viewports handle exact needles and symbols without a projec
 
 ## 4-Layer Architecture
 
-```text
-+-----------------------------------------------------------------------+
-| 1. Agent Harness / Application                                        |
-|    Ingests files, git blobs, session turns, and ephemeral captures;   |
-|    queries hybrid retrieval and inspects gaze reinforcement.          |
-+-----------------------------------------------------------------------+
-                                  |
-                                  v
-+-----------------------------------------------------------------------+
-| 2. Anamnesis v2 (Pure Rust, zero crates.io dependencies)              |
-|    - ANMP0002 compact pointer index (no source prose)                 |
-|    - Dir-FD RootPolicy (openat O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)   |
-|    - < 50 us coherency + slice-preserving stale refresh (RoPE Bokeh)  |
-|    - Three-tier KV cache (TierPolicy: Hot / bounded Warm / Cold)      |
-|    - EphemeralPolicy trial -> ANMC0001 PinnedClipping + WeakRef GC    |
-|    - Optional Good-View JEPA projector + Lex-Gated Key A2 fusion      |
-|    - Okapi BM25 + dense RRF and verified dynamic UTF-8 windows        |
-+-----------------------------------------------------------------------+
-                                  |
-                                  v
-+-----------------------------------------------------------------------+
-| 3. fovea-kv (ABI v1 shared library + safe Rust bindings)              |
-|    Band-0 Sinks, Band-1 KV Pool (SHARP / BOKEH RoPE delta, CKVP0001), |
-|    Band-2 Ring, live attention gaze mass, and W_sig extraction.       |
-+-----------------------------------------------------------------------+
-                                  |
-                                  v
-+-----------------------------------------------------------------------+
-| 4. llama.cpp (GGUF inference backend, CPU or GPU via n_gpu_layers)    |
-+-----------------------------------------------------------------------+
-```
+<p align="center">
+  <img src="docs/architecture.svg" alt="Anamnesis v2 4-layer architecture over fovea-kv and stock llama.cpp" width="100%">
+</p>
 
 ## Quickstart
 

@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 344" width="1040" height="344" role="img" aria-label="Anamnesis v2 4-layer architecture">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#080C13"/>
+      <stop offset="100%" stop-color="#0E1422"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="2" y="2" width="1036" height="340" rx="16" fill="url(#bg)" stroke="#1E293B" stroke-width="1.5"/>
+
+  <!-- Layer 1 -->
+  <rect x="28" y="22" width="984" height="54" rx="11" fill="#111827" stroke="#334155" stroke-width="1.2"/>
+  <text x="48" y="46" font-family="ui-monospace, 'JetBrainsMono Nerd Font', 'FiraCode Nerd Font', 'Liberation Mono', Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#94A3B8">LAYER 1 · AGENT HARNESS / APPLICATION</text>
+  <text x="48" y="65" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', Helvetica, Arial, sans-serif" font-size="13.5" fill="#E2E8F0">Ingests local files, git blobs, session turns &amp; ephemeral artifacts · Selects RetrievalMode &amp; WsigCapturePolicy</text>
+
+  <line x1="520" y1="76" x2="520" y2="96" stroke="#F59E0B" stroke-width="1.8"/>
+  <polygon points="514,91 526,91 520,99" fill="#F59E0B"/>
+
+  <!-- Layer 2 -->
+  <rect x="28" y="100" width="984" height="104" rx="12" fill="#171411" stroke="#F59E0B" stroke-opacity="0.7" stroke-width="1.5"/>
+  <text x="48" y="125" font-family="ui-monospace, 'JetBrainsMono Nerd Font', 'FiraCode Nerd Font', 'Liberation Mono', Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#FBBF24">LAYER 2 · ANAMNESIS v2 (PURE RUST · ZERO CRATES.IO DEPENDENCIES)</text>
+
+  <g transform="translate(48, 138)">
+    <rect x="0" y="0" width="222" height="50" rx="8" fill="#0F172A" stroke="#334155"/>
+    <text x="12" y="20" font-family="ui-monospace, 'JetBrainsMono Nerd Font', 'FiraCode Nerd Font', 'Liberation Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#FCD34D">ANMP0002 + Dir-FD</text>
+    <text x="12" y="38" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', Helvetica, Arial, sans-serif" font-size="12" fill="#94A3B8">~1.5 kB pointers · &lt;50 &#181;s stat</text>
+
+    <rect x="236" y="0" width="228" height="50" rx="8" fill="#0F172A" stroke="#334155"/>
+    <text x="248" y="20" font-family="ui-monospace, 'JetBrainsMono Nerd Font', 'FiraCode Nerd Font', 'Liberation Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#7DD3FC">Okapi BM25 + Viewport</text>
+    <text x="248" y="38" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', Helvetica, Arial, sans-serif" font-size="12" fill="#94A3B8">ANMB0001 · Dynamic UTF-8 span</text>
+
+    <rect x="478" y="0" width="224" height="50" rx="8" fill="#0F172A" stroke="#334155"/>
+    <text x="490" y="20" font-family="ui-monospace, 'JetBrainsMono Nerd Font', 'FiraCode Nerd Font', 'Liberation Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#C4B5FD">PackCatalog + JEPA</text>
+    <text x="490" y="38" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', Helvetica, Arial, sans-serif" font-size="12" fill="#94A3B8">0.812 &#181;s cards · 4&#215; MaxSim opt.</text>
+
+    <rect x="716" y="0" width="228" height="50" rx="8" fill="#0F172A" stroke="#334155"/>
+    <text x="728" y="20" font-family="ui-monospace, 'JetBrainsMono Nerd Font', 'FiraCode Nerd Font', 'Liberation Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#34D399">3-Tier + Supersession</text>
+    <text x="728" y="38" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', Helvetica, Arial, sans-serif" font-size="12" fill="#94A3B8">Hot/Warm/Cold · SHARP/BOKEH</text>
+  </g>
+
+  <line x1="520" y1="204" x2="520" y2="224" stroke="#38BDF8" stroke-width="1.8"/>
+  <polygon points="514,219 526,219 520,227" fill="#38BDF8"/>
+
+  <!-- Layer 3 -->
+  <rect x="28" y="228" width="984" height="44" rx="10" fill="#0B192B" stroke="#38BDF8" stroke-opacity="0.65" stroke-width="1.4"/>
+  <text x="48" y="255" font-family="ui-monospace, 'JetBrainsMono Nerd Font', 'FiraCode Nerd Font', 'Liberation Mono', Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#7DD3FC">LAYER 3 · fovea-kv (C11 ABI v1 + SAFE RUST)</text>
+  <text x="424" y="255" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', Helvetica, Arial, sans-serif" font-size="13.5" fill="#CBD5E1">Band-0 Sinks · Band-1 SHARP/BOKEH Pool · Band-2 Ring · Gaze &amp; W_sig Taps</text>
+
+  <line x1="520" y1="272" x2="520" y2="286" stroke="#34D399" stroke-width="1.8"/>
+  <polygon points="514,282 526,282 520,290" fill="#34D399"/>
+
+  <!-- Layer 4 -->
+  <rect x="28" y="290" width="984" height="34" rx="9" fill="#0A1E1A" stroke="#34D399" stroke-opacity="0.55" stroke-width="1.2"/>
+  <text x="48" y="312" font-family="ui-monospace, 'JetBrainsMono Nerd Font', 'FiraCode Nerd Font', 'Liberation Mono', Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#34D399">LAYER 4 · STOCK llama.cpp</text>
+  <text x="274" y="312" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', Helvetica, Arial, sans-serif" font-size="13" fill="#A7F3D0">Unmodified GGUF inference backend (CPU or GPU offload via n_gpu_layers)</text>
+</svg>

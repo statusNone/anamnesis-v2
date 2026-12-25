@@ -13,7 +13,7 @@ This Rust library searches content-addressed pointers and mounts verified eviden
 | Verified reads, tier transitions and collection | `posix_io.rs`, `coherency.rs`, `tiers.rs`, `gc.rs` |
 | Pagination decisions and budgets | `paginate.rs` |
 
-The only Rust dependency is the sibling path crate at `../fovea-kv/rust/fovea-kv`. Keep crates.io dependencies at zero and Cargo.lock out of the tree. Preserve exhaustive public configuration literals. Return typed errors from production code. Keep `unwrap()`, `expect()` and `panic!()` out of production paths. Resolve untrusted paths through `RootPolicy` and dir-FD operations with `O_NOFOLLOW`. Verify source hashes before materializing changed spans.
+The only Rust dependency is the sibling path crate at `../fovea-kv/rust/fovea-kv` (from `https://github.com/statusNone/fovea-kv`). Keep crates.io dependencies at zero and Cargo.lock out of the tree. Preserve exhaustive public configuration literals. Return typed errors from production code. Keep `unwrap()`, `expect()` and `panic!()` out of production paths. Resolve untrusted paths through `RootPolicy` and dir-FD operations with `O_NOFOLLOW`. Verify source hashes before materializing changed spans.
 
 ## Research and integration
 

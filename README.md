@@ -1,6 +1,6 @@
 # Anamnesis v2 — Content-Addressed KV Pointer Architecture (v1.6.0)
 
-Zero-duplication, content-addressed KV pointer index and three-tier cache manager written in Rust on top of standalone `fovea-kv`, with no crates.io dependencies.
+Zero-duplication, content-addressed KV pointer index and three-tier cache manager written in Rust on top of standalone [`fovea-kv`](https://github.com/statusNone/fovea-kv), with no crates.io dependencies.
 
 The `ANMP0002` index stores root-relative pointers. A cold read reopens the source, verifies its identity and reconstructs the passage around the match. Directory-FD coherency probes took **under 50 µs** on the tested local shelf. `PackCatalog` searches across independent packs. Lexical routing over 12 resident `PackCard` summaries took **0.812 µs median**, before document search.
 
@@ -117,13 +117,26 @@ CPU BM25 and dynamic viewports handle exact needles and symbols without a projec
 ### Prerequisites
 
 - Rust 1.75+ (`cargo`), system `libsqlite3`, and `git` (for `GitBlob` resolution).
-- Standalone `fovea-kv` cloned as a sibling directory (`../fovea-kv/rust/fovea-kv`) with built `libfovea_kv.so` (placed in `build/libfovea_kv.so` or pointed to via `FOVEA_KV_LIB_DIR`).
+- Standalone [`fovea-kv`](https://github.com/statusNone/fovea-kv) cloned as a sibling directory (`../fovea-kv/rust/fovea-kv`) with built `libfovea_kv.so` (placed in `../fovea-kv/build/libfovea_kv.so` or pointed to via `FOVEA_KV_LIB_DIR`). `Cargo.toml` intentionally uses a sibling path dependency so builds stay offline with zero `Cargo.lock` and link directly against your locally compiled `libfovea_kv.so`.
 - Local GGUF model files (e.g., `Qwen3-0.6B-Q8_0.gguf` and optionally `Qwen3-4B-Instruct-2507-Q6_K.gguf`).
+
+### Cloning and Building the Sibling Dependency
+
+```sh
+git clone https://github.com/statusNone/fovea-kv.git
+git clone https://github.com/statusNone/anamnesis-v2.git
+
+# Build libfovea_kv.so first (see fovea-kv README for CMake / llama.cpp prerequisites)
+cmake -S fovea-kv -B fovea-kv/build -DCMAKE_BUILD_TYPE=Release
+cmake --build fovea-kv/build -j2
+
+cd anamnesis-v2
+```
 
 ### Building and Running Offline Tests
 
 ```sh
-export FOVEA_KV_LIB_DIR=/path/to/fovea-kv/build
+export FOVEA_KV_LIB_DIR="$(cd ../fovea-kv/build && pwd)"
 export LD_LIBRARY_PATH="${FOVEA_KV_LIB_DIR}:${LD_LIBRARY_PATH:-}"
 export ANAMNESIS_TEST_MODEL_06B=/path/to/Qwen3-0.6B-Q8_0.gguf
 export ANAMNESIS_TEST_MODEL_4B=/path/to/Qwen3-4B-Instruct-2507-Q6_K.gguf

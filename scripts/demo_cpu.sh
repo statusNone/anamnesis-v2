@@ -36,14 +36,14 @@ if [[ $download == true ]]; then
         partial=
     fi
 fi
-model=$(realpath "$model")
+model=$(realpath -- "$model")
 digest=$(sha256sum <"$model")
 digest=${digest%% *}
 if [[ $download == true && $digest != "$expected" ]]; then
     echo "Unexpected cached model digest. Remove $model and retry --download." >&2
     exit 1
 fi
-kv=$(cd "${FOVEA_KV_DIR:-"$root/../fovea-kv"}" && pwd)
+kv=$(cd -- "${FOVEA_KV_DIR:-"$root/../fovea-kv"}" && pwd)
 build=$kv/build
 if [[ ! -f $build/libfovea_kv.so || ! -x $build/fovea-calibrate ]]; then
     cmake -S "$kv" -B "$build" -DCMAKE_BUILD_TYPE=Release

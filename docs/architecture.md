@@ -34,7 +34,7 @@ let engine = AnamnesisV2Engine::open(cfg)?;
 
 ## Calibration and revision-aware recall
 
-Use the Rust binding and native library from `fovea-kv` v2.0.0. `EngineConfig::cpu_default` still starts with zero offloaded layers and no profile. Existing exhaustive Rust struct literals need two more fields, `profile_path: None` and `profile_strict_hash: true`. The `ANMP0002` v4 and `ANMB0001` layouts, dynamic viewports and `SearchHit` are unchanged.
+Use the Rust binding and native library from `fovea-kv` v2.2.0. `EngineConfig::cpu_default` still starts with zero offloaded layers and no profile. Existing exhaustive Rust struct literals need two more fields, `profile_path: None` and `profile_strict_hash: true`. The `ANMP0002` v4 and `ANMB0001` layouts, dynamic viewports and `SearchHit` are unchanged.
 
 ```rust
 use anamnesis_v2::{AnamnesisEngine, EngineConfig, Revision, fovea_kv::Config};
@@ -88,7 +88,9 @@ catalog.unmount_pack("docs");
 
 `pack(id)` and `mounted_packs()` expose each card's active count, tags, description, 64 highest-IDF term hashes and unit centroids by embedding space. Routing adds query-term coverage weighted by relative IDF to positive cosine in the matching space. Ties use the mount name. Supply raw signatures to `route_packs` for deterministic projection, or use `route_packs_with_projector` for a trained projector. Text alone uses the term cards.
 
-`search_packs` accepts an explicit allowlist or `None` for all mounts. Within each pack it standardizes BM25 and, if a signature is supplied, debiased dense scores separately. Each reference distribution uses the 32 strongest positive scores, padded with zeros. Missing evidence and constant distributions contribute zero. The merged list uses the sum of channel z-scores, with ties resolved by qualified ID. The fixed reference depth gives an isolated lexical match the same normalized score on 10 and 500 documents despite different raw IDFs.
+`PackCatalog::search_packs` accepts an allowlist or searches all mounts with `None`. When one pack is selected, its `PointerIndex` ranks the hits directly. With multiple packs, the catalog scales each pack’s BM25 scores by `max_idf(largest selected pack) / max_idf(this pack)`, where `max_idf` is the IDF of a term occurring in one document. Packs with at most one pointer use a scale of 1. The saturation gate then fuses lexical and dense evidence once across the combined candidates.
+
+For a card prior, pass `PackSearchOptions::pack_affinity_weight` to `search_packs_with_options`. Each hit receives its pack’s card affinity multiplied by that weight, which defaults to zero. The catalog sorts by descending score and breaks ties by ascending `(pack_id, pointer_id)`. The final score retains the field name `PackHit::z_score` for API compatibility.
 
 On a Ryzen 7 8845HS, a release build routed over 12 resident cards with 64 terms each. Across 301 calls, lexical routing took **0.812 µs median / 0.831 µs p95**. Lexical plus centroid routing with a dense 2,560-value signature took **43.952 µs / 48.611 µs**, including deterministic projection. These timings cover card lookup and ordering. In the unoptimized test build the corresponding medians were 30.557 µs and 529.586 µs. Trained projection and document search have separate costs. Reproduce with `cargo test --release --offline --test retrieval_viewport pack_card_routes -- --nocapture`.
 
@@ -109,7 +111,7 @@ Each result includes the hit and its originating subquery's `RetrievalRegime`. T
 | Saturated | peak at least 8 and third/first at least 0.80 | up to 32 positive BM25 leaders | 0.35 |
 | Sharp | remaining high peaks | all active | 0.65 |
 
-`GateOptions::rank`, `search_saturated_traced`, and `search_saturated_decomposed_traced` return each hit with its `GateTrace`. Pass `GateOptions::default()` to inspect the default ranking. For each channel, `z_bm25` and `z_jepa` measure (peak − mean) / population standard deviation over its 32 strongest nonzero eligible scores. Empty, singleton and constant pools return zero. The `bm25_sharp` and `dense_sharp` diagnostics require a positive peak at least two standard deviations above the mean and a top-two margin of at least one standard deviation. `channels_disagree` indicates distinct positive leaders within the regime's pool.
+`GateOptions::rank`, `search_saturated_traced`, and `search_saturated_decomposed_traced` return each hit with its `GateTrace`. Pass `GateOptions::default()` to inspect the default ranking. For each channel, `z_bm25` and `z_jepa` measure (peak − mean) / population standard deviation over up to 32 of its highest nonzero eligible scores. Empty, singleton and constant pools return zero. The `bm25_sharp` and `dense_sharp` diagnostics require a positive peak at least two standard deviations above the mean and a top-two margin of at least one standard deviation. `channels_disagree` indicates distinct positive leaders within the regime's pool.
 
 Continuous fusion is the default. To reserve both slots on eligible disagreements, pass `cfg.with_top2_diversity(true)` to the traced search, or set `GateOptions { diversify_top2_on_disagreement: true, ..Default::default() }`. In blind and saturated regimes with a sharp dense peak and two distinct positive leaders, this places both leaders first, ordered by their continuous fusion ranks. A compromise winner can therefore move out of Rank-1. The remaining hits retain their fusion order and scores. `top2_diversified` records whether the policy moved a leader into the first two slots.
 

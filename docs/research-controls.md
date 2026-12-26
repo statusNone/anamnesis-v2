@@ -2,7 +2,7 @@
 
 ## Research Controls (`RetrievalMode` & `WsigCapturePolicy`)
 
-Version 1.6.0 keeps the existing engine and gate configuration literals. Choose the channels and capture points explicitly for an experiment.
+Research controls keep the existing engine and gate configuration literals. Choose the channels and capture points explicitly for an experiment.
 
 ```rust
 use anamnesis_v2::*;

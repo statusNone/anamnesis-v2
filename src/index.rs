@@ -253,6 +253,25 @@ pub(crate) fn project_signature(
     }
 }
 
+pub(crate) fn projection(
+    sig: Option<&[f32]>,
+    projector: Option<&JepaProjector>,
+) -> Result<Option<Projection>> {
+    if sig.is_some_and(|v| v.iter().any(|x| !x.is_finite())) {
+        return Err(Error::InvalidArg("nonfinite query signature".into()));
+    }
+    sig.filter(|v| !v.is_empty())
+        .map(|v| project_signature(v, projector))
+        .transpose()
+}
+
+pub(crate) fn query_sketch(text: &str, projected: Option<&Projection>) -> [u16; JEPA_DIM] {
+    match projected {
+        Some((sketch, JepaSourceTag::TextSketch512, _)) => *sketch,
+        _ => text_to_jepa512_sketch(text),
+    }
+}
+
 // Preserve each ranking's order and original scores. A duplicate consumes its
 // rank, so a lower-ranked hit cannot jump ahead of another list's top hit.
 pub(crate) fn rank_parts<T>(
@@ -669,7 +688,7 @@ impl PointerIndex {
         use_lex_gated: bool,
         top_k: usize,
     ) -> Vec<crate::DenseHit> {
-        let sketch = text_to_jepa512_sketch(text);
+        let sketch = query_sketch(text, projected);
         let key = extract_key_a2(text);
         let query = projected.map(|(vec, tag, fp)| (vec, *tag, *fp));
         let weights = (!use_lex_gated).then_some((0.35, 0.65));

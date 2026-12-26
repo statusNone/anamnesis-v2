@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Portable, independently scored collections of content pointers.
 use crate::{
-    index::{decode_unit_f32, dot_512, project_signature, Projection},
+    index::{decode_unit_f32, dot_512, projection},
     semantic::terms,
     *,
 };
@@ -110,11 +110,37 @@ impl PackCard {
         lexical / (max_idf * query.len().max(1) as f64) + f64::from(cosine.max(0.))
     }
 }
+/// A PackCard with an optional compact centroid and its embedding-space identifier.
+pub struct WpkPackCard {
+    pub card: PackCard,
+    wpk: Option<(String, WpkCentroid)>,
+}
+impl WpkPackCard {
+    pub fn wpk_centroid(&self) -> Option<(&str, &WpkCentroid)> {
+        self.wpk.as_ref().map(|(s, c)| (s.as_str(), c))
+    }
+    fn set(&mut self, spine: &str, centroid: WpkCentroid) -> Result<()> {
+        crate::wpk::validate_spine(spine)?;
+        centroid.validate()?;
+        self.wpk = Some((spine.to_owned(), centroid));
+        Ok(())
+    }
+}
+impl PackCard {
+    pub fn with_wpk_centroid(self, spine: &str, centroid: WpkCentroid) -> Result<WpkPackCard> {
+        let mut card = WpkPackCard {
+            card: self,
+            wpk: None,
+        };
+        card.set(spine, centroid)?;
+        Ok(card)
+    }
+}
 pub struct MountedPack {
     id: String,
     policy: RootPolicy,
     index: PointerIndex,
-    card: PackCard,
+    card: WpkPackCard,
 }
 impl MountedPack {
     pub fn id(&self) -> &str {
@@ -124,6 +150,9 @@ impl MountedPack {
         &self.index
     }
     pub fn card(&self) -> &PackCard {
+        &self.card.card
+    }
+    pub fn wpk_card(&self) -> &WpkPackCard {
         &self.card
     }
 }
@@ -131,7 +160,7 @@ impl MountedPack {
 #[derive(Debug, Clone)]
 pub struct PackHit {
     pub id: PackPointerId,
-    /// Pack-normalized fusion in hybrid modes, raw active score in single-channel modes.
+    /// Catalog-wide fusion or active single-channel score. Includes any requested affinity prior.
     pub z_score: f64,
     pub bm25_score: f64,
     pub dense_score: f32,
@@ -149,36 +178,18 @@ fn safe_id(s: &str) -> bool {
         && s.bytes()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
 }
-fn projection(
-    sig: Option<&[f32]>,
-    projector: Option<&JepaProjector>,
-) -> Result<Option<Projection>> {
-    if sig.is_some_and(|v| v.iter().any(|x| !x.is_finite())) {
-        return Err(Error::InvalidArg("nonfinite query signature".into()));
-    }
-    sig.filter(|v| !v.is_empty())
-        .map(|v| project_signature(v, projector))
-        .transpose()
+/// Optional additive PackCard affinity. Zero preserves the default ranking.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct PackSearchOptions {
+    pub pack_affinity_weight: f64,
 }
 
-/// Use the strongest 32 positive signals with zero padding as a common
-/// reference depth. A missing modality contributes zero evidence.
-fn normalizer(scores: impl Iterator<Item = f64>) -> impl Fn(f64) -> f64 {
-    let mut peaks: Vec<_> = scores.filter(|x| *x > 0.).collect();
-    if peaks.len() > 32 {
-        peaks.select_nth_unstable_by(32, |a, b| b.total_cmp(a));
+fn idf_scale(n: usize, reference: usize) -> f64 {
+    if n <= 1 || n == reference {
+        return 1.;
     }
-    peaks.resize(32, 0.);
-    let mean = peaks.iter().sum::<f64>() / 32.;
-    let constant = peaks.iter().all(|x| *x == peaks[0]);
-    let sd = (peaks.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / 32.).sqrt();
-    move |score| {
-        if score > 0. && !constant && sd > 0. {
-            (score - mean) / sd
-        } else {
-            0.
-        }
-    }
+    let max_idf = |count: usize| ((count as f64 - 0.5) / 1.5).ln_1p();
+    max_idf(reference) / max_idf(n)
 }
 
 impl PackCatalog {
@@ -256,7 +267,7 @@ impl PackCatalog {
                 id,
                 policy,
                 index,
-                card,
+                card: WpkPackCard { card, wpk: None },
             },
         );
         Ok(())
@@ -313,7 +324,7 @@ impl PackCatalog {
             projection(wsig, projector)?.map(|(v, t, fp)| ((t as u8, fp), decode_unit_f32(&v)));
         let mut scores: Vec<_> = self
             .mounted_packs()
-            .map(|p| (p.id(), p.card.score(&hashes, space.as_ref())))
+            .map(|p| (p.id(), p.card().score(&hashes, space.as_ref())))
             .collect();
         scores.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(b.0)));
         Ok(scores.into_iter().take(max_packs).map(|x| x.0).collect())
@@ -326,6 +337,17 @@ impl PackCatalog {
         allowlist: Option<&[&str]>,
         k: usize,
     ) -> Result<Vec<PackHit>> {
+        self.search_packs_with_options(text, wsig, projector, allowlist, k, Default::default())
+    }
+    pub fn search_packs_with_options(
+        &self,
+        text: &str,
+        wsig: Option<&[f32]>,
+        projector: Option<&JepaProjector>,
+        allowlist: Option<&[&str]>,
+        k: usize,
+        options: PackSearchOptions,
+    ) -> Result<Vec<PackHit>> {
         self.search_selected(
             text,
             None,
@@ -334,9 +356,82 @@ impl PackCatalog {
             allowlist,
             RetrievalMode::Bm25Hybrid,
             k,
+            options,
+            None,
         )
     }
+    pub fn search_packs_with_void(
+        &self,
+        text: &str,
+        wsig: Option<&[f32]>,
+        projector: Option<&JepaProjector>,
+        allowlist: Option<&[&str]>,
+        k: usize,
+    ) -> Result<(Vec<PackHit>, EpistemicVoidSignal)> {
+        let mut signal = EpistemicVoidSignal::default();
+        let hits = self.search_selected(
+            text,
+            None,
+            wsig,
+            projector,
+            allowlist,
+            RetrievalMode::Bm25Hybrid,
+            k,
+            Default::default(),
+            Some(&mut signal),
+        )?;
+        Ok((hits, signal))
+    }
 
+    /// Attach a compact centroid to a mounted card without changing public PackCard literals.
+    pub fn set_wpk_centroid(&mut self, id: &str, spine: &str, centroid: WpkCentroid) -> Result<()> {
+        self.packs
+            .get_mut(id)
+            .ok_or_else(|| Error::NotFound(id.into()))?
+            .card
+            .set(spine, centroid)
+    }
+    /// Rank cards compatible with the query spine or either end of the supplied map.
+    pub fn route_wpk(
+        &self,
+        query_spine: &str,
+        query: &[f32],
+        map: Option<&ProcrustesMap>,
+        k: usize,
+    ) -> Result<Vec<&str>> {
+        crate::wpk::validate_spine(query_spine)?;
+        if query.is_empty()
+            || query.iter().all(|x| *x == 0.)
+            || query.iter().any(|x| !x.is_finite())
+        {
+            return Err(Error::InvalidArg("invalid routing vector".into()));
+        }
+        let aligned = match map {
+            Some(m) if query_spine == m.source_spine() => {
+                Some((m.target_spine(), m.map_forward(query)?))
+            }
+            Some(m) if query_spine == m.target_spine() => {
+                Some((m.source_spine(), m.map_inverse(query)?))
+            }
+            _ => None,
+        };
+        let mut ranks = Vec::new();
+        for pack in self.mounted_packs() {
+            let Some((spine, centroid)) = &pack.card.wpk else {
+                continue;
+            };
+            let vector = if spine == query_spine {
+                query
+            } else if let Some((_, v)) = aligned.as_ref().filter(|(s, _)| *s == spine) {
+                v
+            } else {
+                continue;
+            };
+            ranks.push((pack.id(), centroid.similarity(vector)?));
+        }
+        ranks.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(b.0)));
+        Ok(ranks.into_iter().take(k).map(|(id, _)| id).collect())
+    }
     /// Search all packs. A projected signature carries its source space and fingerprint.
     pub fn search_packs_with_mode(
         &self,
@@ -347,7 +442,17 @@ impl PackCatalog {
         mode: RetrievalMode,
         k: usize,
     ) -> Result<Vec<PackHit>> {
-        self.search_selected(text, query_jepa, wsig, projector, None, mode, k)
+        self.search_selected(
+            text,
+            query_jepa,
+            wsig,
+            projector,
+            None,
+            mode,
+            k,
+            Default::default(),
+            None,
+        )
     }
     fn search_selected(
         &self,
@@ -358,7 +463,15 @@ impl PackCatalog {
         allowlist: Option<&[&str]>,
         mode: RetrievalMode,
         k: usize,
+        options: PackSearchOptions,
+        signal: Option<&mut EpistemicVoidSignal>,
     ) -> Result<Vec<PackHit>> {
+        if !options.pack_affinity_weight.is_finite()
+            || options.pack_affinity_weight < 0.
+            || options.pack_affinity_weight > f32::MAX as f64
+        {
+            return Err(Error::InvalidArg("invalid pack affinity weight".into()));
+        }
         let packs = match allowlist {
             Some(ids) => ids
                 .iter()
@@ -379,13 +492,70 @@ impl PackCatalog {
             }
             _ => projection(wsig, projector)?,
         };
-        if k == 0 {
+        if k == 0 && signal.is_none() {
             return Ok(Vec::new());
         }
-        let text_sketch = (mode != RetrievalMode::Bm25Only).then(|| match &projected {
-            Some((sketch, JepaSourceTag::TextSketch512, _)) => *sketch,
-            _ => text_to_jepa512_sketch(text),
+        let affinity_query = (options.pack_affinity_weight > 0.).then(|| {
+            let words = terms(text).map(|(_, s)| hash_term_64(&s)).collect();
+            let space = projected
+                .as_ref()
+                .map(|(v, t, f)| ((*t as u8, *f), decode_unit_f32(v)));
+            (words, space)
         });
+        let affinity = |pack: &MountedPack| {
+            affinity_query.as_ref().map_or(0., |(words, space)| {
+                options.pack_affinity_weight * pack.card().score(words, space.as_ref())
+            })
+        };
+        if let [pack] = packs.as_slice() {
+            let prior = affinity(pack);
+            let hits = if let Some(dest) = signal {
+                let (hits, evidence) = pack.index.hybrid_with_void(text, projected.as_ref(), k)?;
+                *dest = evidence;
+                hits
+            } else {
+                pack.index.saturated_projected(
+                    text,
+                    projected.as_ref(),
+                    GateOptions::default(),
+                    mode,
+                    k,
+                )?
+            };
+            return Ok(hits
+                .into_iter()
+                .map(|r| {
+                    let h = r.result.hit;
+                    PackHit {
+                        id: PackPointerId {
+                            pack_id: pack.id.clone(),
+                            pointer_id: h.pointer_id,
+                        },
+                        z_score: if prior == 0. {
+                            f64::from(h.hybrid_score)
+                        } else {
+                            f64::from(h.hybrid_score) + prior
+                        },
+                        bm25_score: if matches!(
+                            mode,
+                            RetrievalMode::Bm25Only | RetrievalMode::Bm25Hybrid
+                        ) {
+                            f64::from(h.key_a2_score)
+                        } else {
+                            0.
+                        },
+                        dense_score: h.semantic_score,
+                    }
+                })
+                .collect());
+        }
+        let reference = packs
+            .iter()
+            .map(|p| p.card().pointer_count)
+            .max()
+            .unwrap_or_default();
+        let text_sketch = (mode != RetrievalMode::Bm25Only)
+            .then(|| crate::index::query_sketch(text, projected.as_ref()));
         let keys = (mode == RetrievalMode::KeyA2Hybrid).then(|| extract_key_a2(text));
         let mut all = Vec::new();
         for pack in packs {
@@ -414,40 +584,73 @@ impl PackCatalog {
             } else {
                 (vec![0.; live.len()], vec![false; live.len()], Vec::new())
             };
-            let hybrid = matches!(mode, RetrievalMode::Bm25Hybrid | RetrievalMode::KeyA2Hybrid);
-            let normalize = hybrid.then(|| {
-                (
-                    normalizer(lexical.iter().copied()),
-                    normalizer(dense.iter().copied().map(f64::from)),
-                )
-            });
-            for (i, record) in live.into_iter().enumerate() {
-                let score = f64::from(dense[i]);
-                let z_score = match &normalize {
-                    Some((lex, sem)) if lexical[i] > 0. || (matched[i] && score > 0.) => {
-                        lex(lexical[i]) + sem(score)
-                    }
-                    None if mode == RetrievalMode::DenseOnly && matched[i] => score,
-                    None if mode == RetrievalMode::Bm25Only && lexical[i] > 0. => lexical[i],
-                    _ => continue,
-                };
-                all.push(PackHit {
+            let bm25 = matches!(mode, RetrievalMode::Bm25Only | RetrievalMode::Bm25Hybrid);
+            let scale = if bm25 {
+                idf_scale(pack.card().pointer_count, reference)
+            } else {
+                1.
+            };
+            let prior = affinity(pack);
+            for (i, r) in live.into_iter().enumerate() {
+                let lexical = lexical[i] * scale;
+                let hit = PackHit {
                     id: PackPointerId {
                         pack_id: pack.id.clone(),
-                        pointer_id: record.pointer_id,
+                        pointer_id: r.pointer_id,
                     },
-                    z_score,
-                    bm25_score: if mode == RetrievalMode::KeyA2Hybrid {
-                        0.
-                    } else {
-                        lexical[i]
-                    },
+                    bm25_score: if bm25 { lexical } else { 0. },
                     dense_score: dense[i],
-                });
+                    z_score: prior,
+                };
+                all.push((hit, lexical, matched[i]));
             }
         }
-        all.sort_unstable_by(|a, b| b.z_score.total_cmp(&a.z_score).then(a.id.cmp(&b.id)));
-        all.truncate(k);
-        Ok(all)
+        // Row ordinals after this sort encode the compound ID tie-break, including collisions.
+        all.sort_unstable_by(|a, b| a.0.id.cmp(&b.0.id));
+        let mut hits = Vec::new();
+        if matches!(mode, RetrievalMode::Bm25Hybrid | RetrievalMode::KeyA2Hybrid) {
+            let ids: Vec<_> = (0..all.len())
+                .map(|i| PointerId((i as u128).to_be_bytes()))
+                .collect();
+            let bm: Vec<_> = all.iter().map(|row| row.1).collect();
+            let dense: Vec<_> = all.iter().map(|row| row.0.dense_score).collect();
+            let matched: Vec<_> = all.iter().map(|row| row.2).collect();
+            let aliases = vec![false; all.len()];
+            let ranked = GateOptions::default().fuse(
+                &ids,
+                &bm,
+                &dense,
+                Some((&matched, &aliases)),
+                all.len(),
+            )?;
+            if let Some(dest) = signal {
+                *dest = EpistemicVoidSignal::from_rows(
+                    &bm,
+                    &dense,
+                    &matched,
+                    ranked.first().map(|r| r.trace),
+                )?;
+            }
+            for row in ranked {
+                let i = u128::from_be_bytes(row.hit.pointer_id.0) as usize;
+                if bm[i] > 0. || (matched[i] && dense[i] > 0.) {
+                    let mut h = all[i].0.clone();
+                    h.z_score += f64::from(row.hit.hybrid_score);
+                    hits.push(h);
+                }
+            }
+        } else {
+            for (mut h, lexical, matched) in all {
+                match mode {
+                    RetrievalMode::DenseOnly if matched => h.z_score += f64::from(h.dense_score),
+                    RetrievalMode::Bm25Only if lexical > 0. => h.z_score += lexical,
+                    _ => continue,
+                }
+                hits.push(h);
+            }
+        }
+        hits.sort_unstable_by(|a, b| b.z_score.total_cmp(&a.z_score).then(a.id.cmp(&b.id)));
+        hits.truncate(k);
+        Ok(hits)
     }
 }

@@ -24,6 +24,13 @@ The only Rust dependency is the sibling path crate at `../fovea-kv/rust/fovea-kv
 - Resolve revisions with `TemporalLineage` and apply the returned `SupersessionPlan`. Use SHARP for current evidence and calibrated BOKEH or offstage placement for superseded pages. Chunkless dynamic viewports verify the referenced local span before extending across a chunk boundary. Carry both pack ID and pointer ID when mounting from a composable `PackCatalog`.
 - Directory-FD coherency checks measured under 50 µs on the local shelf described in the README. Preserve the stat fast path and verified slow path. Leave `PaginatePolicy::Off` when an external tool loop owns pagination. Choose `PaginatePolicy::Auto` for silent engine-side pagination.
 
+## Compact retrieval in v1.7.0
+
+- Single-pack searches use the mounted `PointerIndex`. Across packs, scale BM25 by the ratio of one-document maximum IDFs for the largest searched pack and the candidate pack, then fuse the combined rows once. `PackSearchOptions` enables an additive card prior. Break ties by pack ID and pointer ID.
+- `WpkBasis` reads and writes `ANMW0001` and projects centered inputs into unit vectors. `WpkPackCard` associates a spine with an FP16 or scaled INT8 centroid while preserving existing `PackCard` literals. `PackCatalog::route_wpk` can align a query with a supplied `ProcrustesMap` (`ANMX0001`) in either direction.
+- Matrix files use little-endian scalars, a trailing IEEE CRC-32 over all preceding bytes, bounded regular-file reads, and atomic writes. For FP32, the Gram residual Frobenius norm must be at most 0.001. For FP16, check the decoded weights against both `0.0015 * sqrt(rows)` Frobenius error and 0.005 maximum entry error. Maps validate both Gram matrices.
+- `EpistemicVoidSignal` combines lexical and dense peaks with the saturation gate’s channel disagreement. Catalog peaks use size-normalized BM25. Pass raw isolated peaks to `from_scores` for the original benchmark formula. Higher void scores indicate weaker evidence. Calibrate the heuristic threshold on the target corpus.
+
 ## Verification
 
 Build the sibling native library first. For live CPU tests, set the model and profile environment variables documented in the README and use a CPU-only backend. Run from the repository root.

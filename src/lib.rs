@@ -68,8 +68,8 @@ pub use posix_io::{
 };
 pub use query::split_compound_query;
 pub use saturation::{
-    DenseHit, GateOptions, GateRegime, GateTrace, ResearchGateOptions, RetrievalRegime, SaturatedHit,
-    SaturationGateConfig, TracedSaturatedHit,
+    DenseHit, GateOptions, GateRegime, GateTrace, ResearchGateOptions, RetrievalRegime,
+    SaturatedHit, SaturationGateConfig, TracedSaturatedHit,
 };
 pub use semantic::{
     extract_key_a2, hash_term_64, jepa512_cosine, key_a2_similarity, project_wsig_to_jepa512,
@@ -82,4 +82,12 @@ pub use tiers::{TierAccounting, TierPolicy, WarmCacheManager, WarmEntryInfo, MAX
 pub use viewport::{
     AnchorLocator, MaterializedViewport, ViewportAction, ViewportConfig, ViewportFlank,
     ViewportState, MAX_VIEWPORT_BYTES,
+};
+
+mod void;
+pub mod wpk;
+pub use packs::{PackSearchOptions, WpkPackCard};
+pub use void::{EpistemicVoidSignal, DEFAULT_HEURISTIC_VOID_THRESHOLD};
+pub use wpk::{
+    cosine_f16, cosine_i8, ProcrustesMap, WeightFormat, WpkBasis, WpkCentroid, WpkQuantI8,
 };

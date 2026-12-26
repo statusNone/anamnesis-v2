@@ -601,15 +601,19 @@ fn isolated_packs_merge_identical_peaks_and_resolve_collisions() {
     let prior = score(&c);
     c.mount_pack(large.pack_spec("large")).unwrap();
     assert!(prior.iter().any(|h| h.2 > 0.));
-    assert_eq!(score(&c), prior);
+    let merged = score(&c);
+    let single_needle = prior.iter().find(|h| h.0.pointer_id == ids[0]).unwrap();
+    let merged_needle = merged.iter().find(|h| h.0.pointer_id == ids[0]).unwrap();
+    assert!(merged_needle.1 > single_needle.1);
+    assert_eq!(merged_needle.2, single_needle.2);
     let scoped = c
         .search_packs("needle", None, None, Some(&["small", "small"]), 10)
         .unwrap();
-    assert_eq!(scoped.len(), 1);
+    assert_eq!(scoped.len(), 10);
     assert_eq!(scoped[0].id.pack_id, "small");
     let hits = c.search_packs("needle", None, None, None, 2).unwrap();
     assert_eq!(hits.len(), 2);
-    assert_ne!(hits[0].bm25_score, hits[1].bm25_score);
+    assert!((hits[0].bm25_score - hits[1].bm25_score).abs() < 1e-12);
     assert!((hits[0].z_score - hits[1].z_score).abs() < 1e-12);
     assert_ne!(hits[0].id, hits[1].id);
     for h in hits {
@@ -797,4 +801,174 @@ fn copied_pack_rebinds_hints_and_keeps_verified_sidecars() {
         .is_err());
     c.unmount_pack("copy");
     assert!(c.mount_pack(spec).is_err());
+}
+
+#[test]
+fn weak_isolated_pack_hit_does_not_win() -> Result<()> {
+    let mut strong = Fixture::new("multiple");
+    let mut weak = Fixture::new("isolated");
+    strong.add("best", "anchor meadow willow");
+    for i in 1..32 {
+        strong.add(
+            &i.to_string(),
+            if i < 6 {
+                "meadow willow"
+            } else {
+                "quartz granite"
+            },
+        );
+    }
+    weak.add("stray", "anchor granite quartz");
+    for i in 1..32 {
+        weak.add(&i.to_string(), "quartz granite");
+    }
+    let mut catalog = PackCatalog::new();
+    catalog.mount_pack(strong.pack_spec("strong"))?;
+    catalog.mount_pack(weak.pack_spec("incidental"))?;
+    let (hits, present) =
+        catalog.search_packs_with_void("anchor meadow willow", None, None, None, 32)?;
+    assert_eq!(hits[0].id.pack_id, "strong");
+    assert!(hits.iter().any(|h| h.id.pack_id == "incidental"));
+    let (none, missing) = catalog.search_packs_with_void("unrepresented", None, None, None, 32)?;
+    assert!(none.is_empty());
+    assert!(present.void_score < missing.void_score);
+    let boosted = catalog.search_packs_with_options(
+        "anchor meadow willow",
+        None,
+        None,
+        None,
+        32,
+        PackSearchOptions {
+            pack_affinity_weight: 0.15,
+        },
+    )?;
+    assert_eq!(boosted.len(), hits.len());
+    assert!(boosted[0].z_score > hits[0].z_score);
+    Ok(())
+}
+
+#[test]
+fn heterogeneous_pack_size_recovers_unique_needle() -> Result<()> {
+    let mut tiny = Fixture::new("tiny");
+    let mut large = Fixture::new("volume");
+    for (f, n, text) in [
+        (&mut tiny, 14, "needle meadow"),
+        (&mut large, 4515, "needle quartz"),
+    ] {
+        f.add("first", text);
+        for i in 1..n {
+            f.add(&i.to_string(), "quartz granite");
+        }
+    }
+    let mut catalog = PackCatalog::new();
+    catalog.mount_pack(tiny.pack_spec("tiny"))?;
+    catalog.mount_pack(large.pack_spec("volume"))?;
+    let query = "needle meadow";
+    let raw = |name: &str| {
+        catalog
+            .pack(name)
+            .unwrap()
+            .index()
+            .bm25_index()
+            .scores(query, Default::default())
+            .unwrap()
+            .into_iter()
+            .fold(0., f64::max)
+    };
+    assert!(raw("volume") > raw("tiny"));
+    let hits =
+        catalog.search_packs_with_mode(query, None, None, None, RetrievalMode::Bm25Only, 2)?;
+    assert_eq!(hits[0].id.pack_id, "tiny");
+    let ratio = ((4515f64 - 0.5) / 1.5).ln_1p() / ((14f64 - 0.5) / 1.5).ln_1p();
+    assert!((hits[0].bm25_score / raw("tiny") - ratio).abs() < 1e-12);
+    assert_eq!(
+        catalog.search_packs(query, None, None, None, 1)?[0]
+            .id
+            .pack_id,
+        "tiny"
+    );
+    assert_eq!(count_open_nvidia_fds(), 0);
+    Ok(())
+}
+
+#[test]
+fn single_pack_scores_and_void_match_index() -> Result<()> {
+    let mut shelf = Fixture::new("direct");
+    shelf.add("first", "willow");
+    shelf.add("second", "stone");
+    let mut catalog = PackCatalog::new();
+    catalog.mount_pack(shelf.pack_spec("corpus"))?;
+    let index = catalog.pack("corpus").unwrap().index();
+    for mode in [
+        RetrievalMode::Bm25Hybrid,
+        RetrievalMode::KeyA2Hybrid,
+        RetrievalMode::DenseOnly,
+        RetrievalMode::Bm25Only,
+    ] {
+        let direct = index.search_saturated_traced_with_mode(
+            "willow",
+            None,
+            None,
+            Default::default(),
+            mode,
+            2,
+        )?;
+        let hits = catalog.search_packs_with_mode("willow", None, None, None, mode, 2)?;
+        assert_eq!(hits.len(), direct.len());
+        for (p, d) in hits.iter().zip(direct) {
+            assert_eq!(p.id.pointer_id, d.hit.pointer_id);
+            assert_eq!(p.z_score.to_bits(), f64::from(d.hit.hybrid_score).to_bits());
+            assert_eq!(p.dense_score.to_bits(), d.hit.semantic_score.to_bits());
+        }
+    }
+    let (_, direct) = index.search_with_void("willow", None, None, 0)?;
+    let (empty, signal) = catalog.search_packs_with_void("willow", None, None, None, 0)?;
+    assert!(empty.is_empty());
+    assert!(signal.bm25_peak > 0.);
+    assert_eq!(direct, signal);
+    Ok(())
+}
+
+#[test]
+fn routing_aligns_queries_in_either_direction() -> Result<()> {
+    let mut shelf = Fixture::new("routing");
+    shelf.add("ptr", "needle");
+    let mut catalog = PackCatalog::new();
+    // Quarter-turn in every two-dimensional coordinate plane.
+    let dim = 256;
+    let mut rotation = vec![0.; dim * dim];
+    for i in (0..dim).step_by(2) {
+        rotation[i * dim + i + 1] = -1.;
+        rotation[(i + 1) * dim + i] = 1.;
+    }
+    let map = ProcrustesMap::new(dim, "source".into(), "target".into(), rotation)?;
+    for (from, to, forward) in [("source", "target", true), ("target", "source", false)] {
+        let mut samples = Vec::new();
+        for i in 0..4 {
+            let mut q = vec![0.; dim];
+            q[i / 2] = if i % 2 == 0 { 1. } else { -1. };
+            let aligned = if forward {
+                map.map_forward(&q)?
+            } else {
+                map.map_inverse(&q)?
+            };
+            let name = i.to_string();
+            catalog.mount_pack(shelf.pack_spec(&name))?;
+            let c = if i % 2 == 0 {
+                WpkCentroid::F16(aligned.into_iter().map(f32_to_f16).collect())
+            } else {
+                WpkCentroid::I8(WpkQuantI8::quantize(&aligned)?)
+            };
+            catalog.set_wpk_centroid(&name, to, c)?;
+            samples.push((name, q));
+        }
+        for (name, q) in samples {
+            assert_eq!(catalog.route_wpk(from, &q, Some(&map), 1)?, [name.as_str()]);
+            assert_ne!(catalog.route_wpk(to, &q, None, 1)?, [name.as_str()]);
+        }
+        for i in 0..4 {
+            catalog.unmount_pack(&i.to_string());
+        }
+    }
+    Ok(())
 }

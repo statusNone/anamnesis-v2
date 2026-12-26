@@ -168,7 +168,7 @@ impl GateOptions {
         self.fuse(ids, bm, dense, None, top_k)
     }
 
-    fn fuse(
+    pub(crate) fn fuse(
         &self,
         ids: &[PointerId],
         bm: &[f64],
@@ -377,7 +377,7 @@ impl PointerIndex {
             .transpose()?;
         self.saturated_projected(text, projected.as_ref(), cfg, mode, k)
     }
-    fn saturated_projected(
+    pub(crate) fn saturated_projected(
         &self,
         text: &str,
         projected: Option<&Projection>,
@@ -393,13 +393,64 @@ impl PointerIndex {
         if mode != RetrievalMode::Bm25Hybrid {
             return self.research_hits(text, projected, mode, k);
         }
+        self.hybrid_projected(text, projected, cfg, k, None)
+    }
+
+    /// Return saturated hits and full-corpus evidence from the same score rows.
+    pub fn search_with_void(
+        &self,
+        text: &str,
+        wsig: Option<&[f32]>,
+        projector: Option<&JepaProjector>,
+        k: usize,
+    ) -> Result<(Vec<TracedSaturatedHit>, EpistemicVoidSignal)> {
+        let projected = crate::index::projection(wsig, projector)?;
+        self.hybrid_with_void(text, projected.as_ref(), k)
+    }
+    pub(crate) fn hybrid_with_void(
+        &self,
+        text: &str,
+        projected: Option<&Projection>,
+        k: usize,
+    ) -> Result<(Vec<TracedSaturatedHit>, EpistemicVoidSignal)> {
+        let mut signal = EpistemicVoidSignal::default();
+        let hits = self.hybrid_projected(
+            text,
+            projected,
+            GateOptions::default(),
+            k,
+            Some(&mut signal),
+        )?;
+        Ok((hits, signal))
+    }
+    fn hybrid_projected(
+        &self,
+        text: &str,
+        projected: Option<&Projection>,
+        cfg: GateOptions,
+        k: usize,
+        signal: Option<&mut EpistemicVoidSignal>,
+    ) -> Result<Vec<TracedSaturatedHit>> {
         let live: Vec<_> = self.live().collect();
         let ids: Vec<_> = live.iter().map(|r| r.pointer_id).collect();
         let bm = self.bm25_index().scores(text, Bm25Config::default())?;
         let query = projected.map(|(v, t, f)| (v, *t, *f));
-        let (dense, matched, aliases) =
-            self.compute_debiased_dense_scores(&live, query, &text_to_jepa512_sketch(text));
-        cfg.fuse(&ids, &bm, &dense, Some((&matched, &aliases)), k)
+        let (dense, matched, aliases) = self.compute_debiased_dense_scores(
+            &live,
+            query,
+            &crate::index::query_sketch(text, projected),
+        );
+        let mut hits = cfg.fuse(&ids, &bm, &dense, Some((&matched, &aliases)), k.max(1))?;
+        if let Some(dest) = signal {
+            *dest = EpistemicVoidSignal::from_rows(
+                &bm,
+                &dense,
+                &matched,
+                hits.first().map(|h| h.trace),
+            )?;
+        }
+        hits.truncate(k);
+        Ok(hits)
     }
     fn research_hits(
         &self,
@@ -432,8 +483,11 @@ impl PointerIndex {
         } else {
             if mode == RetrievalMode::DenseOnly {
                 let query = projected.map(|(v, t, f)| (v, *t, *f));
-                let (scores, matched, aliases) =
-                    self.compute_debiased_dense_scores(&live, query, &text_to_jepa512_sketch(text));
+                let (scores, matched, aliases) = self.compute_debiased_dense_scores(
+                    &live,
+                    query,
+                    &crate::index::query_sketch(text, projected),
+                );
                 rows.extend(
                     live.iter()
                         .enumerate()

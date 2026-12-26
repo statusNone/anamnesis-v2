@@ -33,7 +33,7 @@ The only Rust dependency is the sibling path crate at `../fovea-kv/rust/fovea-kv
 
 ## Verification
 
-Build the sibling native library first. For live CPU tests, set the model and profile environment variables documented in the README and use a CPU-only backend. Run from the repository root.
+Build the sibling native library first. For live CPU tests, set the model variables in the [verification guide](docs/research-controls.md) and optional profiles in the [benchmark guide](docs/benchmarks.md) and use a CPU-only backend. Run from the repository root.
 
 ```sh
 export FOVEA_KV_LIB_DIR="$(cd ../fovea-kv/build && pwd)"

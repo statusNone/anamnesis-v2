@@ -1,0 +1,83 @@
+# Research controls and verification
+
+## Research Controls (`RetrievalMode` & `WsigCapturePolicy`)
+
+Version 1.6.0 keeps the existing engine and gate configuration literals. Choose the channels and capture points explicitly for an experiment.
+
+```rust
+use anamnesis_v2::*;
+
+fn research_engine(config: EngineConfig) -> Result<AnamnesisEngine> {
+    config.open_with_research_options(ResearchOptions {
+        retrieval_mode: RetrievalMode::DenseOnly,
+        wsig_capture: WsigCapturePolicy {
+            ingest: IngestWsigMode::SubAnchors(2),
+            recall: RecallWsigCapture::OnEpistemicClick {
+                min_lock_delta: 0.2,
+                min_gap_drop: 0.2,
+            },
+            layer_override: None,
+        },
+    })
+}
+```
+
+Engine saturated searches inherit this mode. For one index query, pass `GateOptions::default().with_retrieval_mode(mode)` to `search_saturated_with_options(text, wsig, projector, options, k)`. For multiple packs, call `mount_pack_with_mode(spec, mode)` followed by `search_packs_with_mode(text, projected_jepa, wsig, projector, mode, k)`. A supplied projected signature takes precedence over raw W_sig. Legacy Key A2, RRF and pagination entry points retain their own scoring contracts.
+
+| Mode | Evidence |
+| --- | --- |
+| `Bm25Hybrid` (default) | Existing BM25 and dense fusion, including the three-regime saturation gate |
+| `DenseOnly` | Compatible dense signatures, MaxSim anchors and realized aliases |
+| `Bm25Only` | Okapi BM25 over verified full-term statistics or the in-memory BM25 index |
+| `KeyA2Hybrid` | Compact Key A2 features plus dense evidence |
+
+Dense-only and Key A2 pack mounts can omit `terms.anmb`. The default capture policy uses `ChunkMean`, recall `Off` and the configured or calibrated signature layer. `SubAnchors(n)` measures one signature for each of 1–4 contiguous UTF-8 sub-spans. Chunks need at least `n` Unicode scalars. Save the generated ANMS0001 bank via `engine.sub_anchor_sidecar()`. Ingest `None` registers a cold pointer with a text sketch even when immediate encoding is requested. Set `layer_override: Some(layer)` to select a layer after profile loading.
+
+A step-aware decoder calls `capture_recall_step` with the target pointer, previous and current samples, signature, timestamp and gaze mass. Initialize one `CaptureDecision::Pending` per answer. Provide measured entropy for alias metadata. `OnEpistemicClick` uses adjacent valid gap-to-lock readings, and `OnEntropyDrop` takes the first low-entropy token. `AtTokenOffset` uses a zero-based generation step. `OnEos` samples terminal states for a hub-collapse control. Batch generation alone supplies no per-token capture callback.
+
+See the [contributor guide](../AGENTS.md) for integration and verification commands.
+
+## Quickstart
+
+### Prerequisites
+
+- A current stable Rust toolchain (`cargo`), system `libsqlite3`, and `git` (for `GitBlob` resolution).
+- Standalone [`fovea-kv`](https://github.com/statusNone/fovea-kv) cloned as a sibling directory (`../fovea-kv/rust/fovea-kv`) with built `libfovea_kv.so` (placed in `../fovea-kv/build/libfovea_kv.so` or pointed to via `FOVEA_KV_LIB_DIR`). `Cargo.toml` intentionally uses a sibling path dependency so builds resolve offline and link directly against your locally compiled `libfovea_kv.so`.
+- Local GGUF model files (e.g., `Qwen3-0.6B-Q8_0.gguf` and optionally `Qwen3-4B-Instruct-2507-Q6_K.gguf`).
+
+### Cloning and Building the Sibling Dependency
+
+```sh
+git clone https://github.com/statusNone/fovea-kv.git
+git clone https://github.com/statusNone/anamnesis-v2.git
+
+# Build libfovea_kv.so first (see fovea-kv README for CMake / llama.cpp prerequisites)
+cmake -S fovea-kv -B fovea-kv/build -DCMAKE_BUILD_TYPE=Release
+cmake --build fovea-kv/build -j2
+
+cd anamnesis-v2
+```
+
+### Building and Running Offline Tests
+
+```sh
+export FOVEA_KV_LIB_DIR="$(cd ../fovea-kv/build && pwd)"
+export LD_LIBRARY_PATH="${FOVEA_KV_LIB_DIR}:${LD_LIBRARY_PATH:-}"
+export ANAMNESIS_TEST_MODEL_06B=/path/to/Qwen3-0.6B-Q8_0.gguf
+export ANAMNESIS_TEST_MODEL_4B=/path/to/Qwen3-4B-Instruct-2507-Q6_K.gguf
+# Optional legacy projector parity and conceptual retrieval
+# export ANAMNESIS_TEST_JEPA_PATH=/path/to/jepa_wsig_domain_balanced.safetensors
+# Optional compact Dense JEPA v2 CPU parity and 4B recall
+# export ANAMNESIS_TEST_DENSE_JEPA_V2_PATH=/path/to/dense_jepa_v2.safetensors
+# export ANAMNESIS_TEST_PARITY_NPZ=/path/to/rust_parity_vectors_100.npz
+
+CUDA_VISIBLE_DEVICES="" RUSTFLAGS="-D warnings" \
+  cargo test --offline -- --test-threads=1
+```
+
+All offline tests enforce `n_gpu_layers = 0` and verify `0` open `/dev/nvidia*` file descriptors.
+
+
+## Present versus void
+
+`PointerIndex::search_with_void` and `PackCatalog::search_packs_with_void` return hits and an `EpistemicVoidSignal` from the same search. The signal combines the BM25 peak divided by 12 with twice the positive dense peak, and subtracts 0.5 when the channels disagree. Negate presence to obtain the void score. A higher void score indicates weaker support. The catalog uses size-normalized BM25. Calibrate any decision threshold on the target corpus.

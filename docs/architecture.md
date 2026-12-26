@@ -1,0 +1,219 @@
+# Architecture and file formats
+
+<p align="center">
+  <img src="architecture.svg" alt="Anamnesis v2 4-layer architecture over fovea-kv and stock llama.cpp" width="100%">
+</p>
+
+## On-disk formats
+
+| Magic | Contents and validation |
+| --- | --- |
+| `ANMP0002` | Root-relative source spans, identities, compact retrieval features and tier metadata. The header binds the record count and payload length with CRC-32 and SHA-256. [Pointer codec](../src/index.rs) |
+| `ANMB0001` | Ordered corpus digest, varint document lengths and sorted term hashes with delta-coded posting lists and term frequencies. CRC-32 and SHA-256 cover the body. [Posting-list codec](../src/bm25/sidecar.rs) |
+| `ANMW0001` | Input/output dimensions and flags precede an optional FP32 centering mean and row-major FP16 or FP32 basis. The 256-D projected centroid payload is 256 B in scaled INT8 or 512 B in FP16. [Projection and card types](../src/wpk.rs) |
+| `ANMX0001` | Dimension, precision and length-prefixed source and target spine IDs precede an orthogonal map. A 256×256 FP16 matrix occupies 128 KiB before headers and CRC. Both matrix formats use little-endian values and a trailing CRC-32. [Alignment codec](../src/wpk.rs) |
+
+Across packs, `PackCatalog` rescales lexical peaks to a common pack-size IDF scale before fusing candidates. A learned Procrustes map can rotate a projected query into another model’s coordinate system for card routing. The map is specific to the two spines and layers.
+
+## TierPolicy & GPU Pointer-First Mode
+
+`EngineConfig` exposes both `n_gpu_layers: i32` (default `0`, CPU-safe) and `tier_policy: TierPolicy`:
+
+- **Bounded 3-Tier Mode (`TierPolicy::bounded_warm(bytes)`):** `Tier-0 Hot <-> Tier-1 Warm (.ckvp) <-> Tier-2 Cold Pointer`. Useful on CPU-only deployments where re-encoding long pages is slower than reading verified `.ckvp` blobs from local SSD.
+- **GPU Pointer-First Direct Mode (`TierPolicy::pointer_first_direct()`, `max_warm_bytes = 0`):** `Tier-0 Hot <-> Tier-2 Cold Pointer` directly with **zero `.ckvp` files ever written on disk**. On RTX 4050 class GPUs (`n_gpu_layers = 99`), live Tier-2 Cold re-encoding takes `116-135 ms` versus `563-677 ms` for Tier-1 Warm `.ckvp` disk load/save, making direct Tier-0 <-> Tier-2 strictly faster while using `0 B` of warm KV disk space.
+
+```rust
+use anamnesis_v2::{AnamnesisV2Engine, EngineConfig, TierPolicy};
+use fovea_kv::Config as FoveaConfig;
+
+let mut cfg = EngineConfig::cpu_default(FoveaConfig::new("model.gguf"), warm_dir);
+cfg.n_gpu_layers = 99; // GPU offload (leave 0 for strict CPU-only mode)
+cfg.tier_policy = TierPolicy::pointer_first_direct(); // max_warm_bytes = 0
+let engine = AnamnesisV2Engine::open(cfg)?;
+```
+
+## Calibration and revision-aware recall
+
+Use the Rust binding and native library from `fovea-kv` v2.0.0. `EngineConfig::cpu_default` still starts with zero offloaded layers and no profile. Existing exhaustive Rust struct literals need two more fields, `profile_path: None` and `profile_strict_hash: true`. The `ANMP0002` v4 and `ANMB0001` layouts, dynamic viewports and `SearchHit` are unchanged.
+
+```rust
+use anamnesis_v2::{AnamnesisEngine, EngineConfig, Revision, fovea_kv::Config};
+
+let mut cfg = EngineConfig::cpu_default(Config::new(model), warm_dir);
+cfg.profile_path = Some(profile_path); // <gguf_sha256>.fovea.json
+let mut engine = AnamnesisEngine::open(cfg)?;
+engine.register_revision(old, Revision {
+    lineage_id: "manual".into(), supersedes: None, captured_at_ns: 1,
+})?;
+engine.register_revision(new, Revision {
+    lineage_id: "manual".into(), supersedes: Some(old), captured_at_ns: 2,
+})?;
+let (plan, outcomes) = engine.recall_with_supersession(&[old, new, old])?;
+```
+
+The v1.1 and v2.0 profile readers reject leaf symlinks and non-regular files. Strict mode verifies the GGUF hash before applying gaze and signature layers. `capture_layers()`, `bokeh_delta()` and `arch_info()` expose the settings and the model's global attention count, hybrid status and RoPE capabilities. Without calibration, RoPE recall defaults to a delta of 1,024.
+
+`TemporalLineage` is in memory. Register each chain oldest first after opening an index. Each append must name its current tip, preventing cycles, forks and missing parents. Explicit edges determine succession even with clock skew. `revisions()` lists metadata by lineage, capture time and pointer ID. `resolve_supersession` plans without touching KV. Recall promotes the newest active revision to SHARP at zero delta, once per chain. It skips stale and tombstoned records. RoPE models mount older active revisions as BOKEH. NoPE models deactivate previously mounted older pages and return their IDs in `offstage_superseded` for pagination or comparison. Size the hot pool for the complete plan.
+
+## Dense sidecars and ★ realized concepts
+
+Both optional formats store numeric data only. They bind to the ordered live pointer IDs and source hashes and use a versioned header, CRC32 and trailing SHA-256. Use `save_atomic_under_root` and `load_verified_under_root` with a registered directory. The 64 MiB read limit applies to each file.
+
+- **Sub-anchors** (`ANMS0001`). Call `SubAnchorSidecar::build(index, projector.fingerprint(), &rows, debias)` with one row per active pointer in index order. Each row contains one to four 512-dimensional vectors. The builder normalizes them and stores FP16 on disk. Install the result with `set_sub_anchors(Some(bank))`. Matching dense searches take the maximum dot product over each pointer's anchors. Optional centering and CSLS exclude sibling anchors from the neighborhood and subtract the penalty before taking the maximum. A corpus or projector mismatch falls back to ordinary ingest scoring.
+- **Aliases** (`ANMR0001`). Call `engine.attach_realized_concept(id, &vector, captured_at_ns, peak_gaze_mass, entropy_nats)` with raw W_sig or an already projected 512-vector in the active space. A standalone index interprets 512-vectors in the record's space and accepts raw signatures for deterministic projections. Each pointer keeps up to four aliases ordered by descending gaze mass and then recency. A cosine above 0.98 counts as a duplicate. The return value indicates whether the store changed. The ingest vector stays intact.
+- Use `realized_aliases(id)` or `iter_realized_pointers()` for the ★ filter. Save with `index.realized.save_atomic_under_root(policy, root, path, index)`. Restore with `RealizedConceptSidecar::load_verified_under_root(policy, root, path, index)` and `engine.set_realized_concepts(sidecar)`. Search takes the best compatible dense score. `hybrid_retrieve_detailed`, `search_rrf_detailed` and saturated hits expose `matched_realized_alias` alongside the original hit.
+
+## Portable index packs
+
+A `PackCatalog` mounts independent collections under local names. Each directory contains an ANMP0002 v4 pointer index, an ANMB0001 full-term sidecar and the source files. Each pack owns its BM25 document frequencies, dense centering and CSLS neighborhoods. A `PackPointerId` pairs the mount name with the original pointer ID, so repositories can share both a relative filename and a pointer ID.
+
+```rust
+use anamnesis_v2::{PackCatalog, PackSpec, ViewportConfig};
+
+let mut catalog = PackCatalog::new();
+catalog.mount_pack(PackSpec::new("code", "collections/code"))?;
+catalog.mount_pack(PackSpec::new("docs", "collections/docs"))?;
+
+let query = "retry configuration";
+let routes = catalog.route_packs(query, None, 2)?;
+let hits = catalog.search_packs(query, None, None, Some(&routes), 5)?;
+if let Some(first) = hits.first() {
+    let window = catalog.materialize_viewport(&first.id, query, None, ViewportConfig::default())?;
+    println!("{}", window.center_text);
+}
+catalog.unmount_pack("docs");
+```
+
+`PackSpec::new` expects `pointers.anmp`, `terms.anmb` and the logical source root `workspace`. Set the relative paths and `source_root` to match the collection. Add an optional ANMS0001 bank with `sub_anchors = Some((path, projector.fingerprint()))` and an optional ANMR0001 bank with `aliases = Some(path)`. Mount IDs accept 1–128 ASCII letters, digits, underscores or hyphens. Mounting validates the files before publishing a card. Directory traversal uses anchored file descriptors and rejects symlinks. Active local sources must be regular files. A relocated span must pass its stored SHA-256 check before its metadata hint is rebound. Dynamic viewports verify local-file spans through the selected mount.
+
+`pack(id)` and `mounted_packs()` expose each card's active count, tags, description, 64 highest-IDF term hashes and unit centroids by embedding space. Routing adds query-term coverage weighted by relative IDF to positive cosine in the matching space. Ties use the mount name. Supply raw signatures to `route_packs` for deterministic projection, or use `route_packs_with_projector` for a trained projector. Text alone uses the term cards.
+
+`search_packs` accepts an explicit allowlist or `None` for all mounts. Within each pack it standardizes BM25 and, if a signature is supplied, debiased dense scores separately. Each reference distribution uses the 32 strongest positive scores, padded with zeros. Missing evidence and constant distributions contribute zero. The merged list uses the sum of channel z-scores, with ties resolved by qualified ID. The fixed reference depth gives an isolated lexical match the same normalized score on 10 and 500 documents despite different raw IDFs.
+
+On a Ryzen 7 8845HS, a release build routed over 12 resident cards with 64 terms each. Across 301 calls, lexical routing took **0.812 µs median / 0.831 µs p95**. Lexical plus centroid routing with a dense 2,560-value signature took **43.952 µs / 48.611 µs**, including deterministic projection. These timings cover card lookup and ordering. In the unoptimized test build the corresponding medians were 30.557 µs and 529.586 µs. Trained projection and document search have separate costs. Reproduce with `cargo test --release --offline --test retrieval_viewport pack_card_routes -- --nocapture`.
+
+## Saturation-aware retrieval
+
+```rust
+use anamnesis_v2::SaturationGateConfig;
+let cfg = SaturationGateConfig::default();
+let hits = engine.search_saturated(query, true, cfg, 5)?;
+let parts = engine.search_saturated_decomposed(compound_query, true, cfg, 5)?;
+```
+
+Each result includes the hit and its originating subquery's `RetrievalRegime`. The gate uses raw Okapi scores to choose a pool, then min-max normalizes both channels within it. Exact ties use ascending pointer ID. A constant channel contributes zero.
+
+| Regime | Default condition | Pool | BM25 weight |
+| --- | --- | --- | ---: |
+| Blind | peak below 8 | all active | 0.15, or 0 at zero peak |
+| Saturated | peak at least 8 and third/first at least 0.80 | up to 32 positive BM25 leaders | 0.35 |
+| Sharp | remaining high peaks | all active | 0.65 |
+
+`GateOptions::rank`, `search_saturated_traced`, and `search_saturated_decomposed_traced` return each hit with its `GateTrace`. Pass `GateOptions::default()` to inspect the default ranking. For each channel, `z_bm25` and `z_jepa` measure (peak − mean) / population standard deviation over its 32 strongest nonzero eligible scores. Empty, singleton and constant pools return zero. The `bm25_sharp` and `dense_sharp` diagnostics require a positive peak at least two standard deviations above the mean and a top-two margin of at least one standard deviation. `channels_disagree` indicates distinct positive leaders within the regime's pool.
+
+Continuous fusion is the default. To reserve both slots on eligible disagreements, pass `cfg.with_top2_diversity(true)` to the traced search, or set `GateOptions { diversify_top2_on_disagreement: true, ..Default::default() }`. In blind and saturated regimes with a sharp dense peak and two distinct positive leaders, this places both leaders first, ordered by their continuous fusion ranks. A compromise winner can therefore move out of Rank-1. The remaining hits retain their fusion order and scores. `top2_diversified` records whether the policy moved a leader into the first two slots.
+
+## Retrieval and optional projectors
+
+With `EngineConfig::jepa_projector_path = None`, retrieval uses the configured layer's raw `W_sig` through the existing deterministic sparse projection to 512 FP16 values. Document centering and CSLS reduce hub bias, and Key A2 supplies lexical evidence. This default needs no trained weights.
+
+Set `jepa_projector_path` to a regular file to enable a trained projector. `JepaProjector::load_from_path` automatically recognizes the following formats.
+
+| Checkpoint | Computation | Stored eight-byte fingerprint |
+| --- | --- | --- |
+| Compact Dense JEPA v2 (`dense_swiglu_v2`, FP32 safetensors, 7.77 MiB) | LayerNorm over 2560 inputs, 128-wide SwiGLU plus linear skip, LayerNorm and L2 normalization over 512 outputs | First eight bytes of SHA-256 over the exact file |
+| Good-View MLP (`ANMJ0001` or five-tensor safetensors) | RMSNorm, linear skip plus scaled GELU MLP, L2 normalization | Existing canonical architecture and weight fingerprint |
+
+The loader rejects leaf symlinks, non-regular files, invalid shapes, non-finite weights and degenerate outputs. Safetensors must have unique keys and cover the payload exactly, without gaps or overlaps. Only the MLP supports `to_anmj_bytes`. In the legacy hybrid search, both trained paths apply lexical gating (`tau = 0.18`, `alpha = 0.80`). Mismatched projection spaces fall back to Key A2.
+
+With both dense fixture variables set, run `CUDA_VISIBLE_DEVICES="" RUSTFLAGS="-D warnings" cargo test --offline --release --test dense_jepa live_dense_parity -- --nocapture` for timing and parity. The uncompressed NPZ should contain row-major FP32 `x_in` (100 × 2560) and `y_dense` (100 × 512) arrays. The test checks maximum absolute error ≤ 1e-5 and minimum cosine ≥ 0.999999.
+
+### Okapi BM25 and reciprocal rank fusion
+
+Existing `ANMP0002` v4 indexes work unchanged. The default hybrid APIs keep their previous IDF-weighted lexical cosine and dense scoring. Choose `search_rrf` explicitly for BM25 and rank fusion.
+
+```rust
+use anamnesis_v2::{Bm25Sidecar, RrfConfig};
+
+// Optional full-term coverage. Omit these two lines to use stored Key A2.
+let full = Bm25Sidecar::build(engine.index(), engine.policy())?;
+engine.index().set_bm25_sidecar(Some(full))?;
+
+let cfg = RrfConfig::default();
+let hits = engine.search_rrf("Where is Thule?", true, cfg, 5)?;
+let parts = engine.search_rrf_decomposed("Who is Kovrin? Where is Thule?", true, cfg, 5)?;
+```
+
+- `index.bm25_index()` lazily caches statistics for active records. Stale and tombstoned entries are excluded. Key A2 retains up to 32 hashes with actual saturating `u16` frequencies. Length is the sum of retained frequencies. Queries use all normalized terms, including repeats. The tokenizer lowercases ASCII alphanumerics and underscores, discards short tokens and applies the same stop list as ingestion.
+- `Bm25Config` defaults to `k1 = 1.5` and `b = 0.75`. Each query occurrence contributes `ln(1 + (M - df + 0.5)/(df + 0.5)) × tf × (k1 + 1)/(tf + k1 × (1 - b + b × dl/avgdl))`. For direct lexical scores in active-record order use `index.bm25_index().scores(query, cfg.bm25)?`.
+- RRF sums `weight / (k_rrf + rank)` with one-based ranks, `k_rrf = 60` and unit weights. Only compatible dense spaces and positive lexical matches earn rank credit. With zero matches the dense order wins. Ties use ascending pointer ID. In RRF results `hybrid_score` is the fused score and `key_a2_score` is raw BM25. Use `index.search_rrf(text, wsig, projector, cfg, top_k)` or `index.search_rrf_decomposed(parts, projector, cfg, top_k)` with precaptured signatures.
+- The optional `ANMB0001` sidecar reads each verified source span once during construction. It stores document lengths, sorted 64-bit hashes, delta-coded posting ordinals and exact frequencies. No raw tokens, paths or prose are serialized. Hashed terms can still reveal vocabulary through guessing. Protect sidecars like the pointer index.
+- Persist with `full.save_atomic_under_root(policy, root_id, rel_path)?` before attachment. Reload via `Bm25Sidecar::load_verified_under_root(policy, root_id, rel_path)?`. Directory-FD traversal rejects symlinks. CRC32 and SHA-256 detect corruption. Attachment checks a digest of the ordered live pointer IDs and source hashes. Changes to that corpus automatically restore stored-term scoring until you attach a rebuilt sidecar. Pass `None` to detach manually.
+
+### Chunkless Dynamic Viewports
+
+```rust
+use anamnesis_v2::{ViewportAction, ViewportConfig};
+
+let cfg = ViewportConfig::default();
+let first = engine.materialize_viewport(pointer_id, query, cfg)?;
+let wider = engine.adjust_viewport(&first.state, ViewportAction::Widen, cfg)?;
+let next = engine.adjust_viewport(&wider.state, ViewportAction::PanRight, cfg)?;
+let unique = engine.merge_or_dedup_viewports(&wider.state, &next.state, cfg)?;
+```
+
+Each local read opens a regular file under its registered root, checks the saved stat hint when present, hashes the indexed span and rechecks metadata on the same descriptor. Changes to the saved file identity, size or timestamp invalidate the view even if the original span is intact. Only the indexed span has a stored content digest. Missing, symlinked, stale and invalid UTF-8 sources fail closed.
+
+The locator searches the span plus half the target width on each side. It scores IDF-weighted matches within 96 bytes of each token start and falls back to the span midpoint. Use `materialize_viewport_at(pointer_id, absolute_byte, cfg)` to supply an offset. The default center targets 1,400 bytes with sentence or newline snapping within 160 bytes. Widen grows to 3,200 bytes and pans move 700 bytes by default. The center cap is configurable from 4 to 65,536 bytes. Each optional flank defaults to 1,200 bytes and can be disabled with zero. Ranges are half-open and UTF-8 aligned.
+
+Applications can use **Two-Sided Sharpness** provenance framing to distinguish an exact fetch from an associative memory. The benchmark runner labeled mounted evidence with its pack and source. The caller controls the query framing and page labels.
+
+Use `center_text` for SHARP and the adjoining left and right flanks for BOKEH. Materialization leaves the KV pool unchanged. For overlapping centers in one file the merge helper preserves the first center and extends toward the second up to the cap. Git blobs, database turns and ephemeral artifacts return the exact verified span without flanks or navigation.
+
+## Compound questions and abstention
+
+`split_compound_query` recognizes numbered lists, multiple question marks ending separate questions, and semicolon clauses with distinct content and at least 20 characters each. It returns up to four parts. Ordinary questions return a single trimmed string.
+
+```rust
+use anamnesis_v2::{is_abstention_response, split_compound_query, MountMode};
+
+let prompt = "Across two books in the library: (1) Who is Kovrin? (2) Where does Emma live?";
+assert_eq!(split_compound_query(prompt), ["Who is Kovrin?", "Where does Emma live?"]);
+let hits = engine.search_decomposed(prompt, true, 2)?;
+let mounted = engine.recall_decomposed(prompt, true, 2, MountMode::Sharp, 0)?;
+assert!(is_abstention_response("The provided text does not explicitly name the author."));
+```
+
+Use `search_decomposed` to inspect results or `recall_decomposed` to search and mount them. Passing `true` captures a separate signature for each part. A single query goes directly to `hybrid_retrieve`. Compound results alternate by rank and retain the first occurrence of each canonical `PointerId`. When two parts have distinct top hits, both appear in the first two results. The merge does not enforce a source quota.
+
+For precomputed signatures, pass `&[(&str, Option<&[f32]>)]` to `engine.search_hybrid_decomposed(parts, top_k)` or `index.search_decomposed(parts, projector, top_k)`. An empty slice returns no hits. A missing signature uses the text sketch and lexical evidence where applicable.
+
+`is_abstention_response` checks the final answer for whole-word phrases such as “not mentioned” and “doesn’t explicitly identify”. Standalone callers can pass the response directly to `Paginator::step_for_response` or `AnamnesisV2Engine::paginate_step_for_response`. The original boolean methods remain available for explicit seam signals, and the default pagination policy stays off.
+
+## EphemeralArtifact Trial & PinnedClipping Lifecycle
+
+`EphemeralPolicy` governs transient captures (web fetches, tool outputs, command traces):
+
+1. **Trial Protection:** Newly ingested `EphemeralArtifact` pointers remain protected until `ephemeral_trial_steps` or `ephemeral_trial_ttl_ns` expires.
+2. **Promotion to `PinnedClipping`:** Either automatic Ebbinghaus reinforcement (`access_count >= promote_min_accesses` and `peak_gaze_mass >= promote_min_gaze`) or explicit `pin_pointer()` promotes the capture into a content-addressed, immutable `ANMC0001` blob (`clippings/<sha256>.clip`) while keeping each capture's `(origin_uri, captured_at_ns)` in its own `PointerRecord`.
+3. **Crash Safety & Refcount Hygiene:** Promotion verifies/syncs the `clippings` directory FD (including on clip-reuse retries) and commits the updated `ANMP0002` index BEFORE considering transient unlink. Shared transient files are reference-counted by canonical `(parent_dev, parent_ino, leaf_name)` so aliased or overlapping logical root IDs never unlink a file still referenced by another live capture.
+4. **Operational Error Preservation:** Transient I/O failures (`EIO`, `EACCES`, `EMFILE`) during coherency checks, GC sweeps, or warm cache reopen propagate cleanly without tombstoning healthy pointers or deleting valid `.ckvp` files.
+
+## Security & SQLite VFS Scope
+
+- All regular-file reads, stats, atomic writes, and unlinks traverse registered logical roots step-by-step via Dir-FD anchored `openat(..., O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)` and `fstat S_ISREG`.
+- `AnamnesisV2` pre-validates `state.db` via `openat(O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)` + `fstat S_ISREG` before opening read-only with `file:/proc/self/fd/<fd>?immutable=1`. Because system SQLite's default VFS resolves `/proc/self/fd/<fd>` back to its canonical pathname when opening the database (and `-journal` side-files for writable `StateDb::open_or_create_under_root` fixtures), `state.db` — both read-only production stores and writable test fixtures — requires a stable, trusted directory.
+
+## Pagination Primitives (`v1.1.0`)
+
+`anamnesis-v2` provides clean, layer-owned pagination primitives while defaulting `EngineConfig::paginate_policy` to **`PaginatePolicy::Off`** so external orchestrators (such as `fovea-os`) never encounter hidden background pagination:
+
+- **Deterministic Chunk-Chain Navigation (`PointerIndex`):**
+  - `chunk_position(pointer_id) -> Option<ChunkPosition>` groups live records sharing the same logical source identity (`LocalFile`, `GitBlob`, `StateDbTurn`, or `EphemeralArtifact`), ordered deterministically by `(byte_start, byte_end, pointer_id)` (or `(turn_id, lead_in_k, pointer_id)`), and provides 1-based `display_one_based()`.
+  - `adjacent_chunk(pointer_id, delta) -> Option<String>` steps safely along the chain with checked arithmetic, returning `None` at boundaries or on stale/tombstoned/missing pointers.
+- **1-Indexed Paged Search (`PointerIndex::search_paged` & `AnamnesisV2Engine::search_paged`):**
+  - Returns `PagedSearchResult { hits, page, page_size, total_hits, total_pages, has_more }` with bounded `page_size` (`1..=64`), deterministic total ordering, zero duplicate hits across pages, and panic-free empty results when `page > total_pages`.
+- **Loop-Proof `Paginator` State Machine & `AnamnesisV2Engine::paginate_step`:**
+  - Enforces hard visited-set deduplication, `max_hops` circuit breakers (`<= 16`), and non-finite `band1_gaze` sanitization (`NaN`/`Inf` safe).
+  - Under `PaginatePolicy::Off`, `paginate_step` always returns `PaginateDecision::Stop(StopReason::Disabled)`.
+  - Under `PaginatePolicy::Auto { max_hops, cold_gaze_threshold, prefer_adjacent_on_seam }`, standalone callers can wake and mount the next unvisited adjacent chunk or ranked hit directly from Cold Tier-2 into Band-1 KV.

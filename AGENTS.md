@@ -24,12 +24,12 @@ The only Rust dependency is the sibling path crate at `../fovea-kv/rust/fovea-kv
 - Resolve revisions with `TemporalLineage` and apply the returned `SupersessionPlan`. Use SHARP for current evidence and calibrated BOKEH or offstage placement for superseded pages. Chunkless dynamic viewports verify the referenced local span before extending across a chunk boundary. Carry both pack ID and pointer ID when mounting from a composable `PackCatalog`.
 - Directory-FD coherency checks measured under 50 µs on the local shelf described in the README. Preserve the stat fast path and verified slow path. Leave `PaginatePolicy::Off` when an external tool loop owns pagination. Choose `PaginatePolicy::Auto` for silent engine-side pagination.
 
-## Compact retrieval in v1.7.0
+## Retrieval in v1.9.0
 
-- Single-pack searches use the mounted `PointerIndex`. Across packs, scale BM25 by the ratio of one-document maximum IDFs for the largest searched pack and the candidate pack, then fuse the combined rows once. `PackSearchOptions` enables an additive card prior. Break ties by pack ID and pointer ID.
+- Single-pack searches use the mounted `PointerIndex`. Across multiple packs, sum document frequencies and lengths across all mounts and fuse the selected rows once. Keep a query’s BM25 scores and coverage on the same sidecar snapshots. Use `GateOptions::rank_with_query` for external dense vectors. `PackSearchOptions` enables an additive card prior. Break ties by pack ID and pointer ID.
 - `WpkBasis` reads and writes `ANMW0001` and projects centered inputs into unit vectors. `WpkPackCard` associates a spine with an FP16 or scaled INT8 centroid while preserving existing `PackCard` literals. `PackCatalog::route_wpk` can align a query with a supplied `ProcrustesMap` (`ANMX0001`) in either direction.
 - Matrix files use little-endian scalars, a trailing IEEE CRC-32 over all preceding bytes, bounded regular-file reads, and atomic writes. For FP32, the Gram residual Frobenius norm must be at most 0.001. For FP16, check the decoded weights against both `0.0015 * sqrt(rows)` Frobenius error and 0.005 maximum entry error. Maps validate both Gram matrices.
-- `EpistemicVoidSignal` combines lexical and dense peaks with the saturation gate’s channel disagreement. Catalog peaks use size-normalized BM25. Pass raw isolated peaks to `from_scores` for the original benchmark formula. Higher void scores indicate weaker evidence. Calibrate the heuristic threshold on the target corpus.
+- `EpistemicVoidSignal` combines lexical and dense peaks with the saturation gate’s channel disagreement. Index searches check rare query tokens against the winning document’s postings. Use a root policy for exact compound identifiers in verified source text. Pass raw isolated peaks to `from_scores` for the original benchmark formula. Higher void scores indicate weaker evidence. Calibrate the heuristic threshold on the target corpus.
 
 ## Pluggable backends in v1.8.0
 

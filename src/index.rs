@@ -3,6 +3,7 @@
 //! zero duplicated source prose/code/conversation text, portable logical root-relative paths,
 //! lossless `Option<String>` encoding, and strict bare-filename validation for WarmDiskKv).
 
+use crate::{EpistemicVoidSignal, TracedSaturatedHit};
 use crate::error::{Error, Result};
 use crate::hash::{crc32_ieee_parts, f16_to_f32, hex_encode, sha256_parts};
 use crate::jepa::{
@@ -319,6 +320,23 @@ impl PointerIndex {
 
     pub fn is_empty(&self) -> bool {
         self.records.is_empty()
+    }
+
+    /// Include exact compound identifiers when the caller can resolve source spans.
+    pub fn search_with_void_under_root(
+        &self,
+        policy: &RootPolicy,
+        text: &str,
+        wsig: Option<&[f32]>,
+        projector: Option<&JepaProjector>,
+        k: usize,
+    ) -> Result<(Vec<TracedSaturatedHit>, EpistemicVoidSignal)> {
+        let (mut hits, mut signal) = self.search_with_void(text, wsig, projector, k.max(1))?;
+        if let Some(record) = hits.first().and_then(|h| self.get(&h.hit.pointer_id)) {
+            signal = signal.verify_compounds(text, record, policy)?;
+        }
+        hits.truncate(k);
+        Ok((hits, signal))
     }
 
     pub fn records(&self) -> &[PointerRecord] {

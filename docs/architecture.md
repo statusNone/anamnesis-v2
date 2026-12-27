@@ -88,7 +88,7 @@ catalog.unmount_pack("docs");
 
 `pack(id)` and `mounted_packs()` expose each card's active count, tags, description, 64 highest-IDF term hashes and unit centroids by embedding space. Routing adds query-term coverage weighted by relative IDF to positive cosine in the matching space. Ties use the mount name. Supply raw signatures to `route_packs` for deterministic projection, or use `route_packs_with_projector` for a trained projector. Text alone uses the term cards.
 
-`PackCatalog::search_packs` accepts an allowlist or searches all mounts with `None`. When one pack is selected, its `PointerIndex` ranks the hits directly. With multiple packs, the catalog scales each pack’s BM25 scores by `max_idf(largest selected pack) / max_idf(this pack)`, where `max_idf` is the IDF of a term occurring in one document. Packs with at most one pointer use a scale of 1. The saturation gate then fuses lexical and dense evidence once across the combined candidates.
+`PackCatalog::search_packs` accepts an allowlist or searches all mounts with `None`. When one pack is selected, its `PointerIndex` ranks the hits directly. With multiple packs selected, the reference corpus includes all mounted packs. Its document count and token count are sums across the mounts. For each distinct query term, the catalog sums the lengths of its posting lists to obtain exact global document frequency. Okapi length normalization uses the corpus-wide mean document length. An allowlist limits candidates. Mount and unmount update references to immutable term tables, so no vocabulary merge or sidecar rewrite is needed.
 
 For a card prior, pass `PackSearchOptions::pack_affinity_weight` to `search_packs_with_options`. Each hit receives its pack’s card affinity multiplied by that weight, which defaults to zero. The catalog sorts by descending score and breaks ties by ascending `(pack_id, pointer_id)`. The final score retains the field name `PackHit::z_score` for API compatibility.
 
@@ -103,13 +103,15 @@ let hits = engine.search_saturated(query, true, cfg, 5)?;
 let parts = engine.search_saturated_decomposed(compound_query, true, cfg, 5)?;
 ```
 
-Each result includes the hit and its originating subquery's `RetrievalRegime`. The gate uses raw Okapi scores to choose a pool, then min-max normalizes both channels within it. Exact ties use ascending pointer ID. A constant channel contributes zero.
+Each result includes the hit and its originating subquery's `RetrievalRegime`. Index and catalog searches measure the fraction of distinct query-term IDF found at the lexical leader, including unseen terms in the denominator at singleton weight. The leader needs at least one bit of matched term information for a coverage-based decision. The gate also checks whether the leader is among the eight highest positive compatible dense scores, counting ties conservatively. Exact fusion ties use ascending pointer ID.
 
 | Regime | Default condition | Pool | BM25 weight |
 | --- | --- | --- | ---: |
-| Blind | peak below 8 | all active | 0.15, or 0 at zero peak |
-| Saturated | peak at least 8 and third/first at least 0.80 | up to 32 positive BM25 leaders | 0.35 |
-| Sharp | remaining high peaks | all active | 0.65 |
+| Blind | peak below 8, or weak coverage without dense corroboration or strong multi-term support | all active | 0 |
+| Saturated | peak at least 8, third/first at least 0.80, and either at least half the query information covered or dense corroboration | up to 32 positive BM25 leaders | 0.35 |
+| Sharp | other supported peaks | all active | 0.65 |
+
+Matched information equivalent to two singleton terms can support full-bank fusion even with low fractional coverage. A flat or unavailable dense channel falls back to lexical ranking. For external dense scores, pass `rank_with_query` the text, BM25 indexes and aligned candidate IDs and cosines. The score-only `rank` interface retains the historical peak-based calibration for archived rows without query terms.
 
 `GateOptions::rank`, `search_saturated_traced`, and `search_saturated_decomposed_traced` return each hit with its `GateTrace`. Pass `GateOptions::default()` to inspect the default ranking. For each channel, `z_bm25` and `z_jepa` measure (peak − mean) / population standard deviation over up to 32 of its highest nonzero eligible scores. Empty, singleton and constant pools return zero. The `bm25_sharp` and `dense_sharp` diagnostics require a positive peak at least two standard deviations above the mean and a top-two margin of at least one standard deviation. `channels_disagree` indicates distinct positive leaders within the regime's pool.
 

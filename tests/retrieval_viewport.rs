@@ -879,8 +879,8 @@ fn heterogeneous_pack_size_recovers_unique_needle() -> Result<()> {
     let hits =
         catalog.search_packs_with_mode(query, None, None, None, RetrievalMode::Bm25Only, 2)?;
     assert_eq!(hits[0].id.pack_id, "tiny");
-    let ratio = ((4515f64 - 0.5) / 1.5).ln_1p() / ((14f64 - 0.5) / 1.5).ln_1p();
-    assert!((hits[0].bm25_score / raw("tiny") - ratio).abs() < 1e-12);
+    let corpus_idf = |df: f64| ((4529. - df + 0.5) / (df + 0.5)).ln_1p();
+    assert!((hits[0].bm25_score - corpus_idf(2.) - corpus_idf(1.)).abs() < 1e-12);
     assert_eq!(
         catalog.search_packs(query, None, None, None, 1)?[0]
             .id
@@ -970,5 +970,65 @@ fn routing_aligns_queries_in_either_direction() -> Result<()> {
             catalog.unmount_pack(&i.to_string());
         }
     }
+    Ok(())
+}
+
+#[test]
+fn corpus_postings_survive_pack_swaps_and_distinguish_neighboring_records() -> Result<()> {
+    let mut ledger = Fixture::new("ledger");
+    let target = ledger.add("first", "inventory cabinet slip 12489 version v1.8.0");
+    ledger.add("second", "inventory cabinet slip 78364 version v1.8.1");
+    let mut shelf = Fixture::new("shelf");
+    shelf.add("a", "cabinet");
+    shelf.add("b", "other");
+    let mut packs = PackCatalog::new();
+    packs.mount_pack(ledger.pack_spec("ledger"))?;
+    packs.mount_pack(shelf.pack_spec("shelf"))?;
+    let present = "inventory cabinet slip 12489";
+    let (hits, exists) = packs.search_packs_with_void(present, None, None, None, 2)?;
+    assert_eq!(hits[0].id.pointer_id, target);
+    let (_, cousin) =
+        packs.search_packs_with_void("inventory cabinet slip 98462", None, None, None, 0)?;
+    assert!(cousin.void_score > exists.void_score + 1.);
+    let (_, missing) =
+        packs.search_packs_with_void("intergalactic chlorophyll", None, None, None, 0)?;
+    assert!(missing.void_score > exists.void_score);
+    packs.unmount_pack("shelf");
+    let q = "inventory slip 12489 v1.8.9";
+    let (_, pack) = packs.search_packs_with_void(q, None, None, None, 0)?;
+    let (_, direct) = ledger
+        .index
+        .search_with_void_under_root(&ledger.policy, q, None, None, 0)?;
+    assert_eq!(pack, direct);
+    let exact = "inventory slip 12489 v1.8.0";
+    assert!(
+        packs
+            .search_packs_with_void(exact, None, None, None, 0)?
+            .1
+            .void_score
+            < pack.void_score
+    );
+    Ok(())
+}
+
+#[test]
+fn external_dense_scores_rescue_an_uncorroborated_incidental_match() -> Result<()> {
+    let mut shelf = Fixture::new("external-dense");
+    let mut ids = Vec::new();
+    for i in 0..16 {
+        let text = if i == 0 { "mercury" } else { "orchard" };
+        ids.push(shelf.add(&i.to_string(), text));
+    }
+    let bank = shelf.index.bm25_index();
+    let mut dense = vec![0.5; ids.len()];
+    dense[15] = 0.51;
+    let q = "mercury mercury mercury mercury shipment departure parcel missing";
+    let opts = GateOptions::default();
+    let hits = opts.rank_with_query(q, std::slice::from_ref(&bank), &ids, &dense, 2)?;
+    assert_eq!(hits[0].hit.pointer_id, ids[15]);
+    assert_eq!(hits[0].regime, RetrievalRegime::Blind);
+    assert!(opts
+        .rank_with_query(q, &[bank], &ids, &dense[1..], 2)
+        .is_err());
     Ok(())
 }

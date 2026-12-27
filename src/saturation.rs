@@ -168,6 +168,39 @@ impl GateOptions {
         self.fuse(ids, bm, dense, None, top_k)
     }
 
+    /// Fuse external dense scores (for example W_PK cosines) with the same
+    /// query-aware lexical evidence used by index searches. Concatenate live
+    /// IDs and scores in bank order, preserving document order in each bank.
+    pub fn rank_with_query(
+        &self,
+        text: &str,
+        banks: &[std::sync::Arc<Bm25Index>],
+        ids: &[PointerId],
+        dense: &[f32],
+        top_k: usize,
+    ) -> Result<Vec<TracedSaturatedHit>> {
+        let mut stats = crate::bm25::CorpusStats::default();
+        for bank in banks {
+            stats.add(bank);
+        }
+        let corpus = (banks.len() > 1).then(|| stats.query(text));
+        let mut ends = Vec::with_capacity(banks.len());
+        let mut bm = Vec::new();
+        for bank in banks {
+            bm.extend(bank.corpus_scores(text, Bm25Config::default(), corpus.as_ref())?);
+            ends.push(bm.len());
+        }
+        self.fuse_with_coverage(ids, &bm, dense, None, top_k, |i| {
+            let pack = ends.partition_point(|&end| end <= i);
+            let start = ends
+                .get(..pack)
+                .and_then(|s| s.last())
+                .copied()
+                .unwrap_or_default();
+            Some(banks[pack].coverage(i - start, text, corpus.as_ref()))
+        })
+    }
+
     pub(crate) fn fuse(
         &self,
         ids: &[PointerId],
@@ -175,6 +208,18 @@ impl GateOptions {
         dense: &[f32],
         flags: Option<(&[bool], &[bool])>,
         top_k: usize,
+    ) -> Result<Vec<TracedSaturatedHit>> {
+        self.fuse_with_coverage(ids, bm, dense, flags, top_k, |_| None)
+    }
+
+    pub(crate) fn fuse_with_coverage(
+        &self,
+        ids: &[PointerId],
+        bm: &[f64],
+        dense: &[f32],
+        flags: Option<(&[bool], &[bool])>,
+        top_k: usize,
+        coverage: impl FnOnce(usize) -> Option<(f64, bool)>,
     ) -> Result<Vec<TracedSaturatedHit>> {
         self.fusion.validate()?;
         if flags.is_some_and(|(m, a)| m.len() != ids.len() || a.len() != ids.len())
@@ -191,7 +236,41 @@ impl GateOptions {
         let mut pool: Vec<_> = (0..ids.len()).collect();
         pool.sort_unstable_by(|&a, &b| bm[b].total_cmp(&bm[a]).then(ids[a].cmp(&ids[b])));
         let peak = bm[pool[0]];
-        let (regime, w) = if peak < self.fusion.tau_low {
+        let leader_coverage = coverage(pool[0]);
+        let reliable = leader_coverage.is_none_or(|(fraction, _)| {
+            // Corroboration uses the full dense bank before any lexical pool cut.
+            let leader = dense[pool[0]];
+            let corroborated = leader > 0.
+                && flags.is_none_or(|(m, _)| m[pool[0]])
+                && dense
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, d)| *d >= leader && flags.is_none_or(|(m, _)| m[i]))
+                    .take(9)
+                    .count()
+                    <= 8;
+            fraction >= 0.5 || corroborated
+        });
+        let mut eligible = dense
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| flags.is_none_or(|(m, _)| m[*i]))
+            .map(|(_, d)| d);
+        let dense_active = eligible
+            .next()
+            .is_some_and(|first| eligible.any(|d| d != first));
+        let (regime, w) = if leader_coverage.is_some() && !dense_active {
+            (RetrievalRegime::Sharp, 1.)
+        } else if !reliable
+            && peak >= self.fusion.tau_low
+            && leader_coverage.is_some_and(|(_, multi_term)| multi_term)
+        {
+            // Strong distributed lexical evidence contributes to full-bank fusion.
+            // Only a corroborated or well-covered leader may narrow the pool.
+            (RetrievalRegime::Sharp, self.fusion.sharp_w_bm25)
+        } else if !reliable || (leader_coverage.is_some() && peak < self.fusion.tau_low) {
+            (RetrievalRegime::Blind, 0.)
+        } else if peak < self.fusion.tau_low {
             (
                 RetrievalRegime::Blind,
                 if peak == 0. {
@@ -433,14 +512,22 @@ impl PointerIndex {
     ) -> Result<Vec<TracedSaturatedHit>> {
         let live: Vec<_> = self.live().collect();
         let ids: Vec<_> = live.iter().map(|r| r.pointer_id).collect();
-        let bm = self.bm25_index().scores(text, Bm25Config::default())?;
+        let bank = self.bm25_index();
+        let bm = bank.scores(text, Bm25Config::default())?;
         let query = projected.map(|(v, t, f)| (v, *t, *f));
         let (dense, matched, aliases) = self.compute_debiased_dense_scores(
             &live,
             query,
             &crate::index::query_sketch(text, projected),
         );
-        let mut hits = cfg.fuse(&ids, &bm, &dense, Some((&matched, &aliases)), k.max(1))?;
+        let mut hits = cfg.fuse_with_coverage(
+            &ids,
+            &bm,
+            &dense,
+            Some((&matched, &aliases)),
+            k.max(1),
+            |i| Some(bank.coverage(i, text, None)),
+        )?;
         if let Some(dest) = signal {
             *dest = EpistemicVoidSignal::from_rows(
                 &bm,
@@ -448,6 +535,12 @@ impl PointerIndex {
                 &matched,
                 hits.first().map(|h| h.trace),
             )?;
+            if let Some(i) = hits
+                .first()
+                .and_then(|h| ids.iter().position(|id| *id == h.hit.pointer_id))
+            {
+                dest.apply_identifier_coverage(bank.identifier_coverage(i, text, None));
+            }
         }
         hits.truncate(k);
         Ok(hits)
@@ -634,5 +727,31 @@ impl<B: crate::FoveaBackend> AnamnesisEngine<B> {
         decompose(&parts, cfg, k, |part| {
             self.search_saturated_traced(part, capture, cfg, k)
         })
+    }
+}
+
+#[cfg(test)]
+mod lexical_evidence_tests {
+    use super::*;
+
+    #[test]
+    fn dense_leader_survives_unrelated_lexical_pool_and_weak_peak() -> Result<()> {
+        let ids: Vec<_> = (0..64).map(|i| PointerId([i; 16])).collect();
+        let mut lexical = vec![0.; ids.len()];
+        lexical[..32].fill(10.);
+        let mut dense = vec![0.5; ids.len()];
+        dense[63] = 0.51;
+        let rank = |scores: &[f64], coverage| {
+            GateOptions::default()
+                .fuse_with_coverage(&ids, scores, &dense, None, 1, |_| Some((coverage, false)))
+        };
+        assert_eq!(rank(&lexical, 0.1)?[0].hit.pointer_id, ids[63]);
+        assert_eq!(rank(&lexical, 0.8)?[0].regime, RetrievalRegime::Saturated);
+        lexical.fill(0.);
+        lexical[0] = 2.;
+        let hit = &rank(&lexical, 1.)?[0];
+        assert_eq!(hit.regime, RetrievalRegime::Blind);
+        assert_eq!(hit.hit.pointer_id, ids[63]);
+        Ok(())
     }
 }

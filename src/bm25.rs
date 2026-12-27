@@ -69,11 +69,65 @@ pub(crate) fn verified_span(r: &PointerRecord, policy: &RootPolicy) -> Result<Ve
     Ok(resolved.bytes)
 }
 
+/// An exact sum of independent DF tables. Keep them factored so mounting or
+/// replacing an index never requires copying the combined vocabulary.
+#[derive(Debug, Default)]
+pub(crate) struct CorpusStats {
+    documents: usize,
+    tokens: u128,
+    banks: Vec<Arc<Bm25Index>>,
+}
+
+pub(crate) struct QueryStats {
+    documents: usize,
+    avgdl: f64,
+    dfs: BTreeMap<u64, usize>,
+}
+
+fn idf(n: usize, df: usize) -> f64 {
+    ((n as f64 - df as f64 + 0.5) / (df as f64 + 0.5)).ln_1p()
+}
+
+impl CorpusStats {
+    pub(crate) fn add(&mut self, bank: &Arc<Bm25Index>) {
+        self.documents += bank.document_count();
+        self.tokens += bank.tokens;
+        self.banks.push(Arc::clone(bank));
+    }
+
+    pub(crate) fn remove(&mut self, bank: &Arc<Bm25Index>) {
+        if let Some(i) = self.banks.iter().position(|b| Arc::ptr_eq(b, bank)) {
+            self.banks.swap_remove(i);
+            self.documents -= bank.document_count();
+            self.tokens -= bank.tokens;
+        }
+    }
+
+    pub(crate) fn query(&self, text: &str) -> QueryStats {
+        let dfs = frequencies(text)
+            .into_keys()
+            .map(|h| (h, self.banks.iter().map(|bank| bank.df(h)).sum()))
+            .collect();
+        QueryStats {
+            documents: self.documents,
+            avgdl: self.tokens as f64 / self.documents.max(1) as f64,
+            dfs,
+        }
+    }
+}
+
+impl QueryStats {
+    fn df(&self, h: u64) -> usize {
+        self.dfs.get(&h).copied().unwrap_or_default()
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Bm25Index {
     // Posting ordinals refer to active records in insertion order.
     postings: HashMap<u64, Vec<(usize, usize)>>,
     lengths: Vec<usize>,
+    tokens: u128,
     avgdl: f64,
 }
 impl Bm25Index {
@@ -88,8 +142,8 @@ impl Bm25Index {
     }
 
     fn finish(mut self) -> Self {
-        self.avgdl = self.lengths.iter().map(|&n| n as f64).sum::<f64>()
-            / self.document_count().max(1) as f64;
+        self.tokens = self.lengths.iter().map(|&n| n as u128).sum();
+        self.avgdl = self.tokens as f64 / self.document_count().max(1) as f64;
         self
     }
 
@@ -121,12 +175,91 @@ impl Bm25Index {
         self.postings.get(&hash).map_or(0, Vec::len)
     }
     pub fn idf(&self, hash: u64) -> f64 {
-        let df = self.df(hash) as f64;
-        ((self.document_count() as f64 - df + 0.5) / (df + 0.5)).ln_1p()
+        idf(self.document_count(), self.df(hash))
+    }
+
+    fn contains(&self, doc: usize, hash: u64) -> bool {
+        self.postings
+            .get(&hash)
+            .is_some_and(|p| p.binary_search_by_key(&doc, |e| e.0).is_ok())
+    }
+
+    // Fraction of query information present at this document. Unseen words
+    // stay in the denominator, with the same smoothing as singleton words.
+    pub(crate) fn coverage(
+        &self,
+        doc: usize,
+        text: &str,
+        corpus: Option<&QueryStats>,
+    ) -> (f64, bool) {
+        let mut total = 0.;
+        let mut covered = 0.;
+        for hash in frequencies(text).into_keys() {
+            let (n, df) = corpus.map_or_else(
+                || (self.document_count(), self.df(hash)),
+                |c| (c.documents, c.df(hash)),
+            );
+            let weight = idf(n.max(1), df.max(1));
+            total += weight;
+            if self.contains(doc, hash) {
+                covered += weight;
+            }
+        }
+        let n = corpus.map_or(self.document_count(), |c| c.documents);
+        // The information of two singleton matches is enough for a lexical
+        // contribution, even when a long question contains incidental words.
+        let multi_term = covered >= 2. * idf(n.max(1), 1);
+        (
+            if total > 0. && covered >= std::f64::consts::LN_2 {
+                covered / total
+            } else {
+                0.
+            },
+            multi_term,
+        )
+    }
+
+    pub(crate) fn identifier_coverage(
+        &self,
+        doc: usize,
+        text: &str,
+        corpus: Option<&QueryStats>,
+    ) -> f32 {
+        let mut count = 0;
+        let mut covered = 0;
+        for (offset, word) in terms(text) {
+            let hash = hash_term_64(&word);
+            let df = corpus.map_or_else(|| self.df(hash), |c| c.df(hash));
+            let raw = &text[offset..offset + word.len()];
+            let digits = word.bytes().filter(u8::is_ascii_digit).count();
+            let named = offset > 0 && raw.as_bytes()[0].is_ascii_uppercase() && df <= 2;
+            let unique_word = word.len() >= 5 && df == 1;
+            if digits >= 2 || (digits > 0 && digits < word.len()) || named || unique_word {
+                count += 1;
+                if self.contains(doc, hash) {
+                    covered += 1;
+                }
+            }
+        }
+        if count == 0 {
+            1.
+        } else {
+            covered as f32 / count as f32
+        }
     }
 
     /// Scores in active-record order. Repeated query terms contribute repeatedly.
     pub fn scores(&self, text: &str, cfg: Bm25Config) -> Result<Vec<f64>> {
+        self.corpus_scores(text, cfg, None)
+    }
+
+    pub(crate) fn corpus_scores(
+        &self,
+        text: &str,
+        cfg: Bm25Config,
+        corpus: Option<&QueryStats>,
+    ) -> Result<Vec<f64>> {
+        let avgdl = corpus.map_or(self.avgdl, |c| c.avgdl);
         if !cfg.k1.is_finite() || cfg.k1 < 0. || !(0.0..=1.0).contains(&cfg.b) {
             return Err(Error::InvalidArg("invalid BM25 parameters".into()));
         }
@@ -135,9 +268,10 @@ impl Bm25Index {
         // Stable term order also fixes floating-point summation order.
         for (hash, qtf) in frequencies(text) {
             if let Some(list) = self.postings.get(&hash) {
-                let weight = qtf as f64 * self.idf(hash);
+                let weight = qtf as f64
+                    * corpus.map_or_else(|| self.idf(hash), |c| idf(c.documents, c.df(hash)));
                 for &(doc, tf) in list {
-                    let norm = 1. - b + b * self.lengths[doc] as f64 / self.avgdl;
+                    let norm = 1. - b + b * self.lengths[doc] as f64 / avgdl;
                     scores[doc] += weight * tf as f64 * (k + 1.) / (tf as f64 + k * norm);
                 }
             }

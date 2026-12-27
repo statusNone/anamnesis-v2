@@ -1,5 +1,25 @@
 # Benchmark conditions and results
 
+## Query-aware retrieval in v1.9.0
+
+The CPU replay reused the same queries, gold document ordinals and dense vectors across three scorers. The reference scorer used a lexical z-score and top-two gap, then reciprocal-rank fusion. The Rust columns used each release’s BM25 and saturation code. Middle-Out kept the same centroid shell traversal for all three columns. Dory used 256-dimensional INT8 document vectors from layer 26, pass three.
+
+| Measurement | Reference | Rust 1.8.0 | Rust 1.9.0 |
+| --- | ---: | ---: | ---: |
+| Standard, 178 queries, BM25 MRR | .698899 | .698899 | .721664 |
+| Standard, Dory SatGate MRR | .717592 | .759293 | .770284 |
+| Standard, Dory Middle-Out MRR | .736757 | .770663 | .768981 |
+| Conceptual, 60 queries, Dory SatGate MRR | .020540 | .001672 | .193748 |
+| Conceptual, Dory Middle-Out MRR | .020540 | .001672 | .193748 |
+| Conceptual, BGE-large SatGate MRR | .015931 | .001780 | .241816 |
+| Inventory, 24 queries, BM25 recall at two | 0/24 | 0/24 | 24/24 |
+| Inventory, Dory Middle-Out recall at two | 1/24 | 24/24 | 24/24 |
+| Inventory, 24 present and 24 absent, void signal AUROC | .498264 | .498264 | 1.000000 |
+| Inventory, void signal plus dense distance AUROC | .536458 | .550347 | 1.000000 |
+| Out-of-domain, 64 present and 11 absent, Qwen void signal AUROC | .970170 | .995739 | .988636 |
+
+The conceptual set contains 51 distinct target chunks among 16,050 candidates. Its Dory dense-only MRR was .201133, and BGE-large dense-only MRR was .264505. On the separate 189-query archive, Rust 1.8.0 found 150 gold results at rank one (.867535 MRR). Rust 1.9.0 with the original queries and term banks found 151 (.870666 MRR). Replaying just the archived scalar rows retains the 150-hit result. A separate search through mounted `PackCatalog` files measured .721662 BM25 MRR on the standard queries and 24/24 inventory recall at two. The replay used document ordinals to break ties, and the catalog used pack and pointer IDs. These are retrieval and evidence measurements on fixed suites.
+
 ## CPU demo timing
 
 On a Ryzen 7 8845HS, the Qwen3-0.6B-Q8_0 demo took **24.215 s** from shell launch to exit, including fresh native and Rust release builds, strict model hashing and CPU calibration. The GGUF and toolchain were already installed. Six inference threads ran with `ngl=0` and zero open NVIDIA device descriptors.

@@ -8,6 +8,7 @@ use crate::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
+    sync::Arc,
 };
 
 #[derive(Debug, Clone)]
@@ -141,6 +142,7 @@ pub struct MountedPack {
     policy: RootPolicy,
     index: PointerIndex,
     card: WpkPackCard,
+    lexical: Arc<Bm25Index>,
 }
 impl MountedPack {
     pub fn id(&self) -> &str {
@@ -169,6 +171,7 @@ pub struct PackHit {
 #[derive(Default)]
 pub struct PackCatalog {
     packs: BTreeMap<String, MountedPack>,
+    corpus: crate::bm25::CorpusStats,
 }
 pub type MultiPackIndex = PackCatalog;
 
@@ -182,14 +185,6 @@ fn safe_id(s: &str) -> bool {
 #[derive(Clone, Copy, Default, Debug)]
 pub struct PackSearchOptions {
     pub pack_affinity_weight: f64,
-}
-
-fn idf_scale(n: usize, reference: usize) -> f64 {
-    if n <= 1 || n == reference {
-        return 1.;
-    }
-    let max_idf = |count: usize| ((count as f64 - 0.5) / 1.5).ln_1p();
-    max_idf(reference) / max_idf(n)
 }
 
 impl PackCatalog {
@@ -260,12 +255,15 @@ impl PackCatalog {
                 RealizedConceptSidecar::load_verified_under_root(&policy, root, &path, &index)?;
         }
         let card = PackCard::build(&index, spec.tags, spec.description, mode);
+        let lexical = index.bm25_index();
+        self.corpus.add(&lexical);
         let id = spec.pack_id;
         self.packs.insert(
             id.clone(),
             MountedPack {
                 id,
                 policy,
+                lexical,
                 index,
                 card: WpkPackCard { card, wpk: None },
             },
@@ -273,7 +271,9 @@ impl PackCatalog {
         Ok(())
     }
     pub fn unmount_pack(&mut self, id: &str) -> Option<MountedPack> {
-        self.packs.remove(id)
+        let pack = self.packs.remove(id)?;
+        self.corpus.remove(&pack.lexical);
+        Some(pack)
     }
     pub fn mounted_packs(&self) -> impl Iterator<Item = &MountedPack> {
         self.packs.values()
@@ -369,17 +369,24 @@ impl PackCatalog {
         k: usize,
     ) -> Result<(Vec<PackHit>, EpistemicVoidSignal)> {
         let mut signal = EpistemicVoidSignal::default();
-        let hits = self.search_selected(
+        let mut hits = self.search_selected(
             text,
             None,
             wsig,
             projector,
             allowlist,
             RetrievalMode::Bm25Hybrid,
-            k,
+            k.max(1),
             Default::default(),
             Some(&mut signal),
         )?;
+        if let Some(hit) = hits.first() {
+            let pack = self.require(&hit.id.pack_id)?;
+            if let Some(record) = pack.index.get(&hit.id.pointer_id) {
+                signal = signal.verify_compounds(text, record, &pack.policy)?;
+            }
+        }
+        hits.truncate(k);
         Ok((hits, signal))
     }
 
@@ -549,20 +556,44 @@ impl PackCatalog {
                 })
                 .collect());
         }
-        let reference = packs
-            .iter()
-            .map(|p| p.card().pointer_count)
-            .max()
-            .unwrap_or_default();
         let text_sketch = (mode != RetrievalMode::Bm25Only)
             .then(|| crate::index::query_sketch(text, projected.as_ref()));
         let keys = (mode == RetrievalMode::KeyA2Hybrid).then(|| extract_key_a2(text));
+        // A caller can replace a mounted index's verified sidecar through its
+        // shared reference. Pin all query banks and refresh the corpus view
+        // together if any such replacement has occurred.
+        let bm25 = matches!(mode, RetrievalMode::Bm25Only | RetrievalMode::Bm25Hybrid);
+        let banks: BTreeMap<_, _> = self
+            .mounted_packs()
+            .map(|p| {
+                (
+                    p.id(),
+                    if bm25 {
+                        p.index.bm25_index()
+                    } else {
+                        Arc::clone(&p.lexical)
+                    },
+                )
+            })
+            .collect();
+        let refreshed = self
+            .mounted_packs()
+            .any(|p| !Arc::ptr_eq(&p.lexical, &banks[p.id()]))
+            .then(|| {
+                let mut stats = crate::bm25::CorpusStats::default();
+                for bank in banks.values() {
+                    stats.add(bank);
+                }
+                stats
+            });
+        let corpus = bm25.then(|| refreshed.as_ref().unwrap_or(&self.corpus).query(text));
         let mut all = Vec::new();
         for pack in packs {
+            let bank = &banks[pack.id()];
             let live: Vec<_> = pack.index.live().collect();
             let lexical = match mode {
                 RetrievalMode::Bm25Only | RetrievalMode::Bm25Hybrid => {
-                    pack.index.bm25_index().scores(text, Default::default())?
+                    bank.corpus_scores(text, Default::default(), corpus.as_ref())?
                 }
                 RetrievalMode::DenseOnly => vec![0.; live.len()],
                 RetrievalMode::KeyA2Hybrid => {
@@ -584,15 +615,9 @@ impl PackCatalog {
             } else {
                 (vec![0.; live.len()], vec![false; live.len()], Vec::new())
             };
-            let bm25 = matches!(mode, RetrievalMode::Bm25Only | RetrievalMode::Bm25Hybrid);
-            let scale = if bm25 {
-                idf_scale(pack.card().pointer_count, reference)
-            } else {
-                1.
-            };
             let prior = affinity(pack);
             for (i, r) in live.into_iter().enumerate() {
-                let lexical = lexical[i] * scale;
+                let lexical = lexical[i];
                 let hit = PackHit {
                     id: PackPointerId {
                         pack_id: pack.id.clone(),
@@ -602,7 +627,7 @@ impl PackCatalog {
                     dense_score: dense[i],
                     z_score: prior,
                 };
-                all.push((hit, lexical, matched[i]));
+                all.push((hit, lexical, matched[i], bank, i));
             }
         }
         // Row ordinals after this sort encode the compound ID tie-break, including collisions.
@@ -616,12 +641,16 @@ impl PackCatalog {
             let dense: Vec<_> = all.iter().map(|row| row.0.dense_score).collect();
             let matched: Vec<_> = all.iter().map(|row| row.2).collect();
             let aliases = vec![false; all.len()];
-            let ranked = GateOptions::default().fuse(
+            let ranked = GateOptions::default().fuse_with_coverage(
                 &ids,
                 &bm,
                 &dense,
                 Some((&matched, &aliases)),
                 all.len(),
+                |i| {
+                    (mode == RetrievalMode::Bm25Hybrid)
+                        .then(|| all[i].3.coverage(all[i].4, text, corpus.as_ref()))
+                },
             )?;
             if let Some(dest) = signal {
                 *dest = EpistemicVoidSignal::from_rows(
@@ -630,6 +659,14 @@ impl PackCatalog {
                     &matched,
                     ranked.first().map(|r| r.trace),
                 )?;
+                if let Some(hit) = ranked.first() {
+                    let row = &all[u128::from_be_bytes(hit.hit.pointer_id.0) as usize];
+                    dest.apply_identifier_coverage(row.3.identifier_coverage(
+                        row.4,
+                        text,
+                        corpus.as_ref(),
+                    ));
+                }
             }
             for row in ranked {
                 let i = u128::from_be_bytes(row.hit.pointer_id.0) as usize;
@@ -640,7 +677,7 @@ impl PackCatalog {
                 }
             }
         } else {
-            for (mut h, lexical, matched) in all {
+            for (mut h, lexical, matched, _, _) in all {
                 match mode {
                     RetrievalMode::DenseOnly if matched => h.z_score += f64::from(h.dense_score),
                     RetrievalMode::Bm25Only if lexical > 0. => h.z_score += lexical,

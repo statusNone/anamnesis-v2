@@ -6,6 +6,8 @@ use std::{collections::HashMap, fs};
 struct Mock {
     pages: HashMap<String, (PageMeta, f32)>,
     dimmer: bool,
+    rope_cap: bool,
+    rope_arch: bool,
 }
 fn missing() -> FoveaKvError {
     FoveaKvError {
@@ -17,6 +19,7 @@ impl FoveaBackend for Mock {
     fn capabilities(&self) -> BackendCapabilities {
         BackendCapabilities {
             page_table: true,
+            rope_bokeh: self.rope_cap,
             nope_dimmer: self.dimmer,
             ..Default::default()
         }
@@ -35,7 +38,7 @@ impl FoveaBackend for Mock {
             n_global_attn_layers: 1,
             is_hybrid: true,
             is_nope: true,
-            rope_bokeh_supported: false,
+            rope_bokeh_supported: self.rope_arch,
             kv_bytes_per_token: 16,
             global_attn_mask: [0; 64],
         })
@@ -177,5 +180,19 @@ fn mock_file_retrieval_and_temporal_focus() -> std::result::Result<(), Box<dyn s
         engine.fovea().pages[&fresh.new_page_id].0.mode,
         PageMode::Inactive
     );
+    Ok(())
+}
+
+#[test]
+fn reject_mismatched_rope_capability() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let base = std::env::temp_dir().join(format!("anamnesis-backend-caps-{}", std::process::id()));
+    fs::create_dir(&base)?;
+    let matches = [(true, false), (false, true)].map(|(rope_cap, rope_arch)| {
+        let cfg = EngineConfig::cpu_default(Config::new(""), base.join("warm"));
+        let backend = Mock { rope_cap, rope_arch, ..Default::default() };
+        matches!(AnamnesisV2Engine::with_backend(cfg, backend), Err(Error::InvalidArg(msg)) if msg.contains("rope_bokeh"))
+    });
+    fs::remove_dir_all(base)?;
+    assert_eq!(matches, [true, true]);
     Ok(())
 }

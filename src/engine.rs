@@ -266,6 +266,11 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
         if !caps.page_table || (caps.early_abort && !caps.wsig_tap) {
             return Err(Error::InvalidArg("inconsistent backend capabilities".into()));
         }
+        if caps.rope_bokeh != arch.rope_bokeh_supported {
+            return Err(Error::InvalidArg(
+                "backend rope_bokeh capability disagrees with architecture".into(),
+            ));
+        }
         if cfg.profile_path.is_some() && arch.rope_bokeh_supported != (delta > 0) {
             return Err(Error::InvalidArg(
                 "profile bokeh mode disagrees with model".into(),

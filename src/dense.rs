@@ -434,7 +434,7 @@ impl PointerIndex {
         bank.scores(q).ok()
     }
 }
-impl AnamnesisEngine {
+impl<B: crate::FoveaBackend> AnamnesisEngine<B> {
     pub fn set_sub_anchors(&mut self, bank: Option<SubAnchorSidecar>) {
         self.index.set_sub_anchors(bank);
     }

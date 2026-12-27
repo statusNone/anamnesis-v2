@@ -12,7 +12,7 @@ use crate::hash::{hex_encode, sha256_bytes};
 use crate::index::PointerIndex;
 use crate::pointer::{PointerId, PointerState};
 use crate::posix_io::{path_to_strict_utf8, validate_bare_filename, RootPolicy, ROOT_WARM_CACHE};
-use fovea_kv::FoveaKv;
+use crate::FoveaBackend;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
@@ -280,7 +280,7 @@ impl WarmCacheManager {
     #[allow(clippy::too_many_arguments)]
     pub fn save_hot_page_to_warm(
         &mut self,
-        fovea: &FoveaKv,
+        fovea: &impl FoveaBackend,
         index: &mut PointerIndex,
         pointer_id: PointerId,
         page_id: &str,

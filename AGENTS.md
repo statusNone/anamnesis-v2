@@ -31,6 +31,10 @@ The only Rust dependency is the sibling path crate at `../fovea-kv/rust/fovea-kv
 - Matrix files use little-endian scalars, a trailing IEEE CRC-32 over all preceding bytes, bounded regular-file reads, and atomic writes. For FP32, the Gram residual Frobenius norm must be at most 0.001. For FP16, check the decoded weights against both `0.0015 * sqrt(rows)` Frobenius error and 0.005 maximum entry error. Maps validate both Gram matrices.
 - `EpistemicVoidSignal` combines lexical and dense peaks with the saturation gate’s channel disagreement. Catalog peaks use size-normalized BM25. Pass raw isolated peaks to `from_scores` for the original benchmark formula. Higher void scores indicate weaker evidence. Calibrate the heuristic threshold on the target corpus.
 
+## Pluggable backends in v1.8.0
+
+Keep generic engine paths on the safe `FoveaBackend` trait. Use backend capabilities for temporal focus and test stale, dimmed and offstage paths with the in-memory mock. Keep C adapter ownership at the fovea-kv v2.3.0 FFI boundary. [Backend integration](docs/architecture.md#backend-integration)
+
 ## Verification
 
 Build the sibling native library first. For live CPU tests, set the model variables in the [verification guide](docs/research-controls.md) and optional profiles in the [benchmark guide](docs/benchmarks.md) and use a CPU-only backend. Run from the repository root.

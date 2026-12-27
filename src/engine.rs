@@ -128,10 +128,10 @@ pub struct GazeReinforcement {
     pub access_count: u32,
 }
 
-pub struct AnamnesisV2Engine {
+pub struct AnamnesisV2Engine<B = FoveaKv> {
     research: ResearchOptions,
     anchor_rows: HashMap<PointerId, Vec<[f32; JEPA_DIM]>>,
-    pub(crate) fovea: FoveaKv,
+    pub(crate) fovea: B,
     model_info: ModelInfo,
     n_gpu_layers: i32,
     pub(crate) index: PointerIndex,
@@ -159,9 +159,20 @@ impl AnamnesisV2Engine {
     }
 
     pub fn open_with_research_options(
-        mut cfg: EngineConfig,
+        cfg: EngineConfig,
         research: ResearchOptions,
     ) -> Result<Self> {
+        Self::initialize(cfg, research, |cfg| Ok(FoveaKv::open(cfg)?))
+    }
+}
+
+impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
+    pub fn with_backend(cfg: EngineConfig, backend: B) -> Result<Self> {
+        Self::initialize(cfg, ResearchOptions::default(), |_| Ok(backend))
+    }
+
+    fn initialize(mut cfg: EngineConfig, research: ResearchOptions,
+                  open: impl FnOnce(&FoveaConfig) -> Result<B>) -> Result<Self> {
         research.wsig_capture.validate()?;
         if cfg.n_gpu_layers < 0 {
             return Err(Error::InvalidArg(format!(
@@ -248,9 +259,13 @@ impl AnamnesisV2Engine {
             None
         };
 
-        let fovea = FoveaKv::open(&cfg.fovea_cfg)?;
+        let fovea = open(&cfg.fovea_cfg)?;
         let model_info = fovea.model_info()?;
         let arch = fovea.arch_info()?;
+        let caps = fovea.capabilities();
+        if !caps.page_table || (caps.early_abort && !caps.wsig_tap) {
+            return Err(Error::InvalidArg("inconsistent backend capabilities".into()));
+        }
         if cfg.profile_path.is_some() && arch.rope_bokeh_supported != (delta > 0) {
             return Err(Error::InvalidArg(
                 "profile bokeh mode disagrees with model".into(),
@@ -508,11 +523,11 @@ impl AnamnesisV2Engine {
         project_signature(wsig, self.jepa_projector.as_ref())
     }
 
-    pub fn fovea(&self) -> &FoveaKv {
+    pub fn fovea(&self) -> &B {
         &self.fovea
     }
 
-    pub fn fovea_mut(&mut self) -> &mut FoveaKv {
+    pub fn fovea_mut(&mut self) -> &mut B {
         &mut self.fovea
     }
 
@@ -1079,6 +1094,13 @@ impl AnamnesisV2Engine {
         rope_delta: i32,
         protected: &mut HashSet<PointerId>,
     ) -> Result<RecallOutcome> {
+        self.recall_with_focus(pointer_id, mode, rope_delta, None, protected)
+    }
+
+    pub(crate) fn recall_with_focus(
+        &mut self, pointer_id: PointerId, mode: MountMode, rope_delta: i32,
+        beta: Option<f32>, protected: &mut HashSet<PointerId>,
+    ) -> Result<RecallOutcome> {
         self.step_counter = self.step_counter.saturating_add(1);
         let rec_clone = self
             .index
@@ -1286,7 +1308,12 @@ impl AnamnesisV2Engine {
             _ => None,
         };
 
-        let page_meta = match self.fovea.pool_set_state(&page_id, mode.to_fovea(), rope_delta) {
+        let mount = match beta {
+            Some(value) => self.fovea.focus(&page_id, crate::OpticalFocus::NopeDimmer(value))
+                .and_then(|()| self.fovea.pool_get_page_meta(&page_id)),
+            None => self.fovea.pool_set_state(&page_id, mode.to_fovea(), rope_delta),
+        };
+        let page_meta = match mount {
             Ok(m) => m,
             Err(e) => {
                 if newly_loaded_hot {
@@ -1438,17 +1465,24 @@ impl AnamnesisV2Engine {
             _ => None,
         };
 
+        let caps = self.fovea.capabilities();
+        let compare_focus = if !keep_old_as_bokeh_compare { None }
+            else if caps.rope_bokeh { Some(crate::OpticalFocus::RopeBokeh(self.bokeh_delta as u32)) }
+            else if caps.nope_dimmer { Some(crate::OpticalFocus::NopeDimmer(1.0)) }
+            else { None };
         if let Some(page_id) = existing_hot_pid {
-            if keep_old_as_bokeh_compare && self.arch.rope_bokeh_supported {
-                self.fovea
-                    .pool_set_state(&page_id, fovea_kv::PageMode::Bokeh, self.bokeh_delta)?;
+            if let Some(focus) = compare_focus {
+                if matches!(focus, crate::OpticalFocus::NopeDimmer(_)) {
+                    self.fovea.pool_set_state(&page_id, fovea_kv::PageMode::Inactive, 0)?;
+                }
+                self.fovea.focus(&page_id, focus)?;
                 old_bokeh_page_id = Some(page_id);
-                old_bokeh_delta = Some(self.bokeh_delta);
+                old_bokeh_delta = caps.rope_bokeh.then_some(self.bokeh_delta);
             } else {
-                let _ = self.fovea.pool_evict(&page_id);
+                self.fovea.pool_evict(&page_id)?;
             }
         } else if let Some(warm_info) = self.warm.get(&pointer_id).cloned() {
-            if keep_old_as_bokeh_compare && self.arch.rope_bokeh_supported {
+            if let Some(focus) = compare_focus {
                 let verified_file = self.warm.verify_and_open_ckvp(
                     &warm_info.ckvp_filename,
                     &warm_info.ckvp_sha256,
@@ -1460,10 +1494,10 @@ impl AnamnesisV2Engine {
                 let _ = self.fovea.pool_load_ckvp(&old_pid, &fd_path)?;
                 drop(verified_file);
                 self.fovea
-                    .pool_set_state(&old_pid, fovea_kv::PageMode::Bokeh, self.bokeh_delta)?;
+                    .focus(&old_pid, focus)?;
                 let _ = self.warm.remove_warm(&pointer_id, &self.policy)?;
                 old_bokeh_page_id = Some(old_pid);
-                old_bokeh_delta = Some(self.bokeh_delta);
+                old_bokeh_delta = caps.rope_bokeh.then_some(self.bokeh_delta);
             } else {
                 let _ = self.warm.remove_warm(&pointer_id, &self.policy)?;
             }

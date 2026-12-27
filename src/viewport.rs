@@ -573,7 +573,7 @@ impl PointerIndex {
     }
 }
 
-impl AnamnesisEngine {
+impl<B: crate::FoveaBackend> AnamnesisEngine<B> {
     pub fn materialize_viewport(
         &self,
         id: PointerId,

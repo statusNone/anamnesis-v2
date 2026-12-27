@@ -13,7 +13,7 @@ use crate::pointer::{
 };
 use crate::posix_io::{validate_bare_filename, RootPolicy, ROOT_CLIPPINGS};
 use crate::tiers::WarmCacheManager;
-use fovea_kv::FoveaKv;
+use crate::FoveaBackend;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -178,7 +178,7 @@ fn is_source_corruption_error(err: &Error) -> bool {
 /// and removing any Warm Disk CKVP file strictly inside `ROOT_WARM_CACHE`.
 /// Checks warm `unlinkat` errors and preserves warm tracking if removal fails.
 pub fn tombstone_pointer(
-    fovea: &mut FoveaKv,
+    fovea: &mut impl FoveaBackend,
     index: &mut PointerIndex,
     warm: &mut WarmCacheManager,
     policy: &RootPolicy,
@@ -409,7 +409,7 @@ pub fn prune_unreferenced_clippings(
 /// shared-transient refcount checks, refcount-safe clipping cleanup, and trial-expiry reaping.
 #[allow(clippy::too_many_arguments)]
 pub fn gc_sweep(
-    fovea: &mut FoveaKv,
+    fovea: &mut impl FoveaBackend,
     index: &mut PointerIndex,
     warm: &mut WarmCacheManager,
     policy: &RootPolicy,

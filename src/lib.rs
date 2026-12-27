@@ -32,7 +32,10 @@ pub use dense::{maxsim_scores, RealizedAlias, RealizedConceptSidecar, SubAnchorS
 pub use engine::{
     AnamnesisV2Engine, EngineConfig, GazeReinforcement, RecallOutcome, RefreshResult, WakeupTier,
 };
-pub type AnamnesisEngine = AnamnesisV2Engine;
+pub type AnamnesisEngine<B = LlamaFoveaBackend> = AnamnesisV2Engine<B>;
+
+pub mod backend;
+pub use backend::{FoveaBackend, BackendCapabilities, OpticalFocus, CBackendAdapter, LlamaFoveaBackend};
 pub use error::{Error, Result};
 pub use gc::{
     gc_sweep, promote_to_pinned_clipping, prune_unreferenced_clippings, tombstone_pointer,

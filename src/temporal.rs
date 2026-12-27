@@ -86,7 +86,7 @@ impl TemporalLineage {
     }
 }
 
-impl AnamnesisEngine {
+impl<B: crate::FoveaBackend> AnamnesisEngine<B> {
     pub fn register_revision(&mut self, id: PointerId, revision: Revision) -> Result<()> {
         if self.index.get(&id).is_none() {
             return Err(Error::NotFound(id.to_hex()));
@@ -97,7 +97,7 @@ impl AnamnesisEngine {
     pub fn resolve_supersession(&self, hit_ids: &[PointerId]) -> SupersessionPlan {
         self.index
             .lineage
-            .resolve(&self.index, hit_ids, self.arch_info().rope_bokeh_supported)
+            .resolve(&self.index, hit_ids, self.arch_info().rope_bokeh_supported || self.fovea.capabilities().nope_dimmer)
     }
 
     pub fn recall_with_supersession(
@@ -126,12 +126,12 @@ impl AnamnesisEngine {
             mounted.push(self.recall_protected(id, MountMode::Sharp, 0, &mut protected)?);
         }
         for &id in &plan.bokeh {
-            mounted.push(self.recall_protected(
-                id,
-                MountMode::Bokeh,
-                self.bokeh_delta(),
-                &mut protected,
-            )?);
+            let outcome = if self.arch_info().rope_bokeh_supported {
+                self.recall_protected(id, MountMode::Bokeh, self.bokeh_delta(), &mut protected)?
+            } else {
+                self.recall_with_focus(id, MountMode::Sharp, 0, Some(1.0), &mut protected)?
+            };
+            mounted.push(outcome);
         }
         Ok((plan, mounted))
     }

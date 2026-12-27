@@ -3,15 +3,17 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/statusNone/anamnesis-v2/blob/main/Cargo.toml"><img src="https://img.shields.io/badge/release-v1.7.0-F59E0B?style=flat-square&labelColor=0F172A" alt="Release v1.7.0"></a>
+  <a href="https://github.com/statusNone/anamnesis-v2/blob/main/Cargo.toml"><img src="https://img.shields.io/badge/release-v1.8.0-F59E0B?style=flat-square&labelColor=0F172A" alt="Release v1.8.0"></a>
   <img src="https://img.shields.io/badge/rust-0%20crates.io%20deps-34D399?style=flat-square&labelColor=0F172A" alt="Pure Rust, 0 crates.io dependencies">
-  <a href="https://github.com/statusNone/fovea-kv"><img src="https://img.shields.io/badge/driver-fovea--kv%20v2.2.0-38BDF8?style=flat-square&labelColor=0F172A" alt="Requires fovea-kv v2.2.0"></a>
+  <a href="https://github.com/statusNone/fovea-kv"><img src="https://img.shields.io/badge/driver-fovea--kv%20v2.3.0-38BDF8?style=flat-square&labelColor=0F172A" alt="Requires fovea-kv v2.3.0"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748B?style=flat-square&labelColor=0F172A" alt="MIT License"></a>
 </p>
 
 # Anamnesis v2
 
 Give a running language model memory it can read directly through attention. Anamnesis finds a pointer, checks that the source is current, and mounts its verified passage. Retrieved prose uses **zero Band-2 prompt tokens**.
+
+Version 1.8.0 accepts an owned `FoveaBackend` through `AnamnesisV2Engine::with_backend`. Stock llama.cpp remains the default. A backend with native NoPE dimming can keep an older revision visible at beta 1 while mounting fresh evidence at beta 0. [Backend integration](docs/architecture.md#backend-integration)
 
 ## Two-minute CPU demo
 
@@ -29,7 +31,7 @@ Watch the same question go from `UNKNOWN` to an exact deployment code, then to i
 
 ## Four layers
 
-1. **Foveated attention.** With fovea-kv v2.2.0, SHARP places current evidence at Δ=0 and BOKEH moves history to a calibrated +Δ*. Gaze measures attention to each page. Supported hybrids can restore warm pages from `CKVP0002` without training.
+1. **Foveated attention.** With fovea-kv v2.3.0, SHARP places current evidence at Δ=0 and BOKEH moves history to a calibrated +Δ*. Gaze measures attention to each page. Supported hybrids can restore warm pages from `CKVP0002` without training.
 2. **Pointer memory.** `ANMP0002` and `ANMB0001` keep source spans and postings. Pointers averaged ~1.5 kB/chunk, about 24,000–29,800× smaller than FP16 KV. Local coherency checks took <50 µs. Dynamic viewports cross chunk boundaries. Supersession keeps the latest revision SHARP and moves history to BOKEH or offstage.
 3. **Multi-world search.** In v1.7.0, `PackCatalog` normalizes BM25 by pack size. A 256-D `W_PK` basis projects PackCards to 256 B INT8 or 512 B FP16 centroids. A 128 KiB orthogonal map aligns two model spaces. [Architecture and formats](docs/architecture.md)
 4. **Epistemic void.** SatGate scores evidence for presence and absence in one search, using lexical and dense peaks and channel disagreement. It requires zero training. [Research controls](docs/research-controls.md)

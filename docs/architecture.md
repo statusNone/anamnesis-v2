@@ -34,7 +34,7 @@ let engine = AnamnesisV2Engine::open(cfg)?;
 
 ## Calibration and revision-aware recall
 
-Use the Rust binding and native library from `fovea-kv` v2.2.0. `EngineConfig::cpu_default` still starts with zero offloaded layers and no profile. Existing exhaustive Rust struct literals need two more fields, `profile_path: None` and `profile_strict_hash: true`. The `ANMP0002` v4 and `ANMB0001` layouts, dynamic viewports and `SearchHit` are unchanged.
+Use the Rust binding and native library from `fovea-kv` v2.3.0. `EngineConfig::cpu_default` still starts with zero offloaded layers and no profile. Existing exhaustive Rust struct literals need two more fields, `profile_path: None` and `profile_strict_hash: true`. The `ANMP0002` v4 and `ANMB0001` layouts, dynamic viewports and `SearchHit` are unchanged.
 
 ```rust
 use anamnesis_v2::{AnamnesisEngine, EngineConfig, Revision, fovea_kv::Config};
@@ -219,3 +219,30 @@ For precomputed signatures, pass `&[(&str, Option<&[f32]>)]` to `engine.search_h
   - Enforces hard visited-set deduplication, `max_hops` circuit breakers (`<= 16`), and non-finite `band1_gaze` sanitization (`NaN`/`Inf` safe).
   - Under `PaginatePolicy::Off`, `paginate_step` always returns `PaginateDecision::Stop(StopReason::Disabled)`.
   - Under `PaginatePolicy::Auto { max_hops, cold_gaze_threshold, prefer_adjacent_on_seam }`, standalone callers can wake and mount the next unvisited adjacent chunk or ranked hit directly from Cold Tier-2 into Band-1 KV.
+
+## Backend integration
+
+Anamnesis v1.8.0 parameterizes the engine over `FoveaBackend`. Its default
+type is the RAII `LlamaFoveaBackend` driver. Use `with_backend(config, backend)`
+for a safe Rust implementation. A C11 plugin can construct a `CBackendAdapter`
+with the unsafe `with_backend` binding to fovea-kv v2.3.0. The constructor's
+caller is responsible for callback lifetimes and ownership. Pointer indexing,
+SatGate, source verification and tier accounting use the same engine methods
+for both constructors.
+
+Temporal supersession selects the calibrated rotary offset when available.
+Otherwise it uses native `OpticalFocus::NopeDimmer(1.0)` for history when
+supported, and offstage placement elsewhere. The existing plan's `bokeh`
+list identifies optically defocused revisions. A fresh page mounts SHARP.
+After a file edit, `refresh_if_stale(id, true)` can retain an already encoded
+old image for comparison while verifying and encoding the replacement slice.
+
+For the [CPU integration test](../tests/backend_live.rs), build the sibling
+fovea-kv project with `BUILD_TESTING=ON`. Point `FOVEA_KV_LIB_DIR` at its build
+directory and include that directory in the runtime library search path. Set
+`FOVEA_DORY_LIB` and `FOVEA_DORY_GGUF` to the CPU library and model, then run
+`CUDA_VISIBLE_DEVICES="" cargo test --offline --test backend_live -- --nocapture`.
+
+With a Dory 2.0 4B Q6_K CPU model, the file test returned `Unknown` closed-book,
+`Wave` after retrieval and `Steel` after the source edit. The Dir-FD check
+classified the edited span as stale in 45.1 microseconds in that run.

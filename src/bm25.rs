@@ -269,6 +269,16 @@ impl Bm25Index {
             {
                 continue;
             }
+            // A leading query instruction is not evidence about the document.
+            if matches!(word.as_str(),
+                "find" | "show" | "list" | "explain" | "describe" | "tell" | "check"
+                | "give" | "compare" | "summarize" | "identify" | "locate" | "return"
+                | "print" | "report" | "verify" | "lookup" | "search" | "read" | "get"
+                | "fetch" | "display" | "open" | "view" | "inspect" | "audit")
+                && matches!(text[..offset].trim_end().chars().next_back(), None | Some('.' | '?' | '!'))
+            {
+                continue;
+            }
             let hash = hash_term_64(&word);
             let df = corpus.map_or_else(|| self.df(hash), |c| c.df(hash));
             let digits = word.bytes().filter(u8::is_ascii_digit).count();

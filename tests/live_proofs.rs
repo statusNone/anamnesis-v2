@@ -2489,3 +2489,52 @@ fn integration_dense_compound_recall() -> Result<(), Box<dyn std::error::Error>>
     assert_eq!(count_open_nvidia_fds(), 0);
     Ok(())
 }
+
+#[test]
+fn integration_content_revert_survives_pool_pressure() -> Result<(), Box<dyn std::error::Error>> {
+    if !model_06b().is_file() {
+        return Ok(());
+    }
+    let tmp = TmpGuard::new("content_revert");
+    let mut cfg = EngineConfig::cpu_default(make_fovea_06b_cfg(), tmp.path().join("warm"));
+    cfg.fovea_cfg.n_ctx = 4096;
+    cfg.fovea_cfg.band1_max_slots = 3;
+    cfg.tier_policy = TierPolicy::pointer_first_direct();
+    cfg.allowed_roots.push(tmp.path().to_path_buf());
+    let mut engine = AnamnesisV2Engine::open(cfg)?;
+    let path = tmp.path().join("color");
+    fs::write(&path, "red")?;
+    let first =
+        engine.ingest_local_file_rel(ROOT_WORKSPACE, "color", None, BirthRole::External, true)?;
+    engine.recall_and_mount(first, MountMode::Sharp, 0)?;
+    fs::write(&path, "blue")?;
+    let second = engine
+        .refresh_if_stale(first, true)?
+        .ok_or("expected edit")?;
+    assert_eq!(second.old_bokeh_delta, Some(engine.bokeh_delta()));
+    fs::write(&path, "red")?;
+    let restored = engine
+        .refresh_if_stale(second.new_pointer_id, true)?
+        .ok_or("expected revert")?;
+    assert_eq!(restored.new_pointer_id, first);
+    engine.demote_to_cold(second.new_pointer_id)?;
+    for name in ["one", "two", "three"] {
+        fs::write(tmp.path().join(name), name)?;
+        engine.ingest_local_file_rel(ROOT_WORKSPACE, name, None, BirthRole::External, true)?;
+    }
+    assert!(matches!(
+        engine.index().get(&first).map(|r| &r.state),
+        Some(PointerState::HotKv {
+            mode: MountMode::Sharp,
+            ..
+        })
+    ));
+    assert_eq!(
+        engine
+            .fovea()
+            .pool_get_page_meta(&restored.new_page_id)?
+            .mode,
+        PageMode::Sharp
+    );
+    Ok(())
+}

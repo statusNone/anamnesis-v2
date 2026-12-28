@@ -178,5 +178,19 @@ fn dory_file_recall_and_supersession() -> Result<(), Box<dyn std::error::Error>>
     let updated = answer(&mut engine, false)?;
     println!("open_nvidia_fds=0 closed={closed} sharp={sharp} updated={updated} stale_us={} excerpt_tokens=0",stale.elapsed_us());
     assert_eq!(updated, "Steel");
+    fs::write(
+        &path,
+        "Entry: The hull plating of vessel Kestrel-7 is Wave.\n",
+    )?;
+    let reverted = engine
+        .refresh_if_stale(refreshed.new_pointer_id, true)?
+        .ok_or("expected reverted source")?;
+    assert_eq!(reverted.new_pointer_id, id);
+    assert_eq!(reverted.new_page_id, hot.page_id);
+    assert_eq!(reverted.old_bokeh_delta, None);
+    assert_eq!(
+        engine.fovea().pool_get_page_meta(&hot.page_id)?.mode,
+        fovea_kv::PageMode::Sharp
+    );
     Ok(())
 }

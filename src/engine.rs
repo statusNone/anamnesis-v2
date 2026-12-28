@@ -875,6 +875,7 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
         }
 
         let pointer_id = PointerId::derive(&source, birth_role);
+        self.release_stale_page(pointer_id)?;
         let text_view = String::from_utf8_lossy(&resolved.bytes);
         let key_a2 = extract_key_a2(&text_view);
         let mut jepa_512 = text_to_jepa512_sketch(&text_view);
@@ -1440,7 +1441,6 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
         }
 
         let mut old_bokeh_page_id: Option<String> = None;
-        let mut old_bokeh_delta: Option<i32> = None;
         let default_old_pid = pointer_id.to_page_id();
         let existing_hot_pid = match &old_rec.state {
             PointerState::HotKv { page_id, .. }
@@ -1457,6 +1457,10 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
             else if self.bokeh_delta > 0 && self.fovea.arch_info()?.rope_bokeh_supported { Some(crate::OpticalFocus::RopeBokeh(self.bokeh_delta as u32)) }
             else if caps.nope_dimmer { Some(crate::OpticalFocus::NopeDimmer(1.0)) }
             else { None };
+        let old_bokeh_delta = match compare_focus {
+            Some(crate::OpticalFocus::RopeBokeh(delta)) => Some(delta as i32),
+            _ => None,
+        };
         if let Some(page_id) = existing_hot_pid {
             self.stale_pages.insert(pointer_id, page_id.clone());
             if let Some(focus) = compare_focus {
@@ -1465,7 +1469,6 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
                 }
                 self.fovea.focus(&page_id, focus)?;
                 old_bokeh_page_id = Some(page_id);
-                old_bokeh_delta = caps.rope_bokeh.then_some(self.bokeh_delta);
             } else {
                 self.release_stale_page(pointer_id)?;
             }
@@ -1486,7 +1489,6 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
                     .focus(&old_pid, focus)?;
                 let _ = self.warm.remove_warm(&pointer_id, &self.policy)?;
                 old_bokeh_page_id = Some(old_pid);
-                old_bokeh_delta = caps.rope_bokeh.then_some(self.bokeh_delta);
             } else {
                 let _ = self.warm.remove_warm(&pointer_id, &self.policy)?;
             }

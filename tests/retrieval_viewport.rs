@@ -1071,9 +1071,15 @@ fn text_sketch_cosine_survives_second_pack_without_wsig() -> Result<()> {
 #[test]
 fn void_penalty_counts_each_verified_identifier_once() -> Result<()> {
     let mut f = Fixture::new("joint-coverage");
-    f.add("a", "Alice quartz Q2-report v2-alpha 2024-summary");
+    f.add("a", "Alice quartz Q2-report v2-alpha 2024-summary SLIP-48219 deployment code limestone formation");
     for (query, penalty) in [
         ("Alice Q2-report v2-alpha 2024-summary", 0.),
+        ("Show SLIP-48219", 0.),
+        ("Find the deployment code", 0.),
+        ("List Alice Q2-report", 0.),
+        ("Explain limestone formation", 0.),
+        ("Show SLIP-48219. Explain limestone formation", 0.),
+        ("SLIP-99999", 2.),
         ("Alice Q2-paper v2-other 2024-detail", 1.5),
         ("Joseph Q2-paper v2-other 2024-detail", 2.),
         ("ammonite fossils pterodactyl", 2.),

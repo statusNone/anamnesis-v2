@@ -62,6 +62,12 @@ impl FoveaBackend for Mock {
         Ok(text.bytes().map(i32::from).collect())
     }
     fn pool_encode_page(&mut self, id: &str, text: &str) -> ResultModel<PageMeta> {
+        if self.pages.contains_key(id) {
+            return Err(FoveaKvError {
+                status: Status::InvalidArg,
+                message: "duplicate page id".into(),
+            });
+        }
         let meta = PageMeta {
             n_tokens: text.len() as u32,
             seq_id: 1,
@@ -182,6 +188,8 @@ fn mock_file_retrieval_and_temporal_focus() -> std::result::Result<(), Box<dyn s
     let mut engine = AnamnesisV2Engine::with_backend(
         cfg,
         Mock {
+            rope_cap: true,
+            rope_arch: true,
             dimmer: true,
             ..Default::default()
         },
@@ -214,7 +222,10 @@ fn mock_file_retrieval_and_temporal_focus() -> std::result::Result<(), Box<dyn s
         check_coherency(engine.index().get(&id).unwrap(), engine.policy(), true)?,
         CoherencyStatus::Stale { .. }
     ));
+    // The live model switched to dimming while the backend still advertises RoPE.
+    engine.fovea_mut().rope_arch = false;
     let fresh = engine.refresh_if_stale(id, true)?.unwrap();
+    assert_eq!(fresh.old_bokeh_delta, None);
     assert_eq!(engine.fovea().pages[&old.page_id].1, 1.0);
     assert_eq!(engine.fovea().pages[&fresh.new_page_id].1, 0.0);
     assert!(engine.recall_and_mount(id, MountMode::Sharp, 0).is_err());
@@ -252,6 +263,17 @@ fn mock_file_retrieval_and_temporal_focus() -> std::result::Result<(), Box<dyn s
     assert_eq!(
         engine.fovea().pages[&fresh.new_page_id].0.mode,
         PageMode::Inactive
+    );
+    engine.fovea_mut().dimmer = true;
+    fs::write(base.join("color"), "marina color blue")?;
+    assert!(engine.fovea().pages.contains_key(&old.page_id));
+    let reverted = engine
+        .refresh_if_stale(previous, true)?
+        .ok_or("expected revert")?;
+    assert_eq!(reverted.new_pointer_id, id);
+    assert_eq!(
+        engine.fovea().pool_get_page_meta(&old.page_id)?.mode,
+        PageMode::Sharp
     );
     Ok(())
 }

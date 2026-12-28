@@ -1172,3 +1172,76 @@ fn unseen_identifiers_separate_forty_synthetic_pairs() -> Result<()> {
     assert!(negatives.iter().all(|n| positives.iter().all(|p| n > p)));
     Ok(())
 }
+
+#[test]
+fn policy_similarity_mmr_and_optical_capabilities() {
+    let mut f = Fixture::new("policy");
+    let texts = [
+        "service hull plating mission status registry inspection officer bronze",
+        "service hull plating mission status registry inspection officer copper",
+        "service hull inspection radar",
+        "pear tree orchard",
+    ];
+    let ids: Vec<_> = texts
+        .iter()
+        .enumerate()
+        .map(|(i, t)| f.add(&i.to_string(), t))
+        .collect();
+    for id in &ids {
+        let rec = f.index.get_mut(id).unwrap();
+        rec.jepa_source_tag = JepaSourceTag::WsigProjected512;
+        rec.jepa_512[0] = f32_to_f16(1.);
+        rec.jepa_512[1..].fill(0);
+    }
+    let rows: Vec<_> = ids
+        .iter()
+        .zip(texts)
+        .zip([1., 0.9, 0.7, 0.69])
+        .map(|((id, t), score)| MountCandidate::new(f.index.get(id).unwrap(), score, t))
+        .collect();
+    let mut cfg = MountPolicyConfig::default();
+    cfg.mmr_lambda = 0.1;
+    cfg.near_dup_jaccard_threshold = 0.9;
+    for (focus, action) in [
+        (None, MountAction::Offstage),
+        (
+            Some(OpticalFocus::NopeDimmer(1.)),
+            MountAction::DemotedNopeDimmer,
+        ),
+        (
+            Some(OpticalFocus::RopeBokeh(512)),
+            MountAction::DemotedBokeh,
+        ),
+    ] {
+        let p = plan_mounts(&rows, cfg, focus, 4).unwrap();
+        assert_eq!(p.decisions[1].action, action);
+        assert!(p.decisions[1].lexical_jaccard < cfg.near_dup_jaccard_threshold);
+        assert_eq!(p.decisions[1].vector_cos, Some(1.));
+        assert_eq!(p.decisions[2].action, MountAction::MountedSharp);
+    }
+    cfg.near_dup_action = NearDupAction::SwapMmr;
+    let p = plan_mounts(&rows, cfg, None, 2).unwrap();
+    assert_eq!(p.decisions[1].action, MountAction::SwappedForDiversity);
+    assert_eq!(p.decisions[3].action, MountAction::MountedSharp);
+    cfg.near_dup_action = NearDupAction::OpticalDiff;
+    let p = plan_mounts(&rows, cfg, None, 2).unwrap();
+    assert_eq!(p.decisions[1].action, MountAction::MountedOpticalDiff);
+    assert_eq!(p.decisions[0].optical_focus, None);
+    let axes = [[f32_to_f16(1.),0],[0,f32_to_f16(1.)]];
+    let projected = (0..2).map(|i| MountCandidate::new(f.index.get(&ids[i]).unwrap(),1.,texts[i])
+        .with_wpk("chart",&axes[i]).unwrap()).collect::<Vec<_>>();
+    let p = plan_mounts(&projected,cfg,None,2).unwrap();
+    assert_eq!(p.decisions[1].vector_cos,Some(0.));
+    assert_eq!(p.decisions[1].action,MountAction::MountedSharp);
+    let mut times = Vec::new();
+    for _ in 0..201 {
+        let now = std::time::Instant::now();
+        std::hint::black_box(plan_mounts(&rows, cfg, None, 2).unwrap());
+        times.push(now.elapsed().as_nanos());
+    }
+    times.sort_unstable();
+    println!("Prepared scheduler median {} ns", times[100]);
+    if !cfg!(debug_assertions) {
+        assert!(times[100] < 50_000);
+    }
+}

@@ -95,6 +95,10 @@ impl EpistemicVoidSignal {
         Ok(self)
     }
 
+    pub fn is_void(&self, threshold: f32) -> bool {
+        self.is_likely_void(threshold)
+    }
+
     pub fn is_likely_void(&self, threshold: f32) -> bool {
         threshold.is_finite() && self.void_score >= threshold
     }
@@ -120,4 +124,12 @@ impl EpistemicVoidSignal {
             trace.is_some_and(|t| t.channels_disagree),
         )
     }
+}
+
+#[derive(Debug, Clone, Default)]
+pub enum VoidGatePolicy {
+    #[default]
+    Off,
+    Advisory { threshold:f32 },
+    AbstainOnVoid { threshold:f32, abstain_text:String },
 }

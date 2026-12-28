@@ -24,6 +24,16 @@ pub struct SupersessionPlan {
 }
 
 impl TemporalLineage {
+    /// Walk explicit revision edges to establish provenance independent of ranking.
+    pub(crate) fn supersedes(&self, updated: PointerId, earlier: PointerId) -> bool {
+        let mut parent = self.revisions.get(&updated).and_then(|r| r.supersedes);
+        while let Some(id) = parent {
+            if id == earlier { return true; }
+            parent = self.revisions.get(&id).and_then(|r| r.supersedes);
+        }
+        false
+    }
+
     /// Append only at a tip. No missing parents, rewrites, forks or cycles.
     pub fn append(&mut self, id: PointerId, revision: Revision) -> Result<()> {
         if revision.lineage_id.trim().is_empty()

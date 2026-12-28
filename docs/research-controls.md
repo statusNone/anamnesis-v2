@@ -88,3 +88,11 @@ Query-aware searches use `GateOptions::default()` or
 `SaturationGateConfig::query_aware()`, with a blind BM25 weight of zero.
 For archived score rows, `SaturationGateConfig::default()` retains the
 legacy weight of 0.15. Both fusion paths honor explicitly configured weights.
+
+## Optical mount policy
+
+Pass relevance-ranked search hits to `plan_and_mount` to replace the current Band-1 selection. The default policy mounts at most two foreground pages. Near duplicates move to calibrated RoPE bokeh, a supported NoPE dimmer, or offstage. `SwapMmr` considers the deeper ranked pool, balancing normalized relevance against the strongest overlap with the selected pages. `MountPlan::decisions` records the comparison pointer, Jaccard score, compatible projected cosine, action, focus and reason for each hit.
+
+Use `RecallMountOptions` and `plan_and_mount_with_void` to retrieve by query. The search depth sets the candidate budget, including the verified spans checked for compound identifiers. `VoidGatePolicy::Off` is the default. With an advisory threshold, inspect `void_signal` and `threshold_crossed`. With an abstention threshold, `generate_with_mount_policy` returns the configured text and an empty generation result before calling the decoder. Supply the retrieval query separately from the chat-formatted generation prompt. Calibrate the threshold on grounded and missing queries from the target corpus.
+
+Select `OpticalDiff` to mount one comparison page per twin pair. Registered revision lineage or an explicit earlier and updated pair in `revision_pairs` establishes the source order. Unordered twins get neutral provenance. For a known pair, `mount_optical_diff` accepts the earlier pointer first and the updated pointer second. `mount_diff_sandwich` also mounts the full updated page. Source spans are verified before diffing. `fell_back_to_summary` indicates bounded opening excerpts and unavailable edit counts.

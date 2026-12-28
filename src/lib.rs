@@ -90,7 +90,12 @@ pub use viewport::{
 mod void;
 pub mod wpk;
 pub use packs::{PackSearchOptions, WpkPackCard};
-pub use void::{EpistemicVoidSignal, DEFAULT_HEURISTIC_VOID_THRESHOLD};
+pub use void::{EpistemicVoidSignal, VoidGatePolicy, DEFAULT_HEURISTIC_VOID_THRESHOLD};
 pub use wpk::{
     cosine_f16, cosine_i8, ProcrustesMap, WeightFormat, WpkBasis, WpkCentroid, WpkQuantI8,
 };
+
+pub mod mount_policy;
+pub mod optical_diff;
+pub use mount_policy::*;
+pub use optical_diff::{optical_diff, DiffConfig, OpticalDiff};

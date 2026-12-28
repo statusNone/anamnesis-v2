@@ -149,6 +149,7 @@ pub struct AnamnesisV2Engine<B = FoveaKv> {
     band1_pool_cap: u32,
     pub(crate) band1_max_slots: u32,
     stale_pages: HashMap<PointerId, String>,
+    pub(crate) diff_pages: Vec<String>,
     tier0_hits: u64,
     tier1_loads: u64,
     tier2_wakeups: u64,
@@ -342,6 +343,7 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
             band1_pool_cap: cfg.fovea_cfg.band1_pool_cap,
             band1_max_slots: cfg.fovea_cfg.band1_max_slots,
             stale_pages: HashMap::new(),
+            diff_pages: Vec::new(),
             tier0_hits: 0,
             tier1_loads: 0,
             tier2_wakeups: 0,
@@ -1068,11 +1070,20 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
             total_reclaimed = total_reclaimed.saturating_add(self.demote_to_cold(id)?);
         }
         self.fovea.pool_clear()?;
+        self.diff_pages.clear();
         let (_cnt, orphan_bytes) = self.warm.prune_orphaned_files(&self.index, &self.policy)?;
         Ok(total_reclaimed.saturating_add(orphan_bytes))
     }
 
     pub fn unmount_all_hot(&mut self) -> Result<()> {
+        while let Some(page) = self.diff_pages.last() {
+            match self.fovea.pool_evict(page) {
+                Ok(()) => (),
+                Err(e) if e.status == fovea_kv::Status::NotFound => (),
+                Err(e) => return Err(e.into()),
+            }
+            self.diff_pages.pop();
+        }
         for id in self.stale_pages.keys().copied().collect::<Vec<_>>() {
             if let Some(page) = self.stale_pages.get(&id) {
                 match self.fovea.pool_set_state(page, fovea_kv::PageMode::Inactive, 0) {
@@ -1771,7 +1782,7 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
         })
     }
 
-    fn ensure_hot_capacity(
+    pub(crate) fn ensure_hot_capacity(
         &mut self,
         needed_tokens: u32,
         protected: &HashSet<PointerId>,

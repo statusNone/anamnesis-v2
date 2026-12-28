@@ -2538,3 +2538,127 @@ fn integration_content_revert_survives_pool_pressure() -> Result<(), Box<dyn std
     );
     Ok(())
 }
+
+#[test]
+fn live_optical_policy_and_void_gate() -> Result<(), Box<dyn std::error::Error>> {
+    use anamnesis_v2::{MountAction, NearDupAction, RecallMountOptions, VoidGatePolicy};
+    if !model_06b().is_file() {
+        return Ok(());
+    }
+    let tmp = TmpGuard::new("optical_policy");
+    let mut cfg = EngineConfig::cpu_default(make_fovea_06b_cfg(), tmp.path().join("warm"));
+    cfg.logical_roots
+        .push((ROOT_WORKSPACE.into(), tmp.path().into()));
+    let mut eng = AnamnesisV2Engine::open(cfg)?;
+    assert_eq!(eng.model_info().open_nvidia_fds, 0);
+    eng.set_sinks_text("<|im_start|>system\nRead the reference and answer the question with the value only.<|im_end|>\n<|im_start|>user\nReference documents follow.\n")?;
+    let mut add = |name: &str, text: String| -> Result<PointerId, Box<dyn std::error::Error>> {
+        fs::write(tmp.path().join(name), text)?;
+        Ok(eng.ingest_local_file_rel(ROOT_WORKSPACE, name, None, BirthRole::External, false)?)
+    };
+    let manual = "The harbor registry records commissioned vessels and specifies hull plating for each ship.\nInspection records are signed by the duty officer after the annual review.\nThe hull plating of vessel Kestrel-7 is Steel.";
+    let old = add("earlier manual", manual.into())?;
+    let new = add("updated manual", manual.replace("Steel", "Copper"))?;
+    let other = add(
+        "orchard report",
+        "Pear trees need winter chilling for reliable fruit production.".into(),
+    )?;
+    let mut opts = RecallMountOptions::default();
+    let query = "What is the updated hull plating of vessel Kestrel-7?";
+    let prompt = |q: &str| {
+        format!("\nQuestion: {q} Give the material only.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")
+    };
+    let mut gen = GenConfig::default();
+    gen.max_tokens = eng.fovea().tokenize(" Copper", false)?.len() as u32 + 5;
+    let hit = |id| anamnesis_v2::SearchHit {
+        pointer_id: id,
+        hybrid_score: 1.,
+        semantic_score: 0.,
+        key_a2_score: 1.,
+        dense_space_matched: false,
+    };
+    let twins = eng.plan_and_mount(&[hit(new), hit(old)], opts.policy)?;
+    assert_eq!(twins.decisions[0].action, MountAction::MountedSharp);
+    assert_eq!(twins.decisions[1].action, MountAction::DemotedBokeh);
+    let distinct = eng.plan_and_mount(&[hit(new), hit(other)], opts.policy)?;
+    assert!(distinct
+        .decisions
+        .iter()
+        .all(|d| d.action == MountAction::MountedSharp));
+    opts.policy.near_dup_action = NearDupAction::OpticalDiff;
+    opts.revision_pairs.push((old, new));
+    let result = eng.generate_with_mount_policy(query, &prompt(query), 2, &opts, &gen)?;
+    assert_eq!(result.plan.diffs.len(), 1);
+    let emitted = result.generation.as_ref().unwrap().token_ids.len();
+    let prompt_tokens = eng.fovea().tokenize(&prompt(query), false)?.len();
+    assert_eq!(
+        eng.fovea().pool_stats()?.band2_tokens as usize,
+        prompt_tokens + emitted
+    );
+    println!("Band 2 excerpt tokens 0, prompt tokens {prompt_tokens}, generated tokens {emitted}");
+    assert_eq!(
+        result
+            .plan
+            .decisions
+            .iter()
+            .filter(|d| d.optical_focus.is_some())
+            .count(),
+        1
+    );
+    assert!(
+        result
+            .text
+            .trim()
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case("Copper"),
+        "{:?}",
+        result.text
+    );
+    println!(
+        "Twin focus {:?}, distinct {:?}, diff answer {:?}, diff rows {:?}",
+        twins.decisions[1].optical_focus,
+        distinct
+            .decisions
+            .iter()
+            .map(|d| d.action)
+            .collect::<Vec<_>>(),
+        result.text,
+        result.plan.diffs[0].text
+    );
+    eng.fovea_mut().stream_reset()?;
+    for i in 0..10 {
+        let path = format!("registry-{i}");
+        let material = if i == 3 { "Bronze" } else { "Iron" };
+        fs::write(tmp.path().join(&path),format!("Harbor registry inspection record. All ferry inspections follow the standard annual review by the port engineering office. Hull plating for ferry RAVEN-{i} is {material}. The signed registry entry supersedes all preliminary reports."))?;
+        eng.ingest_local_file_rel(ROOT_WORKSPACE, &path, None, BirthRole::External, false)?;
+    }
+    opts.policy.near_dup_action = NearDupAction::DemoteOptical;
+    opts.policy.max_sharp_slots = 1;
+    opts.void_gate = VoidGatePolicy::AbstainOnVoid {
+        threshold: 0.,
+        abstain_text: "Insufficient evidence.".into(),
+    };
+    let grounded = "What is the hull plating for ferry RAVEN-3?";
+    let cousin = "What is the hull plating for ferry RAVEN-99?";
+    let evidence = eng.generate_with_mount_policy(grounded, &prompt(grounded), 13, &opts, &gen)?;
+    assert!(!evidence.plan.void_gated, "{:?}", evidence.plan.void_signal);
+    assert!(
+        evidence
+            .text
+            .trim()
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case("Bronze"),
+        "{:?}",
+        evidence.text
+    );
+    let band2 = eng.fovea().pool_stats()?.band2_tokens;
+    let blocked = eng.generate_with_mount_policy(cousin, &prompt(cousin), 4, &opts, &gen)?;
+    assert!(blocked.plan.void_gated, "{:?}", blocked.plan.void_signal);
+    assert!(blocked.generation.is_none());
+    assert_eq!(blocked.text, "Insufficient evidence.");
+    assert_eq!(eng.fovea().pool_stats()?.band2_tokens, band2);
+    assert_eq!(eng.fovea().pool_stats()?.band1_mounted_tokens, 0);
+    assert_eq!(count_open_nvidia_fds(), 0);
+    println!("Grounded {:?} signal {:?}; cousin {:?} signal {:?}, speculative tokens 0, open_nvidia_fds=0", evidence.text,evidence.plan.void_signal,blocked.text,blocked.plan.void_signal);
+    Ok(())
+}

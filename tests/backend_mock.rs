@@ -407,3 +407,46 @@ fn whole_file_and_fixed_slice_roundtrip_and_refresh(
     ));
     Ok(())
 }
+
+#[test]
+fn gate_blocks_generation_and_unmounts_previous_evidence(
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let base = std::env::temp_dir().join(format!("anamnesis-gate-{}", std::process::id()));
+    fs::create_dir(&base)?;
+    let mut cfg = EngineConfig::cpu_default(Config::new(""), base.join("warm"));
+    cfg.allowed_roots.push(base.clone());
+    let mut engine = AnamnesisV2Engine::with_backend(cfg, Mock::default())?;
+    fs::write(base.join("manual"), "Registry TR-103 hull plating Copper.")?;
+    engine.ingest_local_file_rel(ROOT_WORKSPACE, "manual", None, BirthRole::External, false)?;
+    let mut opts = RecallMountOptions::default();
+    opts.void_gate = VoidGatePolicy::Advisory { threshold: 0. };
+    let advice = engine.plan_and_mount_with_void("TR-999", 1, &opts)?;
+    assert!(advice.void_signal.unwrap().is_likely_void(0.));
+    assert!(!advice.void_gated);
+    assert_eq!(advice.decisions[0].action, MountAction::MountedSharp);
+    opts.void_gate = VoidGatePolicy::AbstainOnVoid {
+        threshold: 0.,
+        abstain_text: "Unknown".into(),
+    };
+    let pass =
+        engine.generate_with_mount_policy("TR-103", "question", 1, &opts, &Default::default())?;
+    assert!(pass.generation.is_some() && !pass.plan.void_gated);
+    let before = engine.fovea().stream_len;
+    let result = engine.generate_with_mount_policy(
+        "TR-999",
+        "absent question",
+        1,
+        &opts,
+        &Default::default(),
+    )?;
+    assert!(result.generation.is_none() && result.plan.void_gated);
+    assert_eq!(
+        result.plan.decisions[0].action,
+        MountAction::BlockedByEpistemicVoid
+    );
+    assert_eq!(engine.fovea().stream_len, before);
+    assert_eq!(engine.fovea().pool_stats()?.band1_mounted_tokens, 0);
+    drop(engine);
+    fs::remove_dir_all(base)?;
+    Ok(())
+}

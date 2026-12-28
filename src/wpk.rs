@@ -60,7 +60,7 @@ fn half(x: u16) -> Result<f32> {
 // Round to nearest, ties to even. Callers supply finite, normalized
 // projections or validated orthogonal weights, all within binary16 range.
 fn encode_half(x: f32) -> u16 {
-    let bits = x.to_bits();
+    let bits = x.clamp(-65504., 65504.).to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
     let exponent = ((bits >> 23) & 0xff) as i32 - 127;
     if exponent < -25 {
@@ -122,7 +122,10 @@ fn location(path: &Path) -> Result<(RootPolicy, &str)> {
         .file_name()
         .ok_or_else(|| invalid("missing filename"))?;
     Ok((
-        RootPolicy::pack_scope(ROOT_INDEX, parent)?,
+        RootPolicy::pack_scope(
+            ROOT_INDEX,
+            &std::fs::canonicalize(parent).map_err(|e| invalid(&e.to_string()))?,
+        )?,
         path_to_strict_utf8(Path::new(name))?,
     ))
 }

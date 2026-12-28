@@ -186,12 +186,13 @@ impl<'a> Local<'a> {
             byte_start,
             byte_end,
             expected_sha256,
+            whole_file,
         } = &record.source
         else {
             return Err(invalid());
         };
         let (file, hint) = policy.open_regular_under_root(root_id, rel_path)?;
-        if record.stat_hint.is_some_and(|expected| hint != expected) || *byte_end > hint.size {
+        if (*whole_file && *byte_end != hint.size) || *byte_end > hint.size {
             return Err(stale(record, "file metadata changed".into()));
         }
         let digest = sha256_bytes(&read(&file, *byte_start, *byte_end)?);

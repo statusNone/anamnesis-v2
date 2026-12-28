@@ -2,13 +2,10 @@
 //! Query-level evidence of missing knowledge. Scores do not filter search hits.
 use crate::{Error, Result};
 
-fn compound_ids(text: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn compound_ids(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_')))
         .map(|s| s.trim_matches(['.', '-', '_']))
-        .filter(|s| {
-            s.rsplit_once(['.', '-', '_'])
-                .is_some_and(|(_, tail)| tail.bytes().any(|b| b.is_ascii_digit()))
-        })
+        .filter(|s| s.contains(['.', '-', '_']) && s.bytes().any(|b| b.is_ascii_digit()))
 }
 
 /// Starting point for corpus-specific calibration. AUROC does not imply a fitted cutoff.
@@ -60,36 +57,42 @@ impl EpistemicVoidSignal {
     }
     pub(crate) fn apply_identifier_coverage(&mut self, coverage: f32) {
         // Missing all keys offsets a unit positive dense peak.
-        self.presence_score -= 2. * (1. - coverage);
+        let base = (f64::from(self.bm25_peak) / 12. + 2. * f64::from(self.dense_peak.max(0.))
+            - if self.channels_disagree { 0.5 } else { 0. }) as f32;
+        self.presence_score = base - 2. * (1. - coverage.clamp(0., 1.));
         self.void_score = -self.presence_score;
     }
 
     /// Refine a signal using an already verified source span. Legacy postings
     /// split punctuation and cannot distinguish all dotted version numbers.
     pub fn with_identifier_text(mut self, query: &str, evidence: &str) -> Self {
-        let keys: std::collections::BTreeSet<_> =
-            compound_ids(query).map(str::to_ascii_lowercase).collect();
-        if !keys.is_empty() {
-            let mut missing = keys.clone();
-            for value in compound_ids(evidence) {
-                missing.remove(&value.to_ascii_lowercase());
-            }
-            self.apply_identifier_coverage(1. - missing.len() as f32 / keys.len() as f32);
-        }
+        self.apply_identifier_coverage(crate::Bm25Index::standalone_identifier_coverage(
+            query, evidence,
+        ));
         self
     }
 
     pub(crate) fn verify_compounds(
-        self,
+        mut self,
         query: &str,
-        record: &crate::PointerRecord,
+        index: &crate::PointerIndex,
+        id: crate::PointerId,
         policy: &crate::RootPolicy,
+        corpus: Option<&crate::bm25::QueryStats>,
     ) -> Result<Self> {
-        if compound_ids(query).next().is_none() {
-            return Ok(self);
+        if compound_ids(query).next().is_some() {
+            if let Some((doc, record)) = index.live().enumerate().find(|(_, r)| r.pointer_id == id)
+            {
+                let bytes = crate::bm25::verified_span(record, policy)?;
+                self.apply_identifier_coverage(index.bm25_index().identifier_coverage_with_text(
+                    doc,
+                    query,
+                    corpus,
+                    Some(&String::from_utf8_lossy(&bytes)),
+                ));
+            }
         }
-        let bytes = crate::bm25::verified_span(record, policy)?;
-        Ok(self.with_identifier_text(query, &String::from_utf8_lossy(&bytes)))
+        Ok(self)
     }
 
     pub fn is_likely_void(&self, threshold: f32) -> bool {

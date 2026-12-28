@@ -210,7 +210,7 @@ impl Bm25Index {
         // contribution, even when a long question contains incidental words.
         let multi_term = covered >= 2. * idf(n.max(1), 1);
         (
-            if total > 0. && covered >= std::f64::consts::LN_2 {
+            if total > 0. && (covered == total || covered >= std::f64::consts::LN_2) {
                 covered / total
             } else {
                 0.
@@ -225,26 +225,66 @@ impl Bm25Index {
         text: &str,
         corpus: Option<&QueryStats>,
     ) -> f32 {
-        let mut count = 0;
-        let mut covered = 0;
-        for (offset, word) in terms(text) {
-            let hash = hash_term_64(&word);
-            let df = corpus.map_or_else(|| self.df(hash), |c| c.df(hash));
-            let raw = &text[offset..offset + word.len()];
-            let digits = word.bytes().filter(u8::is_ascii_digit).count();
-            let named = offset > 0 && raw.as_bytes()[0].is_ascii_uppercase() && df <= 2;
-            let unique_word = word.len() >= 5 && df == 1;
-            if digits >= 2 || (digits > 0 && digits < word.len()) || named || unique_word {
-                count += 1;
-                if self.contains(doc, hash) {
-                    covered += 1;
-                }
+        self.identifier_coverage_with_text(doc, text, corpus, None)
+    }
+
+    pub(crate) fn standalone_identifier_coverage(query: &str, evidence: &str) -> f32 {
+        let mut bank = Self::default();
+        bank.push(frequencies(evidence));
+        bank.identifier_coverage_with_text(0, query, None, Some(evidence))
+    }
+
+    pub(crate) fn identifier_coverage_with_text(
+        &self,
+        doc: usize,
+        text: &str,
+        corpus: Option<&QueryStats>,
+        evidence: Option<&str>,
+    ) -> f32 {
+        let mut keys = BTreeMap::new();
+        let compounds: Vec<_> = evidence
+            .map(|_| crate::void::compound_ids(text).collect())
+            .unwrap_or_default();
+        if let Some(evidence) = evidence {
+            let present: std::collections::BTreeSet<_> = crate::void::compound_ids(evidence)
+                .map(str::to_ascii_lowercase)
+                .collect();
+            for compound in &compounds {
+                let key = compound.to_ascii_lowercase();
+                keys.insert(key.clone(), present.contains(&key));
             }
         }
-        if count == 0 {
+        let mut compounds = compounds.into_iter().peekable();
+        for (offset, word) in terms(text) {
+            let origin = text.as_ptr() as usize;
+            while compounds
+                .peek()
+                .is_some_and(|c| c.as_ptr() as usize - origin + c.len() <= offset)
+            {
+                compounds.next();
+            }
+            if compounds
+                .peek()
+                .is_some_and(|c| c.as_ptr() as usize - origin <= offset)
+            {
+                continue;
+            }
+            let hash = hash_term_64(&word);
+            let df = corpus.map_or_else(|| self.df(hash), |c| c.df(hash));
+            let digits = word.bytes().filter(u8::is_ascii_digit).count();
+            let named = text.as_bytes()[offset].is_ascii_uppercase() && df <= 2;
+            if digits >= 2
+                || (digits > 0 && digits < word.len())
+                || named
+                || (word.len() >= 5 && df <= 1)
+            {
+                keys.insert(word, self.contains(doc, hash));
+            }
+        }
+        if keys.is_empty() {
             1.
         } else {
-            covered as f32 / count as f32
+            keys.values().filter(|&&hit| hit).count() as f32 / keys.len() as f32
         }
     }
 
@@ -506,5 +546,21 @@ impl<B: crate::FoveaBackend> AnamnesisEngine<B> {
         rank_parts(&parts, top_k, |part| {
             self.search_rrf(part, capture_query_wsig, cfg, top_k)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_coverage_in_one_and_two_document_corpora() {
+        for n in [1, 2] {
+            let mut bank = Bm25Index::default();
+            for _ in 0..n {
+                bank.push(frequencies("limestone"));
+            }
+            assert_eq!(bank.finish().coverage(0, "limestone", None).0, 1.);
+        }
     }
 }

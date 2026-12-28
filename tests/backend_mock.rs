@@ -8,6 +8,9 @@ struct Mock {
     dimmer: bool,
     rope_cap: bool,
     rope_arch: bool,
+    stream_len: u32,
+    reads: usize,
+    layers: (u32, u32),
 }
 fn missing() -> FoveaKvError {
     FoveaKvError {
@@ -18,16 +21,28 @@ fn missing() -> FoveaKvError {
 impl FoveaBackend for Mock {
     fn capabilities(&self) -> BackendCapabilities {
         BackendCapabilities {
+            wsig_tap: true,
             page_table: true,
             rope_bokeh: self.rope_cap,
             nope_dimmer: self.dimmer,
             ..Default::default()
         }
     }
+    fn configure_layers(&mut self, gaze: i32, wsig: i32) -> ResultModel<()> {
+        if gaze >= 0 {
+            self.layers.0 = gaze as u32;
+        }
+        if wsig >= 0 {
+            self.layers.1 = wsig as u32;
+        }
+        Ok(())
+    }
     fn model_info(&self) -> ResultModel<ModelInfo> {
         Ok(ModelInfo {
             n_layer: 4,
             n_embd: 2,
+            resolved_gaze_layer: self.layers.0,
+            resolved_wsig_layer: self.layers.1,
             ..Default::default()
         })
     }
@@ -93,9 +108,58 @@ impl FoveaBackend for Mock {
         self.pages.clear();
         Ok(())
     }
+    fn read_wsig(&mut self, ids: &[i32], _: u32, _: bool, _: u32) -> ResultModel<Vec<f32>> {
+        assert!(!ids.is_empty());
+        self.reads += 1;
+        Ok(vec![0.6, 0.8])
+    }
+    fn stream_reset(&mut self) -> ResultModel<()> {
+        self.stream_len = 0;
+        Ok(())
+    }
+    fn stream_begin(&mut self, s: &str) -> ResultModel<u32> {
+        self.stream_len = s.len() as u32;
+        Ok(self.stream_len)
+    }
+    fn stream_generate(&mut self, _: &GenConfig) -> ResultModel<GenResult> {
+        self.stream_len += 1;
+        let page_gaze = self
+            .pages
+            .iter()
+            .filter(|(_, p)| p.0.mode != PageMode::Inactive)
+            .map(|(id, p)| GazeEntry {
+                label: id.clone(),
+                raw_mass: 0.25,
+                norm_mass: 0.75,
+                n_tokens: p.0.n_tokens,
+            })
+            .collect();
+        Ok(GenResult {
+            token_ids: vec![1],
+            text: "x".into(),
+            stop_reason: fovea_kv::StopReason::MaxTokens,
+            matched_stop: None,
+            kv_active: self.stream_len,
+            logical_pos: self.stream_len,
+            page_gaze,
+            hud_gaze: vec![],
+            gaze_mass_sum: 1.,
+            gaze_max_head_err: 0.,
+            gaze_pad_mass: 0.,
+            query_wsig: vec![],
+            eplh: Default::default(),
+            elapsed_ms: 0.,
+        })
+    }
     fn pool_stats(&self) -> ResultModel<PoolStats> {
         Ok(PoolStats {
             slots_used: self.pages.len() as u32,
+            band1_mounted_tokens: self
+                .pages
+                .values()
+                .filter(|p| p.0.mode != PageMode::Inactive)
+                .map(|p| p.0.n_tokens)
+                .sum(),
             band1_pinned_tokens: self.pages.values().map(|p| p.0.n_tokens).sum(),
             ..Default::default()
         })
@@ -132,6 +196,15 @@ fn mock_file_retrieval_and_temporal_focus() -> std::result::Result<(), Box<dyn s
         id
     );
     let old = engine.recall_and_mount(id, MountMode::Sharp, 0)?;
+    let (_, reinforcement) = engine.generate_and_reinforce("marina", &Default::default())?;
+    assert_eq!(reinforcement[0].norm_mass, 0.75);
+    assert_eq!(reinforcement[0].updated_peak_gaze_mass, 0.25);
+    let length = engine.fovea().stream_len;
+    let reads = engine.fovea().reads;
+    engine.hybrid_retrieve("marina", true, 1)?;
+    assert_eq!(engine.fovea().reads, reads + 1);
+    assert_eq!(engine.fovea().stream_len, length);
+    assert_eq!(engine.fovea().pages[&old.page_id].0.mode, PageMode::Sharp);
     assert!(engine
         .fovea_mut()
         .focus(&old.page_id, OpticalFocus::NopeDimmer(f32::NAN))
@@ -192,7 +265,123 @@ fn reject_mismatched_rope_capability() -> std::result::Result<(), Box<dyn std::e
         let backend = Mock { rope_cap, rope_arch, ..Default::default() };
         matches!(AnamnesisV2Engine::with_backend(cfg, backend), Err(Error::InvalidArg(msg)) if msg.contains("rope_bokeh"))
     });
+    let mut cfg = EngineConfig::cpu_default(Config::new(""), base.join("warm"));
+    cfg.profile_path = Some(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/sharp-only.fovea.json"),
+    );
+    cfg.profile_strict_hash = false;
+    let backend = Mock {
+        rope_arch: true,
+        rope_cap: true,
+        ..Default::default()
+    };
+    let engine = AnamnesisV2Engine::with_backend(cfg, backend)?;
+    assert_eq!(engine.bokeh_delta(), 0);
+    assert_eq!(engine.capture_layers(), (1, 2));
     fs::remove_dir_all(base)?;
     assert_eq!(matches, [true, true]);
+    Ok(())
+}
+
+#[test]
+fn whole_file_and_fixed_slice_roundtrip_and_refresh(
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let dir = std::env::temp_dir().join(format!("anm-refresh-range-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    struct Guard(std::path::PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _guard = Guard(dir.clone());
+    let path = dir.join("code");
+    fs::write(&path, "old")?;
+    let open = || {
+        let mut cfg = EngineConfig::cpu_default(Config::new(""), dir.join("warm"));
+        cfg.fovea_cfg.band1_pool_cap = 200;
+        cfg.allowed_roots.push(dir.clone());
+        cfg.index_path = Some(dir.join("index.anmp"));
+        AnamnesisV2Engine::with_backend(
+            cfg,
+            Mock {
+                dimmer: true,
+                ..Default::default()
+            },
+        )
+    };
+    // This fixture was written by the v1.9.0 codec. Its stat_hint.size equals
+    // byte_end, just as it could for an explicitly bounded full-length slice.
+    fs::write(
+        dir.join("index.anmp"),
+        include_bytes!("fixtures/legacy-local-slice.anmp"),
+    )?;
+    let mut engine = open()?;
+    let legacy = engine.index().records()[0].pointer_id;
+    assert_eq!(legacy.to_hex(), "a266fff45ea6599302cbee70dcfd012a");
+    let fixed = engine.ingest_local_file_rel(
+        ROOT_WORKSPACE,
+        "code",
+        Some((0, 3)),
+        BirthRole::External,
+        false,
+    )?;
+    let whole =
+        engine.ingest_local_file_rel(ROOT_WORKSPACE, "code", None, BirthRole::External, false)?;
+    assert_eq!(fixed, legacy);
+    assert_ne!(fixed, whole);
+    engine.save_index()?;
+    drop(engine);
+    let mut engine = open()?;
+    assert!(matches!(
+        engine.index().get(&fixed).unwrap().source,
+        SourceRef::LocalFile {
+            whole_file: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        engine.index().get(&whole).unwrap().source,
+        SourceRef::LocalFile {
+            whole_file: true,
+            ..
+        }
+    ));
+    let old = engine.recall_and_mount(whole, MountMode::Sharp, 0)?;
+    let stats = engine.fovea().pool_stats()?;
+    assert!(stats.band1_mounted_tokens > 0);
+    assert_eq!(
+        engine.tier_accounting()?.tier0_hot_tokens,
+        stats.band1_pinned_tokens
+    );
+    fs::write(&path, "old and growing")?;
+    assert!(engine.refresh_if_stale(fixed, false)?.is_none());
+    let grown = engine.refresh_if_stale(whole, true)?.unwrap();
+    assert_eq!(grown.new_sha256, sha256_bytes(b"old and growing"));
+    let occupied = engine.fovea().pool_stats()?.band1_pinned_tokens;
+    assert!(occupied <= 200 && occupied + stats.band1_mounted_tokens > 200);
+    assert_eq!(
+        grown.old_bokeh_page_id.as_deref(),
+        Some(old.page_id.as_str())
+    );
+    engine.unmount_all_hot()?;
+    assert_eq!(
+        engine.fovea().pool_get_page_meta(&old.page_id)?.mode,
+        PageMode::Inactive
+    );
+    engine.demote_to_cold(whole)?;
+    assert!(!engine.fovea().pages.contains_key(&old.page_id));
+    fs::write(&path, "x")?;
+    let shrunk = engine
+        .refresh_if_stale(grown.new_pointer_id, true)?
+        .unwrap();
+    assert_eq!(shrunk.new_sha256, sha256_bytes(b"x"));
+    engine.tombstone_pointer(grown.new_pointer_id)?;
+    assert!(!engine.fovea().pages.contains_key(&grown.new_page_id));
+    assert!(matches!(
+        engine.refresh_if_stale(fixed, false),
+        Err(Error::SourceTruncated { .. })
+    ));
     Ok(())
 }

@@ -37,6 +37,15 @@ fn unsupported(operation: &str) -> FoveaKvError {
 
 pub trait FoveaBackend {
     fn capabilities(&self) -> BackendCapabilities;
+    fn configure_layers(&mut self, gaze: i32, wsig: i32) -> Result<(), FoveaKvError> {
+        let info = self.model_info()?;
+        if (gaze == -1 || gaze == info.resolved_gaze_layer as i32)
+            && (wsig == -1 || wsig == info.resolved_wsig_layer as i32)
+        {
+            return Ok(());
+        }
+        Err(unsupported("profile readout layers"))
+    }
     fn focus(&mut self, id: &str, focus: OpticalFocus) -> Result<(), FoveaKvError> {
         match focus {
             OpticalFocus::Sharp => self.pool_set_state(id, PageMode::Sharp, 0).map(|_| ()),
@@ -113,6 +122,10 @@ pub trait FoveaBackend {
     fn page_gaze(&self, _id: &str, _layer: u32) -> Result<f32, FoveaKvError> {
         Err(unsupported("page_gaze"))
     }
+    /// Isolated query signature. Implementations must preserve mounts and any active stream.
+    fn query_wsig(&mut self, ids: &[i32]) -> Result<Vec<f32>, FoveaKvError> {
+        self.read_wsig(ids, self.model_info()?.resolved_wsig_layer, false, 1)
+    }
     fn read_wsig(
         &mut self,
         _ids: &[i32],
@@ -125,6 +138,15 @@ pub trait FoveaBackend {
 }
 
 impl FoveaBackend for FoveaKv {
+    fn configure_layers(&mut self, gaze: i32, wsig: i32) -> Result<(), FoveaKvError> {
+        let info = self.model_info()?;
+        if (gaze == -1 || gaze == info.resolved_gaze_layer as i32)
+            && (wsig == -1 || wsig == info.resolved_wsig_layer as i32)
+        {
+            return Ok(());
+        }
+        self.set_backend_layers(gaze, wsig)
+    }
     fn capabilities(&self) -> BackendCapabilities {
         let caps = self.backend_caps();
         BackendCapabilities {
@@ -209,6 +231,9 @@ impl FoveaBackend for FoveaKv {
     }
     fn page_gaze(&self, id: &str, layer: u32) -> Result<f32, FoveaKvError> {
         FoveaKv::page_gaze(self, id, layer).map_err(Into::into)
+    }
+    fn query_wsig(&mut self, ids: &[i32]) -> Result<Vec<f32>, FoveaKvError> {
+        FoveaKv::query_wsig(self, ids)
     }
     fn read_wsig(
         &mut self,

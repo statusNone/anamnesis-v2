@@ -16,6 +16,7 @@ fn dataset() -> (PointerIndex, [PointerId; 3]) {
             rel_path: i.to_string(),
             byte_start: 0,
             byte_end: 1,
+            whole_file: false,
             expected_sha256: digest,
         };
         let birth_role = BirthRole::External;
@@ -73,6 +74,10 @@ fn lineage_cycles_and_inactive_links() {
     let plan = idx.lineage.resolve(&idx, &hits, true);
     assert_eq!(plan.sharp, [c]);
     assert_eq!(plan.bokeh, [b, a]);
+    let limited = idx.lineage.resolve_with_capacity(&idx, &hits, true, 2);
+    assert_eq!(limited.sharp, [c]);
+    assert_eq!(limited.bokeh, [b]);
+    assert_eq!(limited.offstage_superseded, [a]);
     let plan = idx.lineage.resolve(&idx, &hits, false);
     assert_eq!(plan.sharp, [c]);
     assert_eq!(plan.offstage_superseded, [b, a]);
@@ -101,7 +106,7 @@ fn regimes_pool_ties_and_validation() {
     let run = |bm: &[f64]| cfg.rank(&ids, bm, &[0., 0., 1., 100.], 4).unwrap();
     let blind = run(&[0.; 4]);
     assert_eq!(blind[0].regime, Blind);
-    assert_eq!(blind[0].hit.hybrid_score, 1.);
+    assert_eq!(blind[0].hit.hybrid_score, (1. - cfg.blind_w_bm25) as f32);
     assert_eq!(run(&[7.99, 1., 1., 0.])[0].regime, Blind);
     let sat = run(&[10., 9., 8., 7.9]);
     assert_eq!(sat[0].regime, Saturated);

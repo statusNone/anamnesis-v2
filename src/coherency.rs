@@ -92,9 +92,9 @@ pub fn check_coherency(
                 SourceRef::LocalFile {
                     root_id,
                     rel_path,
-                    byte_end,
+                    byte_end, whole_file,
                     ..
-                } => Some((root_id.as_str(), rel_path.as_str(), Some(*byte_end))),
+                } => Some((root_id.as_str(), rel_path.as_str(), (!whole_file).then_some(*byte_end))),
                 SourceRef::EphemeralArtifact {
                     root_id, rel_path, ..
                 } => Some((root_id.as_str(), rel_path.as_str(), None)),

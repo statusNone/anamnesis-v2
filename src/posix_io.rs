@@ -289,6 +289,12 @@ impl RootPolicy {
     /// directory, including the leaf, is acquired with O_NOFOLLOW.
     pub(crate) fn pack_scope(root_id: &str, path: &Path) -> Result<Self> {
         let absolute = std::path::absolute(path).map_err(|e| Error::InvalidArg(e.to_string()))?;
+        let absolute = match (absolute.parent(), absolute.file_name()) {
+            (Some(parent), Some(name)) => fs::canonicalize(parent).map_err(|e| Error::Io {
+                context: "resolve pack parent".into(), detail: e.to_string(),
+            })?.join(name),
+            _ => fs::canonicalize(absolute).map_err(|e| Error::InvalidArg(e.to_string()))?,
+        };
         let relative = absolute.strip_prefix("/").map_err(|e| Error::InvalidArg(e.to_string()))?;
         let probe = relative.join("leaf");
         let mut origin = Self::new();

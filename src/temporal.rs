@@ -50,6 +50,17 @@ impl TemporalLineage {
         hit_ids: &[PointerId],
         rope_bokeh_supported: bool,
     ) -> SupersessionPlan {
+        self.resolve_with_capacity(index, hit_ids, rope_bokeh_supported, usize::MAX)
+    }
+
+    /// Give foreground hits priority when the backend has fewer slots than revisions.
+    pub fn resolve_with_capacity(
+        &self,
+        index: &PointerIndex,
+        hit_ids: &[PointerId],
+        rope_bokeh_supported: bool,
+        slots: usize,
+    ) -> SupersessionPlan {
         let mut plan = SupersessionPlan::default();
         let mut seen = HashSet::new();
         let mut chains = HashSet::new();
@@ -82,6 +93,10 @@ impl TemporalLineage {
                 }
             }
         }
+        let sharp = slots.min(plan.sharp.len());
+        plan.offstage_superseded.extend(plan.sharp.drain(sharp..));
+        let bokeh = (slots - sharp).min(plan.bokeh.len());
+        plan.offstage_superseded.extend(plan.bokeh.drain(bokeh..));
         plan
     }
 }
@@ -95,9 +110,12 @@ impl<B: crate::FoveaBackend> AnamnesisEngine<B> {
     }
 
     pub fn resolve_supersession(&self, hit_ids: &[PointerId]) -> SupersessionPlan {
-        self.index
-            .lineage
-            .resolve(&self.index, hit_ids, self.arch_info().rope_bokeh_supported || self.fovea.capabilities().nope_dimmer)
+        let optics = (self.bokeh_delta() > 0
+            && self.fovea.arch_info().is_ok_and(|a| a.rope_bokeh_supported))
+            || self.fovea.capabilities().nope_dimmer;
+        let slots = self.fovea.pool_stats().ok().map(|s| s.slots_max)
+            .filter(|&n| n > 0).unwrap_or(self.band1_max_slots);
+        self.index.lineage.resolve_with_capacity(&self.index, hit_ids, optics, slots as usize)
     }
 
     pub fn recall_with_supersession(
@@ -126,7 +144,7 @@ impl<B: crate::FoveaBackend> AnamnesisEngine<B> {
             mounted.push(self.recall_protected(id, MountMode::Sharp, 0, &mut protected)?);
         }
         for &id in &plan.bokeh {
-            let outcome = if self.arch_info().rope_bokeh_supported {
+            let outcome = if self.bokeh_delta() > 0 && self.fovea.arch_info()?.rope_bokeh_supported {
                 self.recall_protected(id, MountMode::Bokeh, self.bokeh_delta(), &mut protected)?
             } else {
                 self.recall_with_focus(id, MountMode::Sharp, 0, Some(1.0), &mut protected)?

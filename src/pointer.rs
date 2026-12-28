@@ -82,8 +82,9 @@ impl PointerId {
                 byte_start,
                 byte_end,
                 expected_sha256,
+                whole_file,
             } => {
-                h.update(&[0u8]);
+                h.update(&[if *whole_file { 4 } else { 0 }]);
                 h.update(root_id.as_bytes());
                 h.update(&[0u8]);
                 h.update(rel_path.as_bytes());
@@ -165,6 +166,7 @@ impl PointerId {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceRef {
     LocalFile {
+        whole_file: bool,
         root_id: String,
         rel_path: String,
         byte_start: u64,
@@ -430,10 +432,15 @@ pub fn resolve_source_live(source: &SourceRef, policy: &RootPolicy) -> Result<Re
             rel_path,
             byte_start,
             byte_end,
+            whole_file,
             ..
         } => {
             let norm = normalize_rel_path(rel_path)?;
-            let (bytes, hint) = policy.read_slice_under_root(root_id, &norm, *byte_start, *byte_end)?;
+            let (bytes, hint) = if *whole_file {
+                policy.read_all_under_root(root_id, &norm)?
+            } else {
+                policy.read_slice_under_root(root_id, &norm, *byte_start, *byte_end)?
+            };
             let observed_sha256 = sha256_bytes(&bytes);
             Ok(ResolvedSource {
                 bytes,

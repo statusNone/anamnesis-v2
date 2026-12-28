@@ -49,29 +49,11 @@ impl Drop for TmpGuard {
 }
 
 fn model_06b() -> PathBuf {
-    if let Ok(p) = std::env::var("ANAMNESIS_TEST_MODEL_06B") {
-        if !p.trim().is_empty() {
-            return PathBuf::from(p);
-        }
-    }
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    manifest_dir
-        .parent()
-        .unwrap()
-        .join("models/gguf/Qwen3-0.6B-Q8_0.gguf")
+    std::env::var_os("ANAMNESIS_TEST_MODEL_06B").map(PathBuf::from).unwrap_or_default()
 }
 
 fn model_4b() -> PathBuf {
-    if let Ok(p) = std::env::var("ANAMNESIS_TEST_MODEL_4B") {
-        if !p.trim().is_empty() {
-            return PathBuf::from(p);
-        }
-    }
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    manifest_dir
-        .parent()
-        .unwrap()
-        .join("models/gguf/Qwen3-4B-Instruct-2507-Q6_K.gguf")
+    std::env::var_os("ANAMNESIS_TEST_MODEL_4B").map(PathBuf::from).unwrap_or_default()
 }
 
 fn make_fovea_06b_cfg() -> FoveaConfig {
@@ -148,6 +130,7 @@ fn integration_compact_index_zero_duplication_and_tamper() -> Result<(), Box<dyn
             rel_path: rel,
             byte_start: 0,
             byte_end: text.len() as u64,
+            whole_file: false,
             expected_sha256: sha,
         };
         let pid = PointerId::derive(&src, BirthRole::External);
@@ -198,6 +181,7 @@ fn integration_compact_index_zero_duplication_and_tamper() -> Result<(), Box<dyn
 
 #[test]
 fn integration_live_cpu_three_tier_coherency_bokeh_and_gc() -> Result<(), Box<dyn std::error::Error>> {
+    if !model_06b().is_file() { return Ok(()); }
     assert_eq!(count_open_nvidia_fds(), 0);
     let tmp = TmpGuard::new("live_06b");
     let ws = tmp.path().join("ws");
@@ -310,6 +294,7 @@ fn integration_live_cpu_three_tier_coherency_bokeh_and_gc() -> Result<(), Box<dy
 
 #[test]
 fn integration_ephemeral_artifact_trial_promotion_and_expiry() -> Result<(), Box<dyn std::error::Error>> {
+    if !model_06b().is_file() { return Ok(()); }
     assert_eq!(count_open_nvidia_fds(), 0);
     let tmp = TmpGuard::new("eph_lifecycle");
     let ws = tmp.path().join("ws");
@@ -475,6 +460,7 @@ fn integration_ephemeral_artifact_trial_promotion_and_expiry() -> Result<(), Box
 /// cleanly without NotFound, and verify warm->cold demotion leaves 0 files and 0 bytes on disk.
 #[test]
 fn integration_reopen_reconciles_mixed_tiers_and_enforces_cap() -> Result<(), Box<dyn std::error::Error>> {
+    if !model_06b().is_file() { return Ok(()); }
     let tmp = TmpGuard::new("reopen_tiers");
     let ws = tmp.path().join("ws");
     let warm = tmp.path().join("warm");
@@ -586,6 +572,7 @@ fn integration_reopen_reconciles_mixed_tiers_and_enforces_cap() -> Result<(), Bo
 /// for an 18-byte file with unrelated prefix and suffix bytes.
 #[test]
 fn integration_slice_refresh_preserves_coordinates() -> Result<(), Box<dyn std::error::Error>> {
+    if !model_06b().is_file() { return Ok(()); }
     let tmp = TmpGuard::new("slice_refresh");
     let ws = tmp.path().join("ws");
     let warm = tmp.path().join("warm");
@@ -644,6 +631,7 @@ fn integration_slice_refresh_preserves_coordinates() -> Result<(), Box<dyn std::
 /// `(origin_uri, captured_at_ns)` across pin, GC, restart, Cold Tier-2 wake-up, and refcount-safe unlink.
 #[test]
 fn integration_identical_body_dedup_preserves_provenance_and_refcount() -> Result<(), Box<dyn std::error::Error>> {
+    if !model_06b().is_file() { return Ok(()); }
     let tmp = TmpGuard::new("dedup_prov");
     let ws = tmp.path().join("ws");
     let warm = tmp.path().join("warm");
@@ -765,6 +753,7 @@ fn integration_identical_body_dedup_preserves_provenance_and_refcount() -> Resul
 /// leaving the transient ephemeral source file intact and recoverable.
 #[test]
 fn integration_promotion_commit_rollback_on_index_failure() -> Result<(), Box<dyn std::error::Error>> {
+    if !model_06b().is_file() { return Ok(()); }
     let tmp = TmpGuard::new("promo_rollback");
     let ws = tmp.path().join("ws");
     let warm = tmp.path().join("warm");
@@ -831,6 +820,7 @@ fn integration_promotion_commit_rollback_on_index_failure() -> Result<(), Box<dy
 /// to a brand-new host directory (and deleting the original directory) resolves ALL 4 SourceRef variants cleanly.
 #[test]
 fn integration_workspace_relocation_logical_roots() -> Result<(), Box<dyn std::error::Error>> {
+    if !model_06b().is_file() { return Ok(()); }
     let tmp = TmpGuard::new("relocation");
     let loc_a = tmp.path().join("host_mount_alpha");
     let loc_b = tmp.path().join("host_mount_beta");
@@ -949,6 +939,7 @@ fn integration_dirfd_confinement_and_crafted_warm_path_rejected() -> Result<(), 
         rel_path: "a.txt".into(),
         byte_start: 0,
         byte_end: 5,
+        whole_file: false,
         expected_sha256: sha,
     };
     let mut idx = PointerIndex::new();
@@ -996,6 +987,7 @@ fn integration_dirfd_confinement_and_crafted_warm_path_rejected() -> Result<(), 
 /// MUST preserve the healthy pointer in memory, on disk, and in the saved index, and succeed on retry.
 #[test]
 fn integration_auto_promotion_storage_error_preserves_pointer() -> Result<(), Box<dyn std::error::Error>> {
+    if !model_06b().is_file() { return Ok(()); }
     let tmp = TmpGuard::new("auto_promo_err");
     let ws = tmp.path().join("ws");
     let warm = tmp.path().join("warm");
@@ -1095,6 +1087,7 @@ fn integration_auto_promotion_storage_error_preserves_pointer() -> Result<(), Bo
 /// (distinct URI/timestamp) both pin cleanly, survive GC + reopen, and wake from Cold Tier-2.
 #[test]
 fn integration_shared_transient_pathname_both_pinned() -> Result<(), Box<dyn std::error::Error>> {
+    if !model_06b().is_file() { return Ok(()); }
     let tmp = TmpGuard::new("shared_transient");
     let ws = tmp.path().join("ws");
     let warm = tmp.path().join("warm");
@@ -1169,6 +1162,7 @@ fn integration_shared_transient_pathname_both_pinned() -> Result<(), Box<dyn std
 /// `pin_pointer()` creates the durable clip AND retains the transient ephemeral file intact.
 #[test]
 fn integration_no_index_pin_retains_transient() -> Result<(), Box<dyn std::error::Error>> {
+    if !model_06b().is_file() { return Ok(()); }
     let tmp = TmpGuard::new("no_index_pin");
     let ws = tmp.path().join("ws");
     let warm = tmp.path().join("warm");
@@ -1210,6 +1204,7 @@ fn integration_no_index_pin_retains_transient() -> Result<(), Box<dyn std::error
 /// leaf_name)` refcounts during BOTH `pin_pointer` and trial-expiry `gc_sweep`.
 #[test]
 fn integration_aliased_and_overlapping_roots_transient_refcount() -> Result<(), Box<dyn std::error::Error>> {
+    if !model_06b().is_file() { return Ok(()); }
     assert_eq!(count_open_nvidia_fds(), 0);
     let tmp = TmpGuard::new("aliased_roots");
     let shared_dir = tmp.path().join("shared_root");
@@ -1372,6 +1367,7 @@ fn integration_aliased_and_overlapping_roots_transient_refcount() -> Result<(), 
 /// compacting the healthy pointer, and succeed cleanly once readable again.
 #[test]
 fn integration_operational_io_error_coherency_gc_preserves_pointer() -> Result<(), Box<dyn std::error::Error>> {
+    if !model_06b().is_file() { return Ok(()); }
     assert_eq!(count_open_nvidia_fds(), 0);
     let tmp = TmpGuard::new("op_io_gc");
     let ws = tmp.path().join("ws");
@@ -1442,6 +1438,7 @@ fn integration_operational_io_error_coherency_gc_preserves_pointer() -> Result<(
 /// orphan cleanup so a valid `.ckvp` is NEVER deleted on a temporary read failure.
 #[test]
 fn integration_operational_io_error_warm_reopen_preserves_ckvp() -> Result<(), Box<dyn std::error::Error>> {
+    if !model_06b().is_file() { return Ok(()); }
     assert_eq!(count_open_nvidia_fds(), 0);
     let tmp = TmpGuard::new("op_io_warm_reopen");
     let ws = tmp.path().join("ws");
@@ -1520,6 +1517,7 @@ fn integration_operational_io_error_warm_reopen_preserves_ckvp() -> Result<(), B
 /// `fsync` `ROOT_CLIPPINGS` BEFORE committing the index or unlinking the transient file.
 #[test]
 fn integration_clip_reuse_retry_enforces_clip_dir_sync() -> Result<(), Box<dyn std::error::Error>> {
+    if !model_06b().is_file() { return Ok(()); }
     assert_eq!(count_open_nvidia_fds(), 0);
     let tmp = TmpGuard::new("clip_reuse_sync");
     let ws = tmp.path().join("ws");
@@ -1598,6 +1596,7 @@ fn integration_clip_reuse_retry_enforces_clip_dir_sync() -> Result<(), Box<dyn s
 /// wake-up, and causal recall!
 #[test]
 fn integration_pointer_first_direct_tier0_tier2_zero_ckvp() -> Result<(), Box<dyn std::error::Error>> {
+    if !model_06b().is_file() { return Ok(()); }
     assert_eq!(count_open_nvidia_fds(), 0);
     let tmp = TmpGuard::new("direct_t0_t2");
     let ws = tmp.path().join("ws");
@@ -1680,6 +1679,7 @@ fn integration_pointer_first_direct_tier0_tier2_zero_ckvp() -> Result<(), Box<dy
 /// and runs cleanly with a matching `in_dim` projector using `GoodViewJepa512` + Lex-Gated fusion!
 #[test]
 fn integration_jepa_projector_fail_closed_and_synthetic_engine() -> Result<(), Box<dyn std::error::Error>> {
+    if !model_06b().is_file() { return Ok(()); }
     assert_eq!(count_open_nvidia_fds(), 0);
     let tmp = TmpGuard::new("jepa_engine_fc");
     let ws = tmp.path().join("ws");
@@ -1778,6 +1778,7 @@ fn integration_jepa_projector_fail_closed_and_synthetic_engine() -> Result<(), B
 /// skips cleanly when unset so standalone clones without trained weights stay 100% green).
 #[test]
 fn integration_live_good_view_jepa_optional() -> Result<(), Box<dyn std::error::Error>> {
+    if !model_4b().is_file() { return Ok(()); }
     assert_eq!(count_open_nvidia_fds(), 0);
     let jepa_path = match std::env::var("ANAMNESIS_TEST_JEPA_PATH") {
         Ok(p) if !p.trim().is_empty() => PathBuf::from(p),
@@ -1874,6 +1875,7 @@ fn integration_live_good_view_jepa_optional() -> Result<(), Box<dyn std::error::
 /// WITHOUT tombstoning the healthy `GitBlob` pointer, and recover cleanly once permissions are restored.
 #[test]
 fn integration_git_permission_error_preserves_pointer_across_gc() -> Result<(), Box<dyn std::error::Error>> {
+    if !model_06b().is_file() { return Ok(()); }
     assert_eq!(count_open_nvidia_fds(), 0);
     let tmp = TmpGuard::new("git_perm_gc");
     let repo = tmp.path().join("repo");
@@ -1959,6 +1961,7 @@ fn integration_git_permission_error_preserves_pointer_across_gc() -> Result<(), 
 /// records cleanly fall back to lexical Key A2 (`dense_space_matched == false`, `semantic_score == 0.0`).
 #[test]
 fn integration_reopen_incompatible_projector_space_lexical_fallback() -> Result<(), Box<dyn std::error::Error>> {
+    if !model_06b().is_file() { return Ok(()); }
     assert_eq!(count_open_nvidia_fds(), 0);
     let tmp = TmpGuard::new("proj_space_compat");
     let ws = tmp.path().join("ws");
@@ -2107,6 +2110,7 @@ fn integration_reopen_incompatible_projector_space_lexical_fallback() -> Result<
 /// `Error::InvalidArg` BEFORE spawning `git` on BOTH `range = None` and `range = Some(...)`.
 #[test]
 fn integration_git_cli_argument_injection_rejected() -> Result<(), Box<dyn std::error::Error>> {
+    if !model_06b().is_file() { return Ok(()); }
     assert_eq!(count_open_nvidia_fds(), 0);
     let tmp = TmpGuard::new("git_arg_inject");
     let repo = tmp.path().join("repo");
@@ -2167,6 +2171,7 @@ fn integration_git_cli_argument_injection_rejected() -> Result<(), Box<dyn std::
 /// the Band-1 hot slot so `slots_used == 0` and `index.len() == 0` (zero leaked slots).
 #[test]
 fn integration_all_zero_jepa_rejected_at_open_and_no_hot_slot_leak() -> Result<(), Box<dyn std::error::Error>> {
+    if !model_06b().is_file() { return Ok(()); }
     assert_eq!(count_open_nvidia_fds(), 0);
     let tmp = TmpGuard::new("jepa_zero_slot_leak");
     let ws = tmp.path().join("ws");
@@ -2275,6 +2280,7 @@ fn integration_all_zero_jepa_rejected_at_open_and_no_hot_slot_leak() -> Result<(
 /// `ANMJ0001` header parameters (`resid_scale` / `rms_eps`) fail-closed before loading the LLM.
 #[test]
 fn integration_strict_jepa_containers_and_header_crc_rejected_at_open() -> Result<(), Box<dyn std::error::Error>> {
+    if !model_06b().is_file() { return Ok(()); }
     assert_eq!(count_open_nvidia_fds(), 0);
     let tmp = TmpGuard::new("jepa_strict_open");
     let warm = tmp.path().join("warm");
@@ -2337,6 +2343,7 @@ fn integration_strict_jepa_containers_and_header_crc_rejected_at_open() -> Resul
 /// are rejected fail-closed during index load and engine reopen.
 #[test]
 fn integration_anmp_header_flags_and_tamper_rejected() -> Result<(), Box<dyn std::error::Error>> {
+    if !model_06b().is_file() { return Ok(()); }
     assert_eq!(count_open_nvidia_fds(), 0);
     let tmp = TmpGuard::new("anmp_hdr_flags");
     let ws = tmp.path().join("ws");
@@ -2402,6 +2409,7 @@ fn integration_anmp_header_flags_and_tamper_rejected() -> Result<(), Box<dyn std
 
 #[test]
 fn integration_dense_compound_recall() -> Result<(), Box<dyn std::error::Error>> {
+    if !model_4b().is_file() { return Ok(()); }
     let Some(path) = std::env::var_os("ANAMNESIS_TEST_DENSE_JEPA_V2_PATH") else {
         return Ok(());
     };

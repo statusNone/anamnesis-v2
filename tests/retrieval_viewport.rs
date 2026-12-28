@@ -38,6 +38,7 @@ impl Fixture {
             rel_path: name.into(),
             byte_start: start as u64,
             byte_end: end as u64,
+            whole_file: false,
             expected_sha256: source_sha256,
         };
         let birth_role = BirthRole::External;
@@ -611,6 +612,16 @@ fn isolated_packs_merge_identical_peaks_and_resolve_collisions() {
         .unwrap();
     assert_eq!(scoped.len(), 10);
     assert_eq!(scoped[0].id.pack_id, "small");
+    assert_eq!(scoped[0].bm25_score, merged_needle.1);
+    let mut dense_only = Fixture::new("dense-only-fallback");
+    dense_only.add("extra", "needle");
+    c.mount_pack_with_mode(dense_only.pack_spec("dense"), RetrievalMode::DenseOnly)
+        .unwrap();
+    let after_dense = c
+        .search_packs("needle", None, None, Some(&["small"]), 1)
+        .unwrap();
+    assert_eq!(after_dense[0].bm25_score, merged_needle.1);
+    c.unmount_pack("dense");
     let hits = c.search_packs("needle", None, None, None, 2).unwrap();
     assert_eq!(hits.len(), 2);
     assert!((hits[0].bm25_score - hits[1].bm25_score).abs() < 1e-12);
@@ -963,6 +974,7 @@ fn routing_aligns_queries_in_either_direction() -> Result<()> {
             samples.push((name, q));
         }
         for (name, q) in samples {
+            assert!(catalog.route_wpk("unknown", &q, Some(&map), 1).is_err());
             assert_eq!(catalog.route_wpk(from, &q, Some(&map), 1)?, [name.as_str()]);
             assert_ne!(catalog.route_wpk(to, &q, None, 1)?, [name.as_str()]);
         }
@@ -1030,5 +1042,127 @@ fn external_dense_scores_rescue_an_uncorroborated_incidental_match() -> Result<(
     assert!(opts
         .rank_with_query(q, &[bank], &ids, &dense[1..], 2)
         .is_err());
+    Ok(())
+}
+
+#[test]
+fn text_sketch_cosine_survives_second_pack_without_wsig() -> Result<()> {
+    let mut first = Fixture::new("sketch-first");
+    let mut second = Fixture::new("sketch-second");
+    let id = first.add("quantum", "quantum entanglement photons");
+    second.add("other", "quartz granite");
+    let mut catalog = PackCatalog::new();
+    catalog.mount_pack(first.pack_spec("physics"))?;
+    let score = |c: &PackCatalog| -> Result<f32> {
+        let hits = c.search_packs("quantumz entanglem photonss", None, None, None, 2)?;
+        Ok(hits
+            .iter()
+            .find(|h| h.id.pointer_id == id)
+            .unwrap()
+            .dense_score)
+    };
+    let before = score(&catalog)?;
+    assert!(before > 0.);
+    catalog.mount_pack(second.pack_spec("rocks"))?;
+    assert_eq!(score(&catalog)?, before);
+    Ok(())
+}
+
+#[test]
+fn void_penalty_counts_each_verified_identifier_once() -> Result<()> {
+    let mut f = Fixture::new("joint-coverage");
+    f.add("a", "Alice quartz Q2-report v2-alpha 2024-summary");
+    for (query, penalty) in [
+        ("Alice Q2-report v2-alpha 2024-summary", 0.),
+        ("Alice Q2-paper v2-other 2024-detail", 1.5),
+        ("Joseph Q2-paper v2-other 2024-detail", 2.),
+        ("ammonite fossils pterodactyl", 2.),
+    ] {
+        let (_, score) = f
+            .index
+            .search_with_void_under_root(&f.policy, query, None, None, 1)?;
+        let raw = EpistemicVoidSignal::from_scores(
+            score.bm25_peak,
+            score.dense_peak,
+            score.z_bm25,
+            score.z_dense,
+            score.channels_disagree,
+        )?;
+        assert!(
+            (raw.presence_score - score.presence_score - penalty).abs() < 1e-5,
+            "{query}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn viewport_accepts_identical_file_replacement(
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let mut f = Fixture::new("same-bytes");
+    let id = f.add("a", "replacement has identical bytes");
+    fs::write(f.dir.join("copy"), fs::read(f.dir.join("a"))?)?;
+    fs::rename(f.dir.join("copy"), f.dir.join("a"))?;
+    assert_eq!(
+        f.view(id, "", Default::default())?.center_text,
+        "replacement has identical bytes"
+    );
+    Ok(())
+}
+
+#[test]
+fn mount_pack_via_parent_alias_and_dotdot() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let mut pack = Fixture::new("pack-target");
+    let staging = Fixture::new("alias-root");
+    let mut spec = pack.pack_spec("alias");
+    let id = pack.add("a", "Orion telescope");
+    pack.pack_spec("alias");
+    symlink(pack.dir.parent().unwrap(), staging.dir.join("parent"))?;
+    fs::create_dir(staging.dir.join("sub"))?;
+    spec.root = staging
+        .dir
+        .join("sub/../parent")
+        .join(pack.dir.file_name().unwrap());
+    let mut catalog = PackCatalog::new();
+    catalog.mount_pack(spec)?;
+    let (hits, _) = catalog.search_packs_with_void("Orion", None, None, None, 1)?;
+    assert_eq!(hits[0].id.pointer_id, id);
+    Ok(())
+}
+
+#[test]
+fn unseen_identifiers_separate_forty_synthetic_pairs() -> Result<()> {
+    let mut f = Fixture::new("paired-identifiers");
+    let domains = [
+        "medical lot",
+        "git revision",
+        "CVE record",
+        "flight",
+        "firmware",
+    ];
+    let mut pairs = Vec::new();
+    for (d, domain) in domains.iter().enumerate() {
+        for i in 0..8 {
+            let serial = 78132 + d * 823 + i * 31;
+            let key = match d {
+                0 => format!("MD-{serial}"),
+                1 => format!("{:08x}", serial * 103),
+                2 => format!("CVE-2021-{serial}"),
+                3 => format!("KT{serial}"),
+                _ => format!("v2.7.{serial}"),
+            };
+            let exact = format!("{domain} {key}");
+            pairs.push((exact.clone(), format!("{domain} {key}9")));
+            f.add(&serial.to_string(), &exact);
+        }
+    }
+    let score = |query| {
+        f.index
+            .search_with_void_under_root(&f.policy, query, None, None, 1)
+            .map(|(_, s)| s.void_score)
+    };
+    let positives: Vec<_> = pairs.iter().map(|(q, _)| score(q)).collect::<Result<_>>()?;
+    let negatives: Vec<_> = pairs.iter().map(|(_, q)| score(q)).collect::<Result<_>>()?;
+    assert!(negatives.iter().all(|n| positives.iter().all(|p| n > p)));
     Ok(())
 }

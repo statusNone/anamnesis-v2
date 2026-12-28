@@ -32,6 +32,7 @@ fn independent_channels_and_portable_packs() -> Result<()> {
             rel_path: path.into(),
             byte_start: 0,
             byte_end: text.len() as u64,
+            whole_file: false,
             expected_sha256: digest,
         };
         let id = PointerId::derive(&source, BirthRole::External);

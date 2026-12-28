@@ -147,7 +147,8 @@ pub struct AnamnesisV2Engine<B = FoveaKv> {
     index_filename: Option<String>,
     step_counter: u64,
     band1_pool_cap: u32,
-    band1_max_slots: u32,
+    pub(crate) band1_max_slots: u32,
+    stale_pages: HashMap<PointerId, String>,
     tier0_hits: u64,
     tier1_loads: u64,
     tier2_wakeups: u64,
@@ -167,8 +168,11 @@ impl AnamnesisV2Engine {
 }
 
 impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
-    pub fn with_backend(cfg: EngineConfig, backend: B) -> Result<Self> {
-        Self::initialize(cfg, ResearchOptions::default(), |_| Ok(backend))
+    pub fn with_backend(cfg: EngineConfig, mut backend: B) -> Result<Self> {
+        Self::initialize(cfg, ResearchOptions::default(), |resolved| {
+            backend.configure_layers(resolved.gaze_layer, resolved.wsig_layer)?;
+            Ok(backend)
+        })
     }
 
     fn initialize(mut cfg: EngineConfig, research: ResearchOptions,
@@ -271,7 +275,7 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
                 "backend rope_bokeh capability disagrees with architecture".into(),
             ));
         }
-        if cfg.profile_path.is_some() && arch.rope_bokeh_supported != (delta > 0) {
+        if cfg.profile_path.is_some() && !arch.rope_bokeh_supported && delta > 0 {
             return Err(Error::InvalidArg(
                 "profile bokeh mode disagrees with model".into(),
             ));
@@ -322,7 +326,7 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
             anchor_rows: HashMap::new(),
             bokeh_delta: if arch.rope_bokeh_supported { delta } else { 0 },
             arch,
-            layers: (cfg.fovea_cfg.gaze_layer, cfg.fovea_cfg.wsig_layer),
+            layers: (model_info.resolved_gaze_layer as i32, model_info.resolved_wsig_layer as i32),
             fovea,
             model_info,
             n_gpu_layers: cfg.n_gpu_layers,
@@ -337,6 +341,7 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
             step_counter: restored_step,
             band1_pool_cap: cfg.fovea_cfg.band1_pool_cap,
             band1_max_slots: cfg.fovea_cfg.band1_max_slots,
+            stale_pages: HashMap::new(),
             tier0_hits: 0,
             tier1_loads: 0,
             tier2_wakeups: 0,
@@ -599,6 +604,7 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
 
     /// Explicitly tombstones a pointer, evicting its Hot Band-1 slot and Warm CKVP file.
     pub fn tombstone_pointer(&mut self, pointer_id: PointerId) -> Result<TombstoneEffect> {
+        self.release_stale_page(pointer_id)?;
         tombstone_pointer(
             &mut self.fovea,
             &mut self.index,
@@ -653,6 +659,7 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
             rel_path: norm,
             byte_start,
             byte_end,
+            whole_file: range.is_none(),
             expected_sha256,
         };
         self.ingest_source(source, birth_role, encode_immediately)
@@ -1013,9 +1020,22 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
         Ok(new_state)
     }
 
+    fn release_stale_page(&mut self, id: PointerId) -> Result<()> {
+        if let Some(page) = self.stale_pages.get(&id) {
+            match self.fovea.pool_evict(page) {
+                Ok(()) => (),
+                Err(e) if e.status == fovea_kv::Status::NotFound => (),
+                Err(e) => return Err(e.into()),
+            }
+            self.stale_pages.remove(&id);
+        }
+        Ok(())
+    }
+
     /// Demotes a pointer from Tier 0 or Tier 1 all the way to Tier 2 `ColdDormant`
     /// (0 KV bytes in RAM AND 0 KV bytes on disk).
     pub fn demote_to_cold(&mut self, pointer_id: PointerId) -> Result<u64> {
+        self.release_stale_page(pointer_id)?;
         let prev = match self.index.get(&pointer_id) {
             Some(r) => r.state.clone(),
             None => return Err(Error::NotFound(pointer_id.to_hex())),
@@ -1052,6 +1072,17 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
     }
 
     pub fn unmount_all_hot(&mut self) -> Result<()> {
+        for id in self.stale_pages.keys().copied().collect::<Vec<_>>() {
+            if let Some(page) = self.stale_pages.get(&id) {
+                match self.fovea.pool_set_state(page, fovea_kv::PageMode::Inactive, 0) {
+                    Ok(_) => (),
+                    Err(e) if e.status == fovea_kv::Status::NotFound => {
+                        self.stale_pages.remove(&id);
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
         let hot_ids: Vec<(PointerId, String, u32)> = self
             .index
             .records()
@@ -1160,9 +1191,8 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
                 ..
             } => {
                 if let PointerState::HotKv { ref page_id, .. } = rec_clone.state {
-                    let _ = self
-                        .fovea
-                        .pool_set_state(page_id, fovea_kv::PageMode::Inactive, 0);
+                    self.fovea.pool_set_state(page_id, fovea_kv::PageMode::Inactive, 0)?;
+                    self.stale_pages.insert(pointer_id, page_id.clone());
                 }
                 if let Some(rec) = self.index.get_mut(&pointer_id) {
                     rec.state = PointerState::Stale {
@@ -1177,13 +1207,7 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
                 });
             }
             CoherencyStatus::Missing { detail, .. } => {
-                let _ = tombstone_pointer(
-                    &mut self.fovea,
-                    &mut self.index,
-                    &mut self.warm,
-                    &self.policy,
-                    pointer_id,
-                );
+                self.tombstone_pointer(pointer_id)?;
                 return Err(Error::SourceMissing {
                     pointer_id: pointer_id.to_hex(),
                     detail,
@@ -1194,13 +1218,7 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
                 observed_size,
                 ..
             } => {
-                let _ = tombstone_pointer(
-                    &mut self.fovea,
-                    &mut self.index,
-                    &mut self.warm,
-                    &self.policy,
-                    pointer_id,
-                );
+                self.tombstone_pointer(pointer_id)?;
                 return Err(Error::SourceTruncated {
                     path: rec_clone.source.descriptor(),
                     expected_end,
@@ -1208,26 +1226,14 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
                 });
             }
             CoherencyStatus::NotRegularFile { kind, .. } => {
-                let _ = tombstone_pointer(
-                    &mut self.fovea,
-                    &mut self.index,
-                    &mut self.warm,
-                    &self.policy,
-                    pointer_id,
-                );
+                self.tombstone_pointer(pointer_id)?;
                 return Err(Error::NotRegularFile {
                     path: rec_clone.source.descriptor(),
                     kind,
                 });
             }
             CoherencyStatus::OutsideAllowedRoot { .. } => {
-                let _ = tombstone_pointer(
-                    &mut self.fovea,
-                    &mut self.index,
-                    &mut self.warm,
-                    &self.policy,
-                    pointer_id,
-                );
+                self.tombstone_pointer(pointer_id)?;
                 return Err(Error::PathOutsideAllowedRoot {
                     path: rec_clone.source.descriptor(),
                 });
@@ -1396,13 +1402,7 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
                 ..
             } => {
                 // Never silently expand or truncate an indexed byte slice — tombstone cleanly.
-                let _ = tombstone_pointer(
-                    &mut self.fovea,
-                    &mut self.index,
-                    &mut self.warm,
-                    &self.policy,
-                    pointer_id,
-                );
+                self.tombstone_pointer(pointer_id)?;
                 return Err(Error::SourceTruncated {
                     path: old_rec.source.descriptor(),
                     expected_end,
@@ -1410,39 +1410,21 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
                 });
             }
             CoherencyStatus::Missing { detail, .. } => {
-                let _ = tombstone_pointer(
-                    &mut self.fovea,
-                    &mut self.index,
-                    &mut self.warm,
-                    &self.policy,
-                    pointer_id,
-                );
+                self.tombstone_pointer(pointer_id)?;
                 return Err(Error::SourceMissing {
                     pointer_id: pointer_id.to_hex(),
                     detail,
                 });
             }
             CoherencyStatus::NotRegularFile { kind, .. } => {
-                let _ = tombstone_pointer(
-                    &mut self.fovea,
-                    &mut self.index,
-                    &mut self.warm,
-                    &self.policy,
-                    pointer_id,
-                );
+                self.tombstone_pointer(pointer_id)?;
                 return Err(Error::NotRegularFile {
                     path: old_rec.source.descriptor(),
                     kind,
                 });
             }
             CoherencyStatus::OutsideAllowedRoot { .. } => {
-                let _ = tombstone_pointer(
-                    &mut self.fovea,
-                    &mut self.index,
-                    &mut self.warm,
-                    &self.policy,
-                    pointer_id,
-                );
+                self.tombstone_pointer(pointer_id)?;
                 return Err(Error::PathOutsideAllowedRoot {
                     path: old_rec.source.descriptor(),
                 });
@@ -1472,10 +1454,11 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
 
         let caps = self.fovea.capabilities();
         let compare_focus = if !keep_old_as_bokeh_compare { None }
-            else if caps.rope_bokeh { Some(crate::OpticalFocus::RopeBokeh(self.bokeh_delta as u32)) }
+            else if self.bokeh_delta > 0 && self.fovea.arch_info()?.rope_bokeh_supported { Some(crate::OpticalFocus::RopeBokeh(self.bokeh_delta as u32)) }
             else if caps.nope_dimmer { Some(crate::OpticalFocus::NopeDimmer(1.0)) }
             else { None };
         if let Some(page_id) = existing_hot_pid {
+            self.stale_pages.insert(pointer_id, page_id.clone());
             if let Some(focus) = compare_focus {
                 if matches!(focus, crate::OpticalFocus::NopeDimmer(_)) {
                     self.fovea.pool_set_state(&page_id, fovea_kv::PageMode::Inactive, 0)?;
@@ -1484,7 +1467,7 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
                 old_bokeh_page_id = Some(page_id);
                 old_bokeh_delta = caps.rope_bokeh.then_some(self.bokeh_delta);
             } else {
-                self.fovea.pool_evict(&page_id)?;
+                self.release_stale_page(pointer_id)?;
             }
         } else if let Some(warm_info) = self.warm.get(&pointer_id).cloned() {
             if let Some(focus) = compare_focus {
@@ -1498,6 +1481,7 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
                 let fd_path = format!("/proc/self/fd/{}", verified_file.as_raw_fd());
                 let _ = self.fovea.pool_load_ckvp(&old_pid, &fd_path)?;
                 drop(verified_file);
+                self.stale_pages.insert(pointer_id, old_pid.clone());
                 self.fovea
                     .focus(&old_pid, focus)?;
                 let _ = self.warm.remove_warm(&pointer_id, &self.policy)?;
@@ -1508,18 +1492,19 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
             }
         }
 
-        // Preserve exact [byte_start, byte_end) slice coordinates across stale refresh.
+        // Fixed slices retain their bounds. Whole files follow the current end of file.
         let new_pointer_id = match &old_rec.source {
             SourceRef::LocalFile {
                 root_id,
                 rel_path,
                 byte_start,
                 byte_end,
+                whole_file,
                 ..
             } => self.ingest_local_file_rel(
                 root_id,
                 rel_path,
-                Some((*byte_start, *byte_end)),
+                (!whole_file).then_some((*byte_start, *byte_end)),
                 old_rec.birth_role,
                 true,
             )?,
@@ -1557,8 +1542,8 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
             old_sha256,
             new_sha256: new_rec_sha,
             new_page_id: outcome.page_id,
-            old_bokeh_page_id,
-            old_bokeh_delta,
+            old_bokeh_page_id: old_bokeh_page_id.filter(|_| self.stale_pages.contains_key(&pointer_id)),
+            old_bokeh_delta: old_bokeh_delta.filter(|_| self.stale_pages.contains_key(&pointer_id)),
         }))
     }
 
@@ -1566,21 +1551,10 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
         if !capture {
             return Ok(None);
         }
-        self.fovea.stream_reset()?;
-        self.fovea.stream_begin(text)?;
-        let mut gcfg = GenConfig::default();
-        gcfg.max_tokens = 1;
-        gcfg.temperature = 0.0;
-        gcfg.capture_gaze = false;
-        gcfg.capture_wsig = true;
-        gcfg.capture_eplh = false;
-        let res = self.fovea.stream_generate(&gcfg)?;
-        self.fovea.stream_reset()?;
-        if res.query_wsig.is_empty() {
-            Ok(None)
-        } else {
-            self.project_wsig(&res.query_wsig).map(Some)
-        }
+        let ids = self.fovea.tokenize(text, false)?;
+        if ids.is_empty() || !self.fovea.capabilities().wsig_tap { return Ok(None); }
+        let sig = self.fovea.query_wsig(&ids)?;
+        self.project_wsig(&sig).map(Some)
     }
 
     pub fn hybrid_retrieve(
@@ -1715,7 +1689,7 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
                 reinforcements.push(GazeReinforcement {
                     pointer_id: rec.pointer_id,
                     page_id: g.label.clone(),
-                    norm_mass: g.raw_mass,
+                    norm_mass: g.norm_mass,
                     updated_peak_gaze_mass: rec.peak_gaze_mass,
                     access_count: rec.access_count,
                 });
@@ -1740,7 +1714,7 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
             .index_filename
             .as_deref()
             .map(|fname| (ROOT_INDEX, fname));
-        gc_sweep(
+        let result = gc_sweep(
             &mut self.fovea,
             &mut self.index,
             &mut self.warm,
@@ -1749,7 +1723,20 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
             self.step_counter,
             observed_now_ns,
             idx_loc,
-        )
+        );
+        // A sweep can compact a stale record or return an I/O error after tombstoning it.
+        let detached: Vec<_> = self.stale_pages.keys().copied().filter(|id| {
+            self.index.get(id).is_none_or(|r| matches!(r.state, PointerState::Tombstoned))
+        }).collect();
+        let mut released = 0;
+        for id in detached {
+            self.release_stale_page(id)?;
+            released += 1;
+        }
+        result.map(|mut stats| {
+            stats.hot_evicted += released;
+            stats
+        })
     }
 
     pub fn tier_accounting(&self) -> Result<TierAccounting> {
@@ -1768,7 +1755,7 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
         }
         Ok(TierAccounting {
             tier0_hot_slots: st.slots_used,
-            tier0_hot_tokens: st.band1_mounted_tokens.saturating_add(st.band1_pinned_tokens),
+            tier0_hot_tokens: st.band1_pinned_tokens,
             tier0_mounted_tokens: st.band1_mounted_tokens,
             tier0_pool_cap: st.band1_pool_cap,
             tier1_warm_files: warm_files,
@@ -1789,7 +1776,7 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
     ) -> Result<()> {
         loop {
             let st = self.fovea.pool_stats()?;
-            let hot_tokens = st.band1_mounted_tokens.saturating_add(st.band1_pinned_tokens);
+            let hot_tokens = st.band1_pinned_tokens;
             let slot_ok = st.slots_used < self.band1_max_slots;
             let cap_ok = hot_tokens
                 .checked_add(needed_tokens)
@@ -1797,6 +1784,10 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
                 .unwrap_or(false);
             if slot_ok && cap_ok {
                 return Ok(());
+            }
+            if let Some(id) = self.stale_pages.keys().filter(|id| !protected.contains(id)).min().copied() {
+                self.release_stale_page(id)?;
+                continue;
             }
             let victim = self.select_hot_victim(protected);
             match victim {

@@ -332,8 +332,8 @@ impl PointerIndex {
         k: usize,
     ) -> Result<(Vec<TracedSaturatedHit>, EpistemicVoidSignal)> {
         let (mut hits, mut signal) = self.search_with_void(text, wsig, projector, k.max(1))?;
-        if let Some(record) = hits.first().and_then(|h| self.get(&h.hit.pointer_id)) {
-            signal = signal.verify_compounds(text, record, policy)?;
+        if let Some(h) = hits.first() {
+            signal = signal.verify_compounds(text, self, h.hit.pointer_id, policy, None)?;
         }
         hits.truncate(k);
         Ok((hits, signal))
@@ -580,7 +580,14 @@ impl PointerIndex {
         }
         let mut spaces = HashMap::with_capacity(grouped.len());
         for (key, items) in grouped {
-            spaces.insert(key, build_space_entries(&items, false));
+            let entries = if key.0 == JepaSourceTag::TextSketch512 as u8 {
+                items.iter().map(|(ordinal, bits)| (*ordinal, DebiasedSpaceEntry {
+                    vec: decode_unit_f32(bits), r_t_penalty: 0.,
+                })).collect()
+            } else {
+                build_space_entries(&items, false)
+            };
+            spaces.insert(key, entries);
         }
         DenseDebiasCache {
             revision: self.revision,
@@ -1208,9 +1215,10 @@ fn encode_record(rec: &PointerRecord) -> Result<Vec<u8>> {
             rel_path,
             byte_start,
             byte_end,
+            whole_file,
             ..
         } => {
-            out.push(0);
+            out.push(if *whole_file { 4 } else { 0 });
             push_str(&mut out, root_id)?;
             push_str(&mut out, rel_path)?;
             out.extend_from_slice(&byte_start.to_le_bytes());
@@ -1342,14 +1350,20 @@ fn decode_record(buf: &[u8]) -> Result<PointerRecord> {
 
     let src_tag = cur.read_u8()?;
     let source = match src_tag {
-        0 => {
+        0 | 4 => {
             let root_id = cur.read_str()?;
             let rel_path = normalize_rel_path(&cur.read_str()?)?;
+            let byte_start = cur.read_u64()?;
+            let byte_end = cur.read_u64()?;
+            if src_tag == 4 && byte_start != 0 {
+                return Err(Error::CorruptFormat("whole-file range starts after zero".into()));
+            }
             SourceRef::LocalFile {
                 root_id,
                 rel_path,
-                byte_start: cur.read_u64()?,
-                byte_end: cur.read_u64()?,
+                byte_start,
+                byte_end,
+                whole_file: src_tag == 4,
                 expected_sha256: source_sha256,
             }
         }
@@ -1541,6 +1555,7 @@ mod tests {
             rel_path: "x.txt".into(),
             byte_start: 0,
             byte_end: 5,
+            whole_file: false,
             expected_sha256: sha,
         };
         let bad_rec = PointerRecord {
@@ -1578,6 +1593,7 @@ mod tests {
             rel_path: "a.txt".into(),
             byte_start: 0,
             byte_end: 5,
+            whole_file: false,
             expected_sha256: sha_a,
         };
         let src_b = SourceRef::LocalFile {
@@ -1585,6 +1601,7 @@ mod tests {
             rel_path: "b.txt".into(),
             byte_start: 0,
             byte_end: 5,
+            whole_file: false,
             expected_sha256: sha_b,
         };
         let fp_a = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
@@ -1692,6 +1709,7 @@ mod tests {
                 rel_path: name,
                 byte_start: 0,
                 byte_end: 10,
+                whole_file: false,
                 expected_sha256: sha,
             };
             let pid = PointerId::derive(&src, BirthRole::External);
@@ -1723,6 +1741,7 @@ mod tests {
             rel_path: "hub.txt".into(),
             byte_start: 0,
             byte_end: 13,
+            whole_file: false,
             expected_sha256: hub_sha,
         };
         let hub_pid = PointerId::derive(&hub_src, BirthRole::External);
@@ -1753,6 +1772,7 @@ mod tests {
             rel_path: "target_sem.txt".into(),
             byte_start: 0,
             byte_end: 24,
+            whole_file: false,
             expected_sha256: tgt_sha,
         };
         let tgt_pid = PointerId::derive(&tgt_src, BirthRole::External);
@@ -1806,6 +1826,7 @@ mod tests {
             rel_path: "book_ch4.txt".into(),
             byte_start: 0,
             byte_end: 15,
+            whole_file: false,
             expected_sha256: ch1_sha,
         };
         let ch1_pid = PointerId::derive(&ch1_src, BirthRole::External);
@@ -1815,6 +1836,7 @@ mod tests {
             rel_path: "book_ch4.txt".into(),
             byte_start: 15,
             byte_end: 30,
+            whole_file: false,
             expected_sha256: ch2_sha,
         };
         let ch2_pid = PointerId::derive(&ch2_src, BirthRole::External);

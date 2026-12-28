@@ -30,7 +30,7 @@ pub struct DenseHit {
 }
 
 /// Additive options preserve exhaustive v1.4 configuration literals.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct GateOptions {
     pub fusion: SaturationGateConfig,
     pub diversify_top2_on_disagreement: bool,
@@ -67,11 +67,14 @@ pub struct GateTrace {
 // Population moments of the strongest active scores. Normalizing by the
 // largest magnitude first keeps tiny and very large scales equivalent.
 fn shape(scores: impl Iterator<Item = f64>) -> (f64, bool) {
-    let v: Vec<_> = scores.filter(|x| *x != 0.).take(32).collect();
+    let v: Vec<_> = scores.take(32).collect();
     let &[peak, second, ..] = v.as_slice() else {
         return (0., false);
     };
     let scale = v.iter().map(|x| x.abs()).fold(0., f64::max);
+    if scale == 0. {
+        return (0., false);
+    }
     let mean = v.iter().map(|x| x / scale).sum::<f64>() / v.len() as f64;
     let sd = (v.iter().map(|x| (x / scale - mean).powi(2)).sum::<f64>() / v.len() as f64).sqrt();
     if sd == 0. || v.first() == v.last() {
@@ -117,7 +120,24 @@ impl Default for SaturationGateConfig {
     }
 }
 
+impl Default for GateOptions {
+    fn default() -> Self {
+        Self {
+            fusion: SaturationGateConfig::query_aware(),
+            diversify_top2_on_disagreement: false,
+        }
+    }
+}
+
 impl SaturationGateConfig {
+    /// Defaults for raw query text with corpus coverage and corroboration.
+    pub fn query_aware() -> Self {
+        Self {
+            blind_w_bm25: 0.0,
+            ..Self::default()
+        }
+    }
+
     pub fn with_top2_diversity(self, enabled: bool) -> GateOptions {
         GateOptions {
             fusion: self,
@@ -259,7 +279,10 @@ impl GateOptions {
         let dense_active = eligible
             .next()
             .is_some_and(|first| eligible.any(|d| d != first));
-        let (regime, w) = if leader_coverage.is_some() && !dense_active {
+        let (z_bm25, bm25_sharp) = shape(pool.iter().map(|&i| bm[i]));
+        let (regime, w) = if peak == 0. && !dense_active {
+            (RetrievalRegime::Blind, self.fusion.blind_w_bm25)
+        } else if leader_coverage.is_some() && !dense_active {
             (RetrievalRegime::Sharp, 1.)
         } else if !reliable
             && peak >= self.fusion.tau_low
@@ -269,16 +292,9 @@ impl GateOptions {
             // Only a corroborated or well-covered leader may narrow the pool.
             (RetrievalRegime::Sharp, self.fusion.sharp_w_bm25)
         } else if !reliable || (leader_coverage.is_some() && peak < self.fusion.tau_low) {
-            (RetrievalRegime::Blind, 0.)
+            (RetrievalRegime::Blind, self.fusion.blind_w_bm25)
         } else if peak < self.fusion.tau_low {
-            (
-                RetrievalRegime::Blind,
-                if peak == 0. {
-                    0.
-                } else {
-                    self.fusion.blind_w_bm25
-                },
-            )
+            (RetrievalRegime::Blind, self.fusion.blind_w_bm25)
         } else if pool
             .get(2)
             .is_some_and(|&i| bm[i] / peak >= self.fusion.tau_sat)
@@ -303,7 +319,6 @@ impl GateOptions {
             semantic.truncate(32);
         }
         semantic.sort_unstable_by(by_dense);
-        let (z_bm25, bm25_sharp) = shape(pool.iter().map(|&i| bm[i]));
         let (z_jepa, dense_sharp) = shape(semantic.iter().map(|&i| f64::from(dense[i])));
         let leader = semantic.first().copied().filter(|&i| dense[i] > 0.);
         let channels_disagree = peak > 0. && leader.is_some_and(|i| i != lexical);
@@ -733,6 +748,50 @@ impl<B: crate::FoveaBackend> AnamnesisEngine<B> {
 #[cfg(test)]
 mod lexical_evidence_tests {
     use super::*;
+
+    #[test]
+    fn explicit_blind_weight_applies_to_query_and_scalar_fusion() -> Result<()> {
+        let ids = [PointerId([0; 16]), PointerId([1; 16])];
+        for weight in [0.0, 0.15, 0.75, 1.0] {
+            let mut options = GateOptions::default();
+            options.fusion.blind_w_bm25 = weight;
+            for coverage in [None, Some((1.0, false))] {
+                let rows =
+                    options.fuse_with_coverage(&ids, &[2.0, 0.0], &[0.0, 1.0], None, 2, |_| {
+                        coverage
+                    })?;
+                for row in rows {
+                    assert_eq!(row.regime, RetrievalRegime::Blind);
+                    let expected = if row.hit.pointer_id == ids[0] {
+                        weight
+                    } else {
+                        1.0 - weight
+                    };
+                    assert_eq!(row.hit.hybrid_score, expected as f32);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_lexical_needles_and_empty_bank_shape() -> Result<()> {
+        let ids: Vec<_> = (0..32).map(|i| PointerId([i; 16])).collect();
+        let mut scores = vec![0.; ids.len()];
+        let dense = vec![0.; ids.len()];
+        for hits in 1..=4 {
+            scores[..hits].fill(0.1);
+            scores[0] = 50.;
+            let row = &GateOptions::default().fuse(&ids, &scores, &dense, None, 1)?[0];
+            assert!(row.trace.bm25_sharp);
+        }
+        scores.fill(0.);
+        let row =
+            &GateOptions::default()
+                .fuse_with_coverage(&ids, &scores, &dense, None, 1, |_| Some((1., false)))?[0];
+        assert_eq!(row.regime, RetrievalRegime::Blind);
+        Ok(())
+    }
 
     #[test]
     fn dense_leader_survives_unrelated_lexical_pool_and_weak_peak() -> Result<()> {

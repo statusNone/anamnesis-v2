@@ -39,11 +39,6 @@ fn answer(
     closed: bool,
 ) -> Result<String, Box<dyn std::error::Error>> {
     let driver = engine.fovea_mut();
-    driver.stream_append(QUERY)?;
-    assert_eq!(
-        driver.pool_stats()?.band2_tokens as usize,
-        driver.tokenize(QUERY, false)?.len()
-    );
     let mut gen = fovea_kv::GenConfig::default();
     gen.max_tokens = [" Wave.", " Steel."]
         .iter()
@@ -53,7 +48,26 @@ fn answer(
         .max()
         .unwrap() as u32
         + 16;
-    let res = driver.stream_generate(&gen)?;
+    let (res, reinforced) = engine.generate_and_reinforce(QUERY, &gen)?;
+    for row in &reinforced {
+        let gaze = res
+            .page_gaze
+            .iter()
+            .find(|g| g.label == row.page_id)
+            .unwrap();
+        assert_eq!(row.norm_mass, gaze.norm_mass);
+    }
+    if !closed {
+        assert!(!reinforced.is_empty());
+        let before = engine.fovea().pool_stats()?;
+        let logits = engine.fovea().get_logits()?;
+        engine.hybrid_retrieve("plating", true, 1)?;
+        assert_eq!(
+            engine.fovea().pool_stats()?.band2_tokens,
+            before.band2_tokens
+        );
+        assert_eq!(engine.fovea().get_logits()?, logits);
+    }
     assert_eq!(res.query_wsig.len(), 3072);
     assert!(
         res.query_wsig.iter().all(|x| x.is_finite())
@@ -126,7 +140,6 @@ fn dory_file_recall_and_supersession() -> Result<(), Box<dyn std::error::Error>>
     let mut engine = AnamnesisV2Engine::with_backend(cfg, backend)?;
     assert_eq!(engine.model_info().open_nvidia_fds, 0);
     engine.set_sinks_text(SINK)?;
-    engine.fovea_mut().stream_begin("")?;
     let closed = answer(&mut engine, true)?;
     assert_ne!(closed, "Wave");
     assert_ne!(closed, "Steel");
@@ -134,7 +147,7 @@ fn dory_file_recall_and_supersession() -> Result<(), Box<dyn std::error::Error>>
     let path = root.0.join("vessel.txt");
     fs::write(
         &path,
-        "Entry: The hull plating of vessel Kestrel-7 is Wave. \n",
+        "Entry: The hull plating of vessel Kestrel-7 is Wave.\n",
     )?;
     let id = engine.ingest_local_file_rel(
         ROOT_WORKSPACE,
@@ -146,15 +159,9 @@ fn dory_file_recall_and_supersession() -> Result<(), Box<dyn std::error::Error>>
     let hits =
         engine.search_saturated("hull plating vessel Kestrel-7", true, Default::default(), 1)?;
     assert_eq!(hits[0].hit.pointer_id, id);
-    engine.fovea_mut().stream_begin("")?;
     let hot = engine.recall_and_mount(hits[0].hit.pointer_id, MountMode::Sharp, 0)?;
     let sharp = answer(&mut engine, false)?;
     assert_eq!(sharp, "Wave");
-    engine.fovea_mut().stream_reset()?;
-    engine
-        .fovea_mut()
-        .pool_set_state(&hot.page_id, fovea_kv::PageMode::Inactive, 0)?;
-    engine.fovea_mut().stream_begin("")?;
     fs::write(
         &path,
         "Entry: The hull plating of vessel Kestrel-7 is Steel.\n",

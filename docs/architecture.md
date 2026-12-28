@@ -4,6 +4,8 @@
   <img src="architecture.svg" alt="Anamnesis v2 4-layer architecture over fovea-kv and stock llama.cpp" width="100%">
 </p>
 
+A Band-1 mount supplies encoded page tokens through shared KV cells. They count against the model context and consume attention FLOPs at every decode step. Reusing a page saves Band-2 prompt tokens and repeated prefill.
+
 ## On-disk formats
 
 | Magic | Contents and validation |
@@ -12,6 +14,8 @@
 | `ANMB0001` | Ordered corpus digest, varint document lengths and sorted term hashes with delta-coded posting lists and term frequencies. CRC-32 and SHA-256 cover the body. [Posting-list codec](../src/bm25/sidecar.rs) |
 | `ANMW0001` | Input/output dimensions and flags precede an optional FP32 centering mean and row-major FP16 or FP32 basis. The 256-D projected centroid payload is 256 B in scaled INT8 or 512 B in FP16. [Projection and card types](../src/wpk.rs) |
 | `ANMX0001` | Dimension, precision and length-prefixed source and target spine IDs precede an orthogonal map. A 256×256 FP16 matrix occupies 128 KiB before headers and CRC. Both matrix formats use little-endian values and a trailing CRC-32. [Alignment codec](../src/wpk.rs) |
+
+New whole-file local pointers follow edits to the full file. Older local records and explicit slices retain their original byte bounds. Re-ingest an old pointer with `range = None` to track whole-file length changes.
 
 Across packs, `PackCatalog` rescales lexical peaks to a common pack-size IDF scale before fusing candidates. A learned Procrustes map can rotate a projected query into another model’s coordinate system for card routing. The map is specific to the two spines and layers.
 
@@ -34,7 +38,7 @@ let engine = AnamnesisV2Engine::open(cfg)?;
 
 ## Calibration and revision-aware recall
 
-Use the Rust binding and native library from `fovea-kv` v2.3.0. `EngineConfig::cpu_default` still starts with zero offloaded layers and no profile. Existing exhaustive Rust struct literals need two more fields, `profile_path: None` and `profile_strict_hash: true`. The `ANMP0002` v4 and `ANMB0001` layouts, dynamic viewports and `SearchHit` are unchanged.
+Use the Rust binding and native library from `fovea-kv` v2.3.1. `EngineConfig::cpu_default` still starts with zero offloaded layers and no profile. Existing exhaustive Rust struct literals need two more fields, `profile_path: None` and `profile_strict_hash: true`. The ANMP reader preserves fixed byte bounds on legacy local-file records. Newly ingested whole files use a distinct source tag and pointer identity so refresh follows subsequent changes in file length.
 
 ```rust
 use anamnesis_v2::{AnamnesisEngine, EngineConfig, Revision, fovea_kv::Config};
@@ -227,7 +231,7 @@ For precomputed signatures, pass `&[(&str, Option<&[f32]>)]` to `engine.search_h
 Anamnesis v1.8.0 parameterizes the engine over `FoveaBackend`. Its default
 type is the RAII `LlamaFoveaBackend` driver. Use `with_backend(config, backend)`
 for a safe Rust implementation. A C11 plugin can construct a `CBackendAdapter`
-with the unsafe `with_backend` binding to fovea-kv v2.3.0. The constructor's
+with the unsafe `with_backend` binding to fovea-kv v2.3.1. The constructor's
 caller is responsible for callback lifetimes and ownership. Pointer indexing,
 SatGate, source verification and tier accounting use the same engine methods
 for both constructors.

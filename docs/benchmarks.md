@@ -20,6 +20,8 @@ The CPU replay reused the same queries, gold document ordinals and dense vectors
 
 The conceptual set contains 51 distinct target chunks among 16,050 candidates. Its Dory dense-only MRR was .201133, and BGE-large dense-only MRR was .264505. On the separate 189-query archive, Rust 1.8.0 found 150 gold results at rank one (.867535 MRR). Rust 1.9.0 with the original queries and term banks found 151 (.870666 MRR). Replaying just the archived scalar rows retains the 150-hit result. A separate search through mounted `PackCatalog` files measured .721662 BM25 MRR on the standard queries and 24/24 inventory recall at two. The replay used document ordinals to break ties, and the catalog used pack and pointer IDs. These are retrieval and evidence measurements on fixed suites.
 
+On the same frozen score rows, v1.9.1 retained standard Dory SatGate MRR of .770284 and conceptual MRR of .193748 for Dory and .241816 for BGE-large. Inventory retained 24/24 recall at two and 1.000000 void AUROC. The Midas void AUROC rose from .988636 to 1.000000 on 64 present queries and 11 negatives. The 189-query scalar replay retained 150 top-one hits and .867535443 MRR using the legacy blind lexical weight of .15. Query-aware fusion defaults to zero blind lexical weight.
+
 ## CPU demo timing
 
 On a Ryzen 7 8845HS, the Qwen3-0.6B-Q8_0 demo took **24.215 s** from shell launch to exit, including fresh native and Rust release builds, strict model hashing and CPU calibration. The GGUF and toolchain were already installed. Six inference threads ran with `ngl=0` and zero open NVIDIA device descriptors.
@@ -43,13 +45,14 @@ The local RTX 4050 exam used the same 45 questions for every system. The histori
 
 | System | Correct | Band-2 tokens saved | Wins / losses vs text RAG | Exact two-sided McNemar p |
 | --- | ---: | ---: | ---: | ---: |
-| Matched Band-2 Text RAG | 16/45 | Baseline | — | — |
-| Dory 2.0 4B, Pure Auto | **36/45** | **84.5%** | +20 / −0 | 1/524,288 |
+| Qwen3-4B, single-shot Band-2 text RAG | 16/45 | Baseline | — | — |
+| Qwen3-4B, Pure Off (single shot) | 31/45 | — | — | — |
 | Dory 2.0 4B, Shot-1 | 35/45 | 89.7% | — | — |
+| Dory 2.0 4B, Pure Auto | **36/45** | **84.5%** | +20 / −0 | 1/524,288 |
 | Qwen3-4B, Hybrid Auto + JEPA | **33/45** | **81.1%** | +17 / −0 | 1/65,536 |
 | Qwen3-4B, Pure Auto | 32/45 | 81.3% | — | — |
 
-Dory used `PaginatePolicy::Auto` without training or JEPA. It answered **34/35 (97.1%)** single-book, boundary-crossing and abstention questions, and **2/10** two-book questions. Both Qwen Auto arms answered the same 28/40 factual questions. The one-point difference came from how the rubric scored an abstention.
+The 33/45 and 36/45 Auto rows allowed multi-hop pagination. The exam had no paginated Band-2 text RAG baseline. Dory used `PaginatePolicy::Auto` without training or JEPA. It answered **34/35 (97.1%)** single-book, boundary-crossing and abstention questions, and **2/10** two-book questions. Both Qwen Auto arms answered the same 28/40 factual questions. The one-point difference came from how the rubric scored an abstention.
 
 Cold pointers occupied about **1.5 kB each** on both shelves, with zero source prose duplicated in the index. Materializing the raw FP16 KV would take **29,826×** the pointer-index space on five books and **24,282×** on 30 books. Keep the original source files available for cold reads.
 
@@ -64,9 +67,11 @@ Sparse CPU BM25 selected a source pointer and a Chunkless Dynamic Viewport recon
 
 Llama answered **12/12** mounted trials at 128K and 256K, where the framed raw prompts exceeded its context ceiling. At 64K, its median raw prefill was **131.5 s**, or **1,972×** the mounted prefill. On temporal supersession it improved from **0/10** closed-book to **10/10** mounted.
 
-**One-million-token trial.** Glimmer and Llama each recovered the exact code on one shipment. The common baseline was Qwen4 raw at **1,101,135 ms** prefill and **98,864 MiB (96.5 GiB)** sampled peak VRAM. The raw-to-mounted prefill ratios were **21,102×** for Glimmer and **12,904×** for Llama. Glimmer peaked at **18,524 MiB (18.1 GiB)**, giving a **5.3×** raw-to-mounted VRAM ratio. These cross-model ratios exclude retrieval, page encoding and generation.
+**One-million-token trial.** Mounted times cover prefill of the BM25-selected viewport. Glimmer and Llama each recovered the exact code on one shipment. The common baseline was Qwen4 raw at **1,101,135 ms** prefill and **98,864 MiB (96.5 GiB)** sampled peak VRAM. The raw-to-mounted prefill ratios were **21,102×** for Glimmer and **12,904×** for Llama. Glimmer peaked at **18,524 MiB (18.1 GiB)**, giving a **5.3×** raw-to-mounted VRAM ratio. These cross-model ratios exclude retrieval, page encoding and generation.
 
 **What the comparison measures.** Replacing the haystack with a short BM25 viewport drives the prefill speedup over raw attention. The flagship suite had no matched Band-2 text RAG arm. The 30-book exam above supplies the matched-text system comparison. On the B200, `fovea-kv` kept retrieved prose out of Band 2 (`prompt_tokens=62` on Qwen4’s 1M Top-2 trial), achieved **0.0 SHARP logit error** on all three architectures and measured live per-token gaze. The runner recorded `offstage_superseded` when it excluded a stale revision.
+
+**Calibration limits.** Gemma-2-2B-it selected L1, the first global layer, with a margin of 0.004. Twelve of thirteen global layers scored zero on the calibration probes.
 
 **Where readout failed.** With a second, equally SHARP viewport, Llama fell from **23/24 to 9/24**. Reversed shipment codes in its answers are consistent with near-duplicate decoys crowding the target. On the Tier-2 Qwen4-35B-A3B DeltaNet hybrid, the main mounted arm scored **10/24** on rotation and **2/16** on histories. Short-snippet readout varied with provenance and prompt framing.
 
@@ -77,7 +82,7 @@ CPU BM25 and dynamic viewports handle exact needles and symbols without a projec
 ## Cross-model search and revision tracking
 
 - A 256×256 FP16 orthogonal map from Qwen3-4B L30 to Dory 2.0 4B L43 placed 1,998 of 2,000 held-out concepts first and all 2,000 in the top five.
-- Across 46 packs with 16,050 chunks, the zero-training SatGate peak/disagreement signal scored 0.9702 AUROC on Qwen3-4B L30 and 0.9389 on Dory L43. The evaluation compared 64 present queries with 11 off-corpus queries.
+- Across 46 packs with 16,050 chunks, the zero-training SatGate peak/disagreement signal scored 0.9702 AUROC on Qwen3-4B L30 and 0.9389 on Dory L43. Only 11 off-corpus queries served as negatives against 64 present queries, limiting the precision of the Midas AUROC estimate.
 - Across 24 revision chains, Qwen3-4B improved from 18/24 latest-value answers with flat SHARP placement to 24/24 with supersession. Dory improved from 10/24 to 24/24 with superseded pages offstage. [Driver results](https://github.com/statusNone/fovea-kv#optical-isolation-and-temporal-supersession)
 
 ### Gate replay results

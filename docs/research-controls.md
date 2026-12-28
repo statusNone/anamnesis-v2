@@ -2,6 +2,8 @@
 
 ## Research Controls (`RetrievalMode` & `WsigCapturePolicy`)
 
+Record the Band-1 page token count and the costs of retrieval, encoding, mounted prefill and generation separately. Band-1 tokens share the context budget and contribute attention FLOPs even when the Band-2 query contains no retrieved prose.
+
 Research controls keep the existing engine and gate configuration literals. Choose the channels and capture points explicitly for an experiment.
 
 ```rust
@@ -81,3 +83,8 @@ All offline tests enforce `n_gpu_layers = 0` and verify `0` open `/dev/nvidia*` 
 ## Present versus void
 
 `PointerIndex::search_with_void` and `PackCatalog::search_packs_with_void` return hits and an `EpistemicVoidSignal` from the same search. The signal combines the BM25 peak divided by 12 with twice the positive dense peak, and subtracts 0.5 when the channels disagree. Negate presence to obtain the void score. A higher void score indicates weaker support. Indexed search subtracts up to two presence units according to the fraction of query identifiers missing from the leading document. It considers numeric and mixed codes, rare capitalized terms and long singleton words. The catalog also checks compound keys such as `SLIP-48219` and `v1.8.0` in the verified source span, since their punctuation is absent from posting lists. Use `PointerIndex::search_with_void_under_root` for that source check on a standalone index, or `with_identifier_text` when the caller already holds the verified text. A failed source verification propagates an error. Calibrate any decision threshold on the target corpus.
+
+Query-aware searches use `GateOptions::default()` or
+`SaturationGateConfig::query_aware()`, with a blind BM25 weight of zero.
+For archived score rows, `SaturationGateConfig::default()` retains the
+legacy weight of 0.15. Both fusion paths honor explicitly configured weights.

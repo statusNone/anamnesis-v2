@@ -144,6 +144,7 @@ fn run_proof1(artifacts_dir: &Path) -> std::result::Result<(), String> {
             rel_path: rel,
             byte_start: 0,
             byte_end: bytes.len() as u64,
+            whole_file: false,
             expected_sha256: sha,
         };
         let pid = PointerId::derive(&src, BirthRole::External);

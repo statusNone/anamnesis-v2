@@ -143,6 +143,7 @@ pub struct MountedPack {
     index: PointerIndex,
     card: WpkPackCard,
     lexical: Arc<Bm25Index>,
+    contributes_terms: bool,
 }
 impl MountedPack {
     pub fn id(&self) -> &str {
@@ -256,7 +257,10 @@ impl PackCatalog {
         }
         let card = PackCard::build(&index, spec.tags, spec.description, mode);
         let lexical = index.bm25_index();
-        self.corpus.add(&lexical);
+        let contributes_terms = matches!(mode, RetrievalMode::Bm25Only | RetrievalMode::Bm25Hybrid);
+        if contributes_terms {
+            self.corpus.add(&lexical);
+        }
         let id = spec.pack_id;
         self.packs.insert(
             id.clone(),
@@ -264,6 +268,7 @@ impl PackCatalog {
                 id,
                 policy,
                 lexical,
+                contributes_terms,
                 index,
                 card: WpkPackCard { card, wpk: None },
             },
@@ -272,7 +277,9 @@ impl PackCatalog {
     }
     pub fn unmount_pack(&mut self, id: &str) -> Option<MountedPack> {
         let pack = self.packs.remove(id)?;
-        self.corpus.remove(&pack.lexical);
+        if pack.contributes_terms {
+            self.corpus.remove(&pack.lexical);
+        }
         Some(pack)
     }
     pub fn mounted_packs(&self) -> impl Iterator<Item = &MountedPack> {
@@ -382,8 +389,19 @@ impl PackCatalog {
         )?;
         if let Some(hit) = hits.first() {
             let pack = self.require(&hit.id.pack_id)?;
-            if let Some(record) = pack.index.get(&hit.id.pointer_id) {
-                signal = signal.verify_compounds(text, record, &pack.policy)?;
+            if crate::void::compound_ids(text).next().is_some() {
+                let mut stats = crate::bm25::CorpusStats::default();
+                for p in self.mounted_packs().filter(|p| p.contributes_terms) {
+                    stats.add(&p.index.bm25_index());
+                }
+                let corpus = (self.packs.len() > 1).then(|| stats.query(text));
+                signal = signal.verify_compounds(
+                    text,
+                    &pack.index,
+                    hit.id.pointer_id,
+                    &pack.policy,
+                    corpus.as_ref(),
+                )?;
             }
         }
         hits.truncate(k);
@@ -420,7 +438,12 @@ impl PackCatalog {
             Some(m) if query_spine == m.target_spine() => {
                 Some((m.source_spine(), m.map_inverse(query)?))
             }
-            _ => None,
+            Some(_) => {
+                return Err(Error::InvalidArg(
+                    "query spine does not match map endpoints".into(),
+                ))
+            }
+            None => None,
         };
         let mut ranks = Vec::new();
         for pack in self.mounted_packs() {
@@ -489,6 +512,7 @@ impl PackCatalog {
                 .collect::<Result<Vec<_>>>()?,
             None => self.mounted_packs().collect(),
         };
+        let single_selected = packs.len() == 1;
         let projected = match (mode, query_jepa) {
             (RetrievalMode::Bm25Only, _) => None,
             (_, Some((v, t, fp))) => {
@@ -514,7 +538,7 @@ impl PackCatalog {
                 options.pack_affinity_weight * pack.card().score(words, space.as_ref())
             })
         };
-        if let [pack] = packs.as_slice() {
+        if let Some(pack) = packs.first().filter(|_| self.packs.len() == 1) {
             let prior = affinity(pack);
             let hits = if let Some(dest) = signal {
                 let (hits, evidence) = pack.index.hybrid_with_void(text, projected.as_ref(), k)?;
@@ -581,8 +605,8 @@ impl PackCatalog {
             .any(|p| !Arc::ptr_eq(&p.lexical, &banks[p.id()]))
             .then(|| {
                 let mut stats = crate::bm25::CorpusStats::default();
-                for bank in banks.values() {
-                    stats.add(bank);
+                for pack in self.mounted_packs().filter(|p| p.contributes_terms) {
+                    stats.add(&banks[pack.id()]);
                 }
                 stats
             });
@@ -603,10 +627,7 @@ impl PackCatalog {
                         .collect()
                 }
             };
-            let (dense, matched, _) = if let Some(sketch) = text_sketch
-                .as_ref()
-                .filter(|_| projected.is_some() || mode != RetrievalMode::Bm25Hybrid)
-            {
+            let (dense, matched, _) = if let Some(sketch) = text_sketch.as_ref() {
                 pack.index.compute_debiased_dense_scores(
                     &live,
                     projected.as_ref().map(|(v, t, f)| (v, *t, *f)),
@@ -670,7 +691,7 @@ impl PackCatalog {
             }
             for row in ranked {
                 let i = u128::from_be_bytes(row.hit.pointer_id.0) as usize;
-                if bm[i] > 0. || (matched[i] && dense[i] > 0.) {
+                if single_selected || bm[i] > 0. || (matched[i] && dense[i] > 0.) {
                     let mut h = all[i].0.clone();
                     h.z_score += f64::from(row.hit.hybrid_score);
                     hits.push(h);

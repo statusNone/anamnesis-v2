@@ -252,3 +252,11 @@ directory and include that directory in the runtime library search path. Set
 With a Dory 2.0 4B Q6_K CPU model, the file test returned `Unknown` closed-book,
 `Wave` after retrieval and `Steel` after the source edit. The Dir-FD check
 classified the edited span as stale in 45.1 microseconds in that run.
+
+## Mount policy and evidence gating
+
+`plan_and_mount` accepts ranked pointers. It reads and verifies their source spans and compares normalized lexical term sets. Compatible projected vectors can supply additional evidence of overlap. By default Jaccard of at least 0.8 qualifies, as does cosine of at least 0.94 with Jaccard of at least 0.55. DemoteOptical retains the first selected foreground candidate. Call `resolve_supersession` on registered revision chains upstream to put the current revision first.
+
+OpticalDiff substitutes one SHARP comparison page for both documents. Registered revision edges or explicit revision pairs establish which source is earlier. Without those, the renderer uses neutral first/second labels. The renderer bounds its edit search and records when it falls back to source openings. Diff pages share the hot-page budget. Eviction and source invalidation release their slots, including a hash mismatch detected during cold re-encoding.
+
+`generate_with_mount_policy` evaluates AbstainOnVoid before it starts the token stream. The blocking branch clears mounted evidence and returns the configured answer with no generation object. Advisory retains the signal and generates. Off uses the ordinary search path. For compound identifiers the gate can verify the candidate text and reorder the retrieved hits.

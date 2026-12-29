@@ -148,3 +148,24 @@ Full BM25 gave the best early factual precision here. Equal-weight RRF demoted s
 A separate CPU check with the trained Good-View projector showed why zero lexical hits matter. The conceptual Landauer question with “memory” had no shared terms and retained the correct dense winner. With “memory state”, the lone match on “state” promoted an unrelated page to first under equal RRF. The existing gated hybrid retained the correct result on the original prompt. Keep that path for conceptual workloads with incidental lexical overlap.
 
 The full sidecar occupied 1,209,000 bytes. In a release build, 120 warm top-30 searches per RRF mode measured 1.90/2.01 ms median/p95 for stored terms and 1.96/2.02 ms for full terms. These timings exclude signature capture and first-use cache construction. The initial legacy search including CSLS construction took 1.73 s. Fast-path coherency across 5,444 records measured 3.01/3.25 µs median/p95.
+
+## Mount policy on a local RTX 4050 Laptop GPU
+
+A release-mode harness linked this library to fovea-kv 2.3.1. Frozen Qwen3-4B-Instruct-2507 Q6_K used greedy decoding, 99 GPU layers, no adapters (scale 0.0) and gaze at layer 24. All 276 original trials and 96 follow-up control trials used synthetic records. All 372 had zero Band-2 excerpt tokens. The longest tokenized gold was five tokens and the generation cap was 37. Three original generations reached the cap. Scoring required full-answer equality after trimming outer whitespace. Peak sampled device use was 3,785 MiB and peak temperature was 68.45 °C.
+
+| Exact answers | Dual-SHARP | DemoteOptical | OpticalDiff |
+| --- | --- | --- | --- |
+| Current value | 17/24 | 22/24 | 24/24 |
+| Earlier → updated value | 0/24 | 0/24 | 19/24 |
+| Distinct cross-document comparison | 12/12 | 12/12 | 12/12 |
+
+The twin comparison measures automatic near-duplicate demotion and optical-diff handling conditional on latest-first, known-recency ranking. TemporalLineage ordered the chain upstream. Twelve scenarios each swapped old and new value identities. Against Dual-SHARP, the exact two-sided McNemar p-values on these 24 observations were 1/16 and 1 for demotion (current value and delta), and 1/64 and 1/262144 for the diff. The swaps reuse scenarios. Myers rendering took 3/6/38 µs minimum/median/maximum across 48 diffs. Scheduler replay on prepared candidates took 1.913/4.995/40.135 µs. Both policy arms kept 12/12 distinct pairs Dual-SHARP. Jaccard was 0–0.02173913 while raw vector cosine was 0.9570302–0.9631076. The minimum Jaccard requirement prevented a cosine-only false positive.
+
+| Inventory retrieval input | Off present | Gated present | Off absent abstentions | Gated absent abstentions | Void AUROC |
+| --- | --- | --- | --- | --- | --- |
+| Full question with decoder-format instructions | 21/24 | 0/24 | 24/24 | 24/24 | 187/192 |
+| Site, field and identifier alone | 20/24 | 13/24 | 24/24 | 24/24 | 1 |
+
+The fixed zero threshold blocked all present queries in the original arm. Decoder instructions such as “Reply” and “UNKNOWN” introduce spurious identifier evidence requirements. The separate control preserved the decoder prompts and removed format instructions from retrieval. Its gate admitted all 13 correctly retrieved present records. The other 11 queries had a different candidate at depth one. Perfect score ordering on this small control did not yield a calibrated decision boundary. The present-answer McNemar p-values against Off were 1/1048576 and 5/128 respectively. Both absent comparisons had p = 1. Each gated cohort saved 24 emitted tokens on absent queries, with zero tokens generated on blocked queries. Absent-query wall time summed to 2,274,247 versus 925 µs originally and 2,276,857 versus 4,448 µs in the control. Timing includes retrieval, verification, mounting and any decode. No thresholds were tuned on the results.
+
+Exchanging the two value swaps jointly within each of the 12 settings gives a scenario-level two-sided p-value of 1/2048 for delta accuracy when comparing OpticalDiff to either other arm. The current-value scenario-level tests agree with the row-level tests. In each inventory cohort the two arms retrieved different depth-one winners on 12/24 present queries. All eight clean-control losses and the one gain occurred on those changed winners. The other 12 pairs were correct in both arms. Off ran first for every present query and second for every absent query. These timings and accuracy differences describe the complete pipelines under that order.

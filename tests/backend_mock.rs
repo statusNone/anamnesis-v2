@@ -743,3 +743,27 @@ fn diff_token_pressure_protects_only_active_plan() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn cold_wakeup_hash_mismatch_evicts_mounted_diff() -> TestResult {
+    let ws = DiffWorkspace::new("cold-hash-mismatch");
+    let mut engine = AnamnesisEngine::with_backend(ws.config("", 3, 8192), Mock::default())?;
+    // Above the full-hash cutoff, identical metadata takes the stat fast path.
+    let body = "water level normal.\n".repeat(3500);
+    let old = ws.add(&mut engine, "earlier", &body, false);
+    let new = ws.add(&mut engine, "updated", "water level high.", false);
+    engine.mount_optical_diff(old, new, Default::default())?;
+    let path = ws.0.join("earlier");
+    let mtime = fs::metadata(&path)?.modified()?;
+    fs::write(&path, body.replacen("normal", "raised", 1))?;
+    fs::File::options().write(true).open(&path)?.set_modified(mtime)?;
+    assert!(matches!(
+        check_coherency(engine.index().get(&old).unwrap(), engine.policy(), false)?,
+        CoherencyStatus::FreshFastPath { .. }
+    ));
+    assert!(matches!(engine.recall_and_mount(old, MountMode::Sharp, 0),
+                     Err(Error::PointerStale { .. })));
+    assert!(engine.fovea().pool_get_page_meta("diff_0").is_err());
+    assert_eq!(engine.fovea().pool_stats()?.band1_mounted_tokens, 0);
+    Ok(())
+}

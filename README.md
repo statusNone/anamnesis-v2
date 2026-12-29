@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/statusNone/anamnesis-v2/blob/main/Cargo.toml"><img src="https://img.shields.io/badge/release-v1.9.1-F59E0B?style=flat-square&labelColor=0F172A" alt="Release v1.9.1"></a>
+  <a href="https://github.com/statusNone/anamnesis-v2/blob/main/Cargo.toml"><img src="https://img.shields.io/badge/release-v1.10.0-F59E0B?style=flat-square&labelColor=0F172A" alt="Release v1.10.0"></a>
   <img src="https://img.shields.io/badge/rust-0%20crates.io%20deps-34D399?style=flat-square&labelColor=0F172A" alt="Pure Rust, 0 crates.io dependencies">
   <a href="https://github.com/statusNone/fovea-kv"><img src="https://img.shields.io/badge/driver-fovea--kv%20v2.3.1-38BDF8?style=flat-square&labelColor=0F172A" alt="Requires fovea-kv v2.3.1"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748B?style=flat-square&labelColor=0F172A" alt="MIT License"></a>
@@ -13,7 +13,7 @@
 
 Give a running language model memory it can read directly through attention. Anamnesis finds a pointer, checks that the source is current, and mounts its verified passage. Retrieved prose uses **zero Band-2 working-stream tokens**. Each Band-1 page still needs encoding, occupies KV cells inside `n_ctx` and consumes attention FLOPs during generation.
 
-Version 1.9.1 scores terms against the mounted lexical corpus, keeps dense candidates eligible on weak lexical matches, and checks verified identifiers with a single penalty capped at two presence units. [CPU replay results](docs/benchmarks.md#query-aware-retrieval-in-v190)
+Version 1.10.0 can dim a near-duplicate page, mount an ordered Myers diff, or abstain before decoding when verified evidence falls below a configured threshold. Pass candidates in latest-first order when recency matters. [Mount policy and evidence gating](docs/architecture.md#mount-policy-and-evidence-gating)
 
 The engine accepts an owned `FoveaBackend` through `AnamnesisV2Engine::with_backend`. Stock llama.cpp remains the default. A backend with native NoPE dimming can keep an older revision visible at beta 1 while mounting fresh evidence at beta 0. [Backend integration](docs/architecture.md#backend-integration)
 
@@ -52,6 +52,6 @@ Watch the same question go from `UNKNOWN` to an exact deployment code, then to i
 
 ## Open physics frontiers
 
-Two equally SHARP near-duplicate pages can crowd out the answer. On Llama, adding a second viewport dropped rotation recall from 23/24 to 9/24. Static optical-firewall admission cutoffs need fresh calibration when a corpus changes. Query-blind token-level key pruning can discard the very key a later question needs, collapsing exact recall even when the page survives.
+Two equally SHARP near-duplicate pages can crowd out the answer. On Llama, adding a second viewport dropped rotation recall from 23/24 to 9/24. On the Qwen3-4B twin benchmark, a latest-first optical diff recovered 24/24 current values and 19/24 exact deltas. Generalization beyond known revision order remains open. Static void thresholds need calibration against retrieval depth and the actual lookup text. Even with cleaned lookup text and AUROC 1, a fixed cutoff blocked 11 of 24 present queries. [Mount and gate measurements](docs/benchmarks.md#mount-policy-on-a-local-rtx-4050-laptop-gpu) Query-blind token-level key pruning can discard the very key a later question needs, collapsing exact recall even when the page survives.
 
 [Contributor guide](AGENTS.md) · [MIT license](LICENSE)

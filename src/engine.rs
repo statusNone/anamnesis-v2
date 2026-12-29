@@ -1332,6 +1332,7 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
             PointerState::ColdDormant | PointerState::HotKv { .. } => {
                 let resolved = resolve_source_live(&rec_clone.source, &self.policy)?;
                 if resolved.observed_sha256 != rec_clone.source_sha256 {
+                    self.release_diff_pages_for(pointer_id)?;
                     if let Some(rec) = self.index.get_mut(&pointer_id) {
                         rec.state = PointerState::Stale {
                             old_sha256: rec_clone.source_sha256,

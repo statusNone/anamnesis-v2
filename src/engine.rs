@@ -9,7 +9,7 @@
 use crate::coherency::{check_coherency, CoherencyStatus};
 use crate::error::{Error, Result};
 use crate::gc::{
-    gc_sweep, promote_to_pinned_clipping, tombstone_pointer, EphemeralPolicy, GcStats,
+    gc_sweep_with_diff_sources, promote_to_pinned_clipping, tombstone_pointer, EphemeralPolicy, GcStats,
     TombstoneEffect,
 };
 use crate::hash::{hex_encode, sha256_bytes};
@@ -128,6 +128,18 @@ pub struct GazeReinforcement {
     pub access_count: u32,
 }
 
+pub(crate) struct DiffPageEntry {
+    pub(crate) label: String,
+    pub(crate) sources: (PointerId, PointerId),
+}
+
+/// Pages already selected for the operation currently assembling a viewport.
+#[derive(Default)]
+pub(crate) struct ProtectedPages {
+    pub(crate) pointers: HashSet<PointerId>,
+    pub(crate) diffs: HashSet<String>,
+}
+
 pub struct AnamnesisV2Engine<B = FoveaKv> {
     research: ResearchOptions,
     anchor_rows: HashMap<PointerId, Vec<[f32; JEPA_DIM]>>,
@@ -149,7 +161,8 @@ pub struct AnamnesisV2Engine<B = FoveaKv> {
     band1_pool_cap: u32,
     pub(crate) band1_max_slots: u32,
     stale_pages: HashMap<PointerId, String>,
-    pub(crate) diff_pages: Vec<String>,
+    pub(crate) diff_pages: Vec<DiffPageEntry>,
+    pub(crate) next_diff_seq: u64,
     tier0_hits: u64,
     tier1_loads: u64,
     tier2_wakeups: u64,
@@ -344,6 +357,7 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
             band1_max_slots: cfg.fovea_cfg.band1_max_slots,
             stale_pages: HashMap::new(),
             diff_pages: Vec::new(),
+            next_diff_seq: 0,
             tier0_hits: 0,
             tier1_loads: 0,
             tier2_wakeups: 0,
@@ -397,7 +411,7 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
         for span in ranges {
             let text = &text[span];
             let tokens = self.fovea.tokenize(text, false)?.len() as u32;
-            self.ensure_hot_capacity(tokens, &HashSet::new())?;
+            self.ensure_hot_capacity(tokens, &ProtectedPages::default())?;
             self.fovea.pool_encode_page(scratch, text)?;
             let sig = self.fovea.pool_get_wsig(scratch);
             self.fovea.pool_evict(scratch)?;
@@ -607,6 +621,7 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
     /// Explicitly tombstones a pointer, evicting its Hot Band-1 slot and Warm CKVP file.
     pub fn tombstone_pointer(&mut self, pointer_id: PointerId) -> Result<TombstoneEffect> {
         self.release_stale_page(pointer_id)?;
+        self.release_diff_pages_for(pointer_id)?;
         tombstone_pointer(
             &mut self.fovea,
             &mut self.index,
@@ -878,6 +893,7 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
 
         let pointer_id = PointerId::derive(&source, birth_role);
         self.release_stale_page(pointer_id)?;
+        self.release_diff_pages_for(pointer_id)?;
         let text_view = String::from_utf8_lossy(&resolved.bytes);
         let key_a2 = extract_key_a2(&text_view);
         let mut jepa_512 = text_to_jepa512_sketch(&text_view);
@@ -912,7 +928,7 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
             let page_id = pointer_id.to_page_id();
             let formatted = format_memory_page(birth_role, &source, &resolved.bytes);
             let est_tokens = self.fovea.tokenize(&formatted, false)?.len() as u32;
-            self.ensure_hot_capacity(est_tokens, &HashSet::new())?;
+            self.ensure_hot_capacity(est_tokens, &ProtectedPages::default())?;
             let meta = self.fovea.pool_encode_page(&page_id, &formatted)?;
             encoded_page_id = Some(page_id.clone());
             if let Ok(wsig) = self.fovea.pool_get_wsig(&page_id) {
@@ -1023,6 +1039,38 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
         Ok(new_state)
     }
 
+    fn evict_diff_at(&mut self, slot: usize) -> Result<bool> {
+        let evicted = match self.fovea.pool_evict(&self.diff_pages[slot].label) {
+            Ok(()) => true,
+            Err(e) if e.status == fovea_kv::Status::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
+        self.diff_pages.remove(slot);
+        Ok(evicted)
+    }
+
+    fn release_matching_diffs(
+        &mut self,
+        matches: impl Fn(&DiffPageEntry, &PointerIndex) -> bool,
+    ) -> Result<usize> {
+        let mut evicted = 0;
+        for i in (0..self.diff_pages.len()).rev() {
+            if matches(&self.diff_pages[i], &self.index) {
+                evicted += usize::from(self.evict_diff_at(i)?);
+            }
+        }
+        Ok(evicted)
+    }
+
+    /// Evict resident comparisons derived from this pointer and return the number evicted.
+    pub fn release_diff_pages_for(&mut self, id: PointerId) -> Result<usize> {
+        self.release_matching_diffs(|page, _| page.sources.0 == id || page.sources.1 == id)
+    }
+
+    pub(crate) fn clear_diff_pages(&mut self) -> Result<usize> {
+        self.release_matching_diffs(|_, _| true)
+    }
+
     fn release_stale_page(&mut self, id: PointerId) -> Result<()> {
         if let Some(page) = self.stale_pages.get(&id) {
             match self.fovea.pool_evict(page) {
@@ -1039,6 +1087,7 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
     /// (0 KV bytes in RAM AND 0 KV bytes on disk).
     pub fn demote_to_cold(&mut self, pointer_id: PointerId) -> Result<u64> {
         self.release_stale_page(pointer_id)?;
+        self.release_diff_pages_for(pointer_id)?;
         let prev = match self.index.get(&pointer_id) {
             Some(r) => r.state.clone(),
             None => return Err(Error::NotFound(pointer_id.to_hex())),
@@ -1076,14 +1125,7 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
     }
 
     pub fn unmount_all_hot(&mut self) -> Result<()> {
-        while let Some(page) = self.diff_pages.last() {
-            match self.fovea.pool_evict(page) {
-                Ok(()) => (),
-                Err(e) if e.status == fovea_kv::Status::NotFound => (),
-                Err(e) => return Err(e.into()),
-            }
-            self.diff_pages.pop();
-        }
+        self.clear_diff_pages()?;
         for id in self.stale_pages.keys().copied().collect::<Vec<_>>() {
             if let Some(page) = self.stale_pages.get(&id) {
                 match self.fovea.pool_set_state(page, fovea_kv::PageMode::Inactive, 0) {
@@ -1132,7 +1174,7 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
         mode: MountMode,
         rope_delta: i32,
     ) -> Result<RecallOutcome> {
-        self.recall_protected(pointer_id, mode, rope_delta, &mut HashSet::new())
+        self.recall_protected(pointer_id, mode, rope_delta, &mut ProtectedPages::default())
     }
 
     pub(crate) fn recall_protected(
@@ -1140,14 +1182,14 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
         pointer_id: PointerId,
         mode: MountMode,
         rope_delta: i32,
-        protected: &mut HashSet<PointerId>,
+        protected: &mut ProtectedPages,
     ) -> Result<RecallOutcome> {
         self.recall_with_focus(pointer_id, mode, rope_delta, None, protected)
     }
 
     pub(crate) fn recall_with_focus(
         &mut self, pointer_id: PointerId, mode: MountMode, rope_delta: i32,
-        beta: Option<f32>, protected: &mut HashSet<PointerId>,
+        beta: Option<f32>, protected: &mut ProtectedPages,
     ) -> Result<RecallOutcome> {
         self.step_counter = self.step_counter.saturating_add(1);
         let rec_clone = self
@@ -1202,6 +1244,7 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
                 observed_sha256,
                 ..
             } => {
+                self.release_diff_pages_for(pointer_id)?;
                 if let PointerState::HotKv { ref page_id, .. } = rec_clone.state {
                     self.fovea.pool_set_state(page_id, fovea_kv::PageMode::Inactive, 0)?;
                     self.stale_pages.insert(pointer_id, page_id.clone());
@@ -1254,7 +1297,7 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
 
         // 2. Tier-specific load/wake-up
         let page_id = pointer_id.to_page_id();
-        protected.insert(pointer_id);
+        protected.pointers.insert(pointer_id);
 
         let (source_tier, updated_wsig, warm_to_remove, newly_loaded_hot) = match rec_clone.state {
             PointerState::HotKv {
@@ -1443,6 +1486,7 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
             }
         };
 
+        self.release_diff_pages_for(pointer_id)?;
         let old_sha256 = old_rec.source_sha256;
         if let Some(r) = self.index.get_mut(&pointer_id) {
             r.state = PointerState::Stale {
@@ -1490,7 +1534,7 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
                     &warm_info.ckvp_sha256,
                     &self.policy,
                 )?;
-                self.ensure_hot_capacity(warm_info.n_tokens, &HashSet::new())?;
+                self.ensure_hot_capacity(warm_info.n_tokens, &ProtectedPages::default())?;
                 let old_pid = pointer_id.to_page_id();
                 let fd_path = format!("/proc/self/fd/{}", verified_file.as_raw_fd());
                 let _ = self.fovea.pool_load_ckvp(&old_pid, &fd_path)?;
@@ -1727,7 +1771,10 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
             .index_filename
             .as_deref()
             .map(|fname| (ROOT_INDEX, fname));
-        let result = gc_sweep(
+        let mut diff_sources: HashSet<_> = self.diff_pages.iter()
+            .flat_map(|p| [p.sources.0, p.sources.1])
+            .collect();
+        let result = gc_sweep_with_diff_sources(
             &mut self.fovea,
             &mut self.index,
             &mut self.warm,
@@ -1736,12 +1783,18 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
             self.step_counter,
             observed_now_ns,
             idx_loc,
+            &mut diff_sources,
         );
         // A sweep can compact a stale record or return an I/O error after tombstoning it.
         let detached: Vec<_> = self.stale_pages.keys().copied().filter(|id| {
             self.index.get(id).is_none_or(|r| matches!(r.state, PointerState::Tombstoned))
         }).collect();
-        let mut released = 0;
+        let mut released = self.release_matching_diffs(|page, index| {
+            [page.sources.0, page.sources.1]
+                .iter()
+                .any(|id| !diff_sources.contains(id)
+                    || index.get(id).is_none_or(|record| !crate::bm25::active(record)))
+        })?;
         for id in detached {
             self.release_stale_page(id)?;
             released += 1;
@@ -1782,15 +1835,24 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
         })
     }
 
+    pub(crate) fn hot_slot_limit(&self, backend_slots: u32) -> u32 {
+        if backend_slots > 0 {
+            backend_slots.min(self.band1_max_slots)
+        } else {
+            self.band1_max_slots
+        }
+    }
+
     pub(crate) fn ensure_hot_capacity(
         &mut self,
         needed_tokens: u32,
-        protected: &HashSet<PointerId>,
+        protected: &ProtectedPages,
     ) -> Result<()> {
         loop {
             let st = self.fovea.pool_stats()?;
             let hot_tokens = st.band1_pinned_tokens;
-            let slot_ok = st.slots_used < self.band1_max_slots;
+            let slot_limit = self.hot_slot_limit(st.slots_max);
+            let slot_ok = st.slots_used < slot_limit;
             let cap_ok = hot_tokens
                 .checked_add(needed_tokens)
                 .map(|tot| tot <= self.band1_pool_cap)
@@ -1798,11 +1860,15 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
             if slot_ok && cap_ok {
                 return Ok(());
             }
-            if let Some(id) = self.stale_pages.keys().filter(|id| !protected.contains(id)).min().copied() {
+            if let Some(id) = self.stale_pages.keys().filter(|id| !protected.pointers.contains(id)).min().copied() {
                 self.release_stale_page(id)?;
                 continue;
             }
-            let victim = self.select_hot_victim(protected);
+            if let Some(i) = self.diff_pages.iter().position(|p| !protected.diffs.contains(&p.label)) {
+                self.evict_diff_at(i)?;
+                continue;
+            }
+            let victim = self.select_hot_victim(&protected.pointers);
             match victim {
                 Some(vid) => {
                     let _ = self.demote_to_warm(vid)?;
@@ -1811,7 +1877,7 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
                     return Err(Error::InvalidArg(format!(
                         "Band-1 hot pool exhausted (slots={}/{}, tokens={}/{}, needed={})",
                         st.slots_used,
-                        self.band1_max_slots,
+                        slot_limit,
                         hot_tokens,
                         self.band1_pool_cap,
                         needed_tokens

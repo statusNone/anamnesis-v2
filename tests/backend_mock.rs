@@ -4,6 +4,7 @@ use std::{collections::HashMap, fs};
 
 #[derive(Default)]
 struct Mock {
+    slot_limit: u32,
     pages: HashMap<String, (PageMeta, f32)>,
     dimmer: bool,
     rope_cap: bool,
@@ -66,6 +67,12 @@ impl FoveaBackend for Mock {
             return Err(FoveaKvError {
                 status: Status::InvalidArg,
                 message: "duplicate page id".into(),
+            });
+        }
+        if self.slot_limit > 0 && self.pages.len() >= self.slot_limit as usize {
+            return Err(FoveaKvError {
+                status: Status::PoolFull,
+                message: "callback pool full".into(),
             });
         }
         let meta = PageMeta {
@@ -159,6 +166,7 @@ impl FoveaBackend for Mock {
     }
     fn pool_stats(&self) -> ResultModel<PoolStats> {
         Ok(PoolStats {
+            slots_max: self.slot_limit,
             slots_used: self.pages.len() as u32,
             band1_mounted_tokens: self
                 .pages
@@ -448,5 +456,290 @@ fn gate_blocks_generation_and_unmounts_previous_evidence(
     assert_eq!(engine.fovea().pool_stats()?.band1_mounted_tokens, 0);
     drop(engine);
     fs::remove_dir_all(base)?;
+    Ok(())
+}
+
+type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
+
+struct DiffWorkspace(std::path::PathBuf);
+impl DiffWorkspace {
+    fn new(name: &str) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("anamnesis-diff-{name}-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+    fn config(&self, model: &str, slots: u32, cap: u32) -> EngineConfig {
+        let mut kv = Config::new(model);
+        kv.ngl = 0;
+        kv.threads = 4;
+        kv.n_ctx = 2048;
+        kv.band1_max_slots = slots;
+        kv.band1_pool_cap = cap;
+        kv.band0_sink_cap = 128;
+        kv.band2_ring_cap = 512;
+        let mut cfg = EngineConfig::cpu_default(kv, self.0.join("warm"));
+        cfg.allowed_roots.push(self.0.clone());
+        cfg.tier_policy = TierPolicy::pointer_first_direct();
+        cfg
+    }
+    fn add<B: FoveaBackend>(
+        &self,
+        e: &mut AnamnesisEngine<B>,
+        name: &str,
+        body: &str,
+        hot: bool,
+    ) -> PointerId {
+        fs::write(self.0.join(name), body).unwrap();
+        e.ingest_local_file_rel(ROOT_WORKSPACE, name, None, BirthRole::External, hot)
+            .unwrap()
+    }
+}
+impl Drop for DiffWorkspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn pressure<B: FoveaBackend>(ws: &DiffWorkspace, e: &mut AnamnesisEngine<B>) -> TestResult {
+    let a = ws.add(e, "a", "Material blue.", false);
+    let b = ws.add(e, "b", "Material gold.", false);
+    let c = ws.add(e, "c", "Unrelated passage.", false);
+    e.mount_optical_diff(a, b, Default::default())?;
+    e.recall_and_mount(c, MountMode::Sharp, 0)?;
+    assert!(e.fovea().pool_get_page_meta("diff_0").is_err());
+    e.mount_optical_diff(a, b, Default::default())?;
+    let new = ws.add(e, "d", "Another passage.", true);
+    assert!(e.fovea().pool_get_page_meta(&new.to_page_id()).is_ok());
+    assert!(e.fovea().pool_get_page_meta("diff_1").is_err());
+    assert!(e.mount_diff_sandwich(a, b, Default::default()).is_err());
+    assert_eq!(e.fovea().pool_stats()?.band1_mounted_tokens, 0);
+    Ok(())
+}
+
+fn invalidation<B: FoveaBackend>(ws: &DiffWorkspace, e: &mut AnamnesisEngine<B>) -> TestResult {
+    let a = ws.add(e, "a", "The material is blue.", false);
+    for op in [
+        "cold",
+        "reingest",
+        "supersession",
+        "refresh",
+        "tombstone",
+        "changed file at gc",
+        "gc",
+    ] {
+        let b = ws.add(e, "b", "The material is gold.", false);
+        e.mount_optical_diff(a, b, Default::default())?;
+        match op {
+            "cold" => {
+                e.demote_to_cold(b)?;
+            }
+            "reingest" => {
+                ws.add(e, "b", "The material is gold.", false);
+            }
+            "supersession" => {
+                e.recall_with_supersession(&[])?;
+            }
+            "refresh" => {
+                fs::write(ws.0.join("b"), "The material is iron.")?;
+                let fresh = e.refresh_if_stale(b, false)?.unwrap();
+                assert_eq!(e.fovea().pool_stats()?.slots_used, 1);
+                e.demote_to_cold(fresh.new_pointer_id)?;
+            }
+            "tombstone" => {
+                e.tombstone_pointer(b)?;
+            }
+            "changed file at gc" => {
+                fs::write(ws.0.join("b"), "The material changed after inspection.")?;
+                assert_eq!(e.gc_sweep()?.hot_evicted, 1);
+            }
+            _ => {
+                fs::remove_file(ws.0.join("b"))?;
+                assert_eq!(e.gc_sweep()?.hot_evicted, 1);
+            }
+        }
+        let stats = e.fovea().pool_stats()?;
+        assert_eq!(
+            (stats.slots_used, stats.band1_mounted_tokens),
+            (0, 0),
+            "{op}"
+        );
+    }
+    let mut gen = GenConfig::default();
+    gen.max_tokens = 1;
+    gen.capture_gaze = true;
+    let (result, _) = e.generate_and_reinforce("What is the material?", &gen)?;
+    assert!(result.page_gaze.is_empty());
+    Ok(())
+}
+
+#[test]
+fn mock_diff_pressure() -> TestResult {
+    let ws = DiffWorkspace::new("mock-pressure");
+    let mut e = AnamnesisEngine::with_backend(
+        ws.config("", 1, 256),
+        Mock {
+            slot_limit: 1,
+            ..Default::default()
+        },
+    )?;
+    pressure(&ws, &mut e)
+}
+#[test]
+fn mock_diff_invalidation() -> TestResult {
+    let ws = DiffWorkspace::new("mock-invalidation");
+    let mut e = AnamnesisEngine::with_backend(
+        ws.config("", 3, 1024),
+        Mock {
+            slot_limit: 3,
+            ..Default::default()
+        },
+    )?;
+    invalidation(&ws, &mut e)
+}
+#[test]
+fn live_diff_pressure() -> TestResult {
+    let Ok(model) = std::env::var("ANAMNESIS_TEST_MODEL_06B") else {
+        return Ok(());
+    };
+    let ws = DiffWorkspace::new("live-pressure");
+    let mut e = AnamnesisEngine::open(ws.config(&model, 1, 64))?;
+    e.set_sinks_text("Reference documents.\n")?;
+    pressure(&ws, &mut e)?;
+    assert_eq!(count_open_nvidia_fds(), 0);
+    Ok(())
+}
+#[test]
+fn live_diff_invalidation() -> TestResult {
+    let Ok(model) = std::env::var("ANAMNESIS_TEST_MODEL_06B") else {
+        return Ok(());
+    };
+    let ws = DiffWorkspace::new("live-invalidation");
+    let mut e = AnamnesisEngine::open(ws.config(&model, 3, 256))?;
+    e.set_sinks_text("Reference documents.\n")?;
+    invalidation(&ws, &mut e)?;
+    assert_eq!(count_open_nvidia_fds(), 0);
+    Ok(())
+}
+
+fn hit(id: PointerId) -> SearchHit {
+    SearchHit {
+        pointer_id: id,
+        hybrid_score: 1.,
+        semantic_score: 0.,
+        key_a2_score: 1.,
+        dense_space_matched: false,
+    }
+}
+#[test]
+fn policy_preflight_preserves_hot_view() -> TestResult {
+    let ws = DiffWorkspace::new("preflight");
+    let mut e = AnamnesisEngine::with_backend(ws.config("", 3, 1024), Mock::default())?;
+    let id = ws.add(&mut e, "a", "Registry RT-10.", false);
+    e.recall_and_mount(id, MountMode::Sharp, 0)?;
+    let mut opts = RecallMountOptions::default();
+    opts.policy.mmr_lambda = f32::NAN;
+    opts.void_gate = VoidGatePolicy::AbstainOnVoid {
+        threshold: f32::MIN,
+        abstain_text: "unknown".into(),
+    };
+    assert!(matches!(
+        e.plan_and_mount_with_void("RT-99", 1, &opts),
+        Err(Error::InvalidArg(_))
+    ));
+    assert!(matches!(
+        e.plan_and_mount(&[hit(id)], opts.policy),
+        Err(Error::InvalidArg(_))
+    ));
+    assert!(matches!(
+        e.plan_and_mount(&[hit(PointerId([0; 16]))], Default::default()),
+        Err(Error::NotFound(_))
+    ));
+    assert_eq!(
+        e.fovea().pool_get_page_meta(&id.to_page_id())?.mode,
+        PageMode::Sharp
+    );
+    Ok(())
+}
+
+#[test]
+fn policy_smaller_backend_slot_limit() -> TestResult {
+    let ws = DiffWorkspace::new("smaller");
+    let mut e = AnamnesisEngine::with_backend(
+        ws.config("", 3, 1024),
+        Mock {
+            slot_limit: 1,
+            ..Default::default()
+        },
+    )?;
+    let a = ws.add(&mut e, "a", "Material blue.", true);
+    let b = ws.add(&mut e, "b", "Material gold.", false);
+    e.mount_optical_diff(a, b, Default::default())?;
+    assert_eq!(e.fovea().pool_stats()?.slots_used, 1);
+    Ok(())
+}
+
+#[test]
+fn selective_eviction_preserves_peer_and_never_recycles_labels() -> TestResult {
+    let ws = DiffWorkspace::new("selective");
+    let mut e = AnamnesisEngine::with_backend(
+        ws.config("", 3, 1024),
+        Mock {
+            slot_limit: 3,
+            ..Default::default()
+        },
+    )?;
+    let mut hits = vec![];
+    for (i, t) in ["red blue", "red blue", "iron gold", "iron gold"]
+        .iter()
+        .enumerate()
+    {
+        hits.push(hit(ws.add(&mut e, &i.to_string(), t, false)));
+    }
+    let cfg = MountPolicyConfig {
+        near_dup_action: NearDupAction::OpticalDiff,
+        ..Default::default()
+    };
+    e.plan_and_mount(&hits, cfg)?;
+    assert_eq!(e.fovea().pool_stats()?.slots_used, 2);
+    e.demote_to_cold(hits[0].pointer_id)?;
+    assert!(!e.fovea().pages.contains_key("diff_0"));
+    assert_eq!(e.fovea().pages["diff_1"].0.mode, PageMode::Sharp);
+    e.mount_optical_diff(hits[0].pointer_id, hits[1].pointer_id, Default::default())?;
+    assert_eq!(e.fovea().pages["diff_2"].0.mode, PageMode::Sharp);
+    Ok(())
+}
+
+#[test]
+fn diff_token_pressure_protects_only_active_plan() -> TestResult {
+    let ws = DiffWorkspace::new("token-pressure");
+    let mut e = AnamnesisEngine::with_backend(
+        ws.config("", 3, 150),
+        Mock {
+            slot_limit: 3,
+            ..Default::default()
+        },
+    )?;
+    let a = ws.add(&mut e, "a", "Material blue.", false);
+    let b = ws.add(&mut e, "b", "Material gold.", false);
+    let c = ws.add(&mut e, "c", "Unrelated passage.", false);
+    let policy = MountPolicyConfig {
+        near_dup_action: NearDupAction::OpticalDiff,
+        near_dup_jaccard_threshold: 0.3,
+        ..Default::default()
+    };
+    // The individual pages fit; the combined viewport exceeds the token budget.
+    assert!(matches!(
+        e.plan_and_mount(&[hit(a), hit(b), hit(c)], policy),
+        Err(Error::InvalidArg(_))
+    ));
+    assert_eq!(e.fovea().pool_stats()?.slots_used, 0);
+    e.mount_optical_diff(a, b, Default::default())?;
+    e.recall_and_mount(c, MountMode::Sharp, 0)?;
+    assert_eq!(e.fovea().pool_stats()?.slots_used, 1);
+    assert_eq!(
+        e.fovea().pool_get_page_meta(&c.to_page_id())?.mode,
+        PageMode::Sharp
+    );
     Ok(())
 }

@@ -418,6 +418,25 @@ pub fn gc_sweep(
     now_ns: u64,
     index_loc: Option<(&str, &str)>,
 ) -> Result<GcStats> {
+    gc_sweep_with_diff_sources(
+        fovea, index, warm, policy, ep, current_step, now_ns, index_loc, &mut HashSet::new(),
+    )
+}
+
+/// Remove invalidated diff inputs from the caller's set during the existing coherency pass.
+/// Keep non-ephemeral stale pointers available to the normal revision refresh path.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gc_sweep_with_diff_sources(
+    fovea: &mut impl FoveaBackend,
+    index: &mut PointerIndex,
+    warm: &mut WarmCacheManager,
+    policy: &RootPolicy,
+    ep: &EphemeralPolicy,
+    current_step: u64,
+    now_ns: u64,
+    index_loc: Option<(&str, &str)>,
+    diff_sources: &mut HashSet<PointerId>,
+) -> Result<GcStats> {
     let mut stats = GcStats::default();
     let ids: Vec<PointerId> = index.records().iter().map(|r| r.pointer_id).collect();
     stats.scanned = ids.len();
@@ -431,7 +450,10 @@ pub fn gc_sweep(
         let is_ephemeral_src = matches!(rec_snap.source, SourceRef::EphemeralArtifact { .. });
         // Propagate operational I/O errors (EIO, EACCES, EMFILE, etc.) immediately WITHOUT
         // tombstoning or compacting a healthy pointer!
-        let status = check_coherency(&rec_snap, policy, is_ephemeral_src)?;
+        let status = check_coherency(&rec_snap, policy, is_ephemeral_src || diff_sources.contains(&id))?;
+        if !status.is_fresh() {
+            diff_sources.remove(&id);
+        }
         let is_dangling = matches!(
             status,
             CoherencyStatus::Missing { .. }

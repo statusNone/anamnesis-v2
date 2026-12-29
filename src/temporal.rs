@@ -133,7 +133,8 @@ impl<B: crate::FoveaBackend> AnamnesisEngine<B> {
         hit_ids: &[PointerId],
     ) -> Result<(SupersessionPlan, Vec<RecallOutcome>)> {
         let plan = self.resolve_supersession(hit_ids);
-        let mut protected = HashSet::new();
+        self.clear_diff_pages()?;
+        let mut protected = crate::engine::ProtectedPages::default();
         let mut mounted = Vec::new();
         // A previous explicit lookup may have left an older page SHARP on NoPE.
         for id in &plan.offstage_superseded {

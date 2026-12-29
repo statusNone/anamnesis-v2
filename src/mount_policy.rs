@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Diversity scheduling over ranked, verified page spans.
+use crate::engine::{DiffPageEntry, ProtectedPages};
 use crate::*;
 use std::collections::{HashMap, HashSet};
 
@@ -31,6 +32,23 @@ impl Default for MountPolicyConfig {
         }
     }
 }
+impl MountPolicyConfig {
+    pub fn validate(&self) -> Result<()> {
+        if [
+            self.near_dup_jaccard_threshold,
+            self.near_dup_cos_min_jaccard,
+            self.mmr_lambda,
+        ]
+        .iter()
+        .any(|x| !(0.0..=1.0).contains(x))
+            || !(-1.0..=1.0).contains(&self.near_dup_cos_threshold)
+        {
+            return Err(Error::InvalidArg("invalid mount policy threshold".into()));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MountAction {
     MountedSharp,
@@ -147,17 +165,10 @@ pub fn plan_mounts(
 ) -> Result<MountPlan> {
     use MountAction::*;
     let mut ids = HashSet::new();
-    if [
-        cfg.near_dup_jaccard_threshold,
-        cfg.near_dup_cos_min_jaccard,
-        cfg.mmr_lambda,
-    ]
-    .iter()
-    .any(|x| !(0.0..=1.0).contains(x))
-        || !(-1.0..=1.0).contains(&cfg.near_dup_cos_threshold)
-        || rows
-            .iter()
-            .any(|r| !r.score.is_finite() || !ids.insert(r.rec.pointer_id))
+    cfg.validate()?;
+    if rows
+        .iter()
+        .any(|r| !r.score.is_finite() || !ids.insert(r.rec.pointer_id))
     {
         return Err(Error::InvalidArg(
             "invalid mount candidates or thresholds".into(),
@@ -293,16 +304,24 @@ impl<B: FoveaBackend> AnamnesisV2Engine<B> {
         b: PointerId,
         cfg: DiffConfig,
         ordered: bool,
-        protected: &HashSet<PointerId>,
+        protected: &mut ProtectedPages,
     ) -> Result<OpticalDiff> {
         let (an, at) = self.diff_source(a)?;
         let (bn, bt) = self.diff_source(b)?;
         let diff = crate::optical_diff::render(&an, &at, &bn, &bt, cfg, ordered);
         let tokens = self.fovea.tokenize(&diff.text, false)?.len() as u32;
         self.ensure_hot_capacity(tokens, protected)?;
-        let label = format!("diff_{}", self.diff_pages.len());
+        let label = format!("diff_{}", self.next_diff_seq);
+        self.next_diff_seq = self
+            .next_diff_seq
+            .checked_add(1)
+            .ok_or(Error::ArithmeticOverflow("diff page sequence"))?;
         self.fovea.pool_encode_page(&label, &diff.text)?;
-        self.diff_pages.push(label.clone());
+        protected.diffs.insert(label.clone());
+        self.diff_pages.push(DiffPageEntry {
+            label: label.clone(),
+            sources: (a, b),
+        });
         self.fovea.focus(&label, OpticalFocus::Sharp)?;
         Ok(diff)
     }
@@ -314,7 +333,7 @@ impl<B: FoveaBackend> AnamnesisV2Engine<B> {
         cfg: DiffConfig,
     ) -> Result<OpticalDiff> {
         self.unmount_all_hot()?;
-        let result = self.encode_diff(earlier, updated, cfg, true, &HashSet::new());
+        let result = self.encode_diff(earlier, updated, cfg, true, &mut ProtectedPages::default());
         if result.is_err() {
             self.unmount_all_hot()?;
         }
@@ -327,9 +346,16 @@ impl<B: FoveaBackend> AnamnesisV2Engine<B> {
         updated: PointerId,
         cfg: DiffConfig,
     ) -> Result<(OpticalDiff, RecallOutcome)> {
-        let diff = self.mount_optical_diff(earlier, updated, cfg)?;
-        match self.recall_and_mount(updated, MountMode::Sharp, 0) {
-            Ok(latest) => Ok((diff, latest)),
+        self.unmount_all_hot()?;
+        let mut protected = ProtectedPages::default();
+        let result = self
+            .encode_diff(earlier, updated, cfg, true, &mut protected)
+            .and_then(|diff| {
+                self.recall_protected(updated, MountMode::Sharp, 0, &mut protected)
+                    .map(|latest| (diff, latest))
+            });
+        match result {
+            Ok(pair) => Ok(pair),
             Err(e) => {
                 self.unmount_all_hot()?;
                 Err(e)
@@ -365,14 +391,18 @@ impl<B: FoveaBackend> AnamnesisV2Engine<B> {
             None
         };
         let backend_slots = self.fovea.pool_stats()?.slots_max;
-        let slots = if backend_slots == 0 {
-            self.band1_max_slots
-        } else {
-            backend_slots.min(self.band1_max_slots)
-        };
+        let slots = self.hot_slot_limit(backend_slots);
         let mut plan = plan_mounts(&rows, opts.policy, dim, slots as usize)?;
         self.unmount_all_hot()?;
-        let mut protected = HashSet::new();
+        if let Err(error) = self.mount_decisions(&mut plan, opts) {
+            self.unmount_all_hot()?;
+            return Err(error);
+        }
+        Ok(plan)
+    }
+
+    fn mount_decisions(&mut self, plan: &mut MountPlan, opts: &RecallMountOptions) -> Result<()> {
+        let mut protected = ProtectedPages::default();
         let mut order: Vec<_> = plan.decisions.iter_mut().collect();
         order.sort_by_key(|d| d.optical_focus != Some(OpticalFocus::Sharp));
         for d in order {
@@ -395,7 +425,7 @@ impl<B: FoveaBackend> AnamnesisV2Engine<B> {
                         )
                     };
                     plan.diffs
-                        .push(self.encode_diff(a, b, opts.diff, ordered, &protected)?);
+                        .push(self.encode_diff(a, b, opts.diff, ordered, &mut protected)?);
                 }
                 (_, Some(OpticalFocus::Sharp)) => {
                     self.recall_protected(id, MountMode::Sharp, 0, &mut protected)?;
@@ -405,7 +435,7 @@ impl<B: FoveaBackend> AnamnesisV2Engine<B> {
                     {
                         Ok(_) => (),
                         Err(Error::Fovea(e)) if e.status == fovea_kv::Status::CtxFull => {
-                            protected.remove(&id);
+                            protected.pointers.remove(&id);
                             d.set(
                                 MountAction::Offstage,
                                 None,
@@ -421,24 +451,20 @@ impl<B: FoveaBackend> AnamnesisV2Engine<B> {
                 _ => (),
             }
         }
-        Ok(plan)
+        Ok(())
     }
     pub fn plan_and_mount(
         &mut self,
         ranked: &[SearchHit],
         cfg: MountPolicyConfig,
     ) -> Result<MountPlan> {
-        let result = self.apply_policy(
+        self.apply_policy(
             ranked,
             &RecallMountOptions {
                 policy: cfg,
                 ..Default::default()
             },
-        );
-        if result.is_err() {
-            self.unmount_all_hot()?;
-        }
-        result
+        )
     }
     pub fn plan_and_mount_with_void(
         &mut self,
@@ -446,6 +472,7 @@ impl<B: FoveaBackend> AnamnesisV2Engine<B> {
         depth: usize,
         opts: &RecallMountOptions,
     ) -> Result<MountPlan> {
+        opts.policy.validate()?;
         let threshold = match &opts.void_gate {
             VoidGatePolicy::Off => None,
             VoidGatePolicy::Advisory { threshold }
@@ -526,19 +553,12 @@ impl<B: FoveaBackend> AnamnesisV2Engine<B> {
                 });
             }
         }
-        match self.apply_policy(&ranked, opts) {
-            Ok(mut plan) => {
-                plan.void_signal = signal;
-                plan.threshold_crossed = signal
-                    .zip(threshold)
-                    .is_some_and(|(s, t)| s.is_likely_void(t));
-                Ok(plan)
-            }
-            Err(e) => {
-                self.unmount_all_hot()?;
-                Err(e)
-            }
-        }
+        let mut plan = self.apply_policy(&ranked, opts)?;
+        plan.void_signal = signal;
+        plan.threshold_crossed = signal
+            .zip(threshold)
+            .is_some_and(|(s, t)| s.is_likely_void(t));
+        Ok(plan)
     }
     pub fn generate_with_mount_policy(
         &mut self,

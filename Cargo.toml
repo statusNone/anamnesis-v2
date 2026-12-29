@@ -6,4 +6,4 @@ license = "MIT"
 description = "Anamnesis v2 Pointer Architecture: zero-duplication content-addressed KV pointer index on standalone fovea-kv"
 
 [dependencies]
-fovea-kv = { version = "=2.3.1", path = "../fovea-kv/rust/fovea-kv" }
+fovea-kv = { version = "~2.3.2", path = "../fovea-kv/rust/fovea-kv" }

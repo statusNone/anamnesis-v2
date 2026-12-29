@@ -38,7 +38,7 @@ let engine = AnamnesisV2Engine::open(cfg)?;
 
 ## Calibration and revision-aware recall
 
-Use the Rust binding and native library from `fovea-kv` v2.3.1. `EngineConfig::cpu_default` still starts with zero offloaded layers and no profile. Existing exhaustive Rust struct literals need two more fields, `profile_path: None` and `profile_strict_hash: true`. The ANMP reader preserves fixed byte bounds on legacy local-file records. Newly ingested whole files use a distinct source tag and pointer identity so refresh follows subsequent changes in file length.
+Use the Rust binding and native library from `fovea-kv` v2.3.2. `EngineConfig::cpu_default` still starts with zero offloaded layers and no profile. Existing exhaustive Rust struct literals need two more fields, `profile_path: None` and `profile_strict_hash: true`. The ANMP reader preserves fixed byte bounds on legacy local-file records. Newly ingested whole files use a distinct source tag and pointer identity so refresh follows subsequent changes in file length.
 
 ```rust
 use anamnesis_v2::{AnamnesisEngine, EngineConfig, Revision, fovea_kv::Config};
@@ -231,7 +231,7 @@ For precomputed signatures, pass `&[(&str, Option<&[f32]>)]` to `engine.search_h
 Anamnesis v1.8.0 parameterizes the engine over `FoveaBackend`. Its default
 type is the RAII `LlamaFoveaBackend` driver. Use `with_backend(config, backend)`
 for a safe Rust implementation. A C11 plugin can construct a `CBackendAdapter`
-with the unsafe `with_backend` binding to fovea-kv v2.3.1. The constructor's
+with the unsafe `with_backend` binding to fovea-kv v2.3.2. The constructor's
 caller is responsible for callback lifetimes and ownership. Pointer indexing,
 SatGate, source verification and tier accounting use the same engine methods
 for both constructors.

@@ -4,8 +4,8 @@ use std::{
     collections::BTreeSet,
     env,
     fs::{self, OpenOptions},
-    io::{self, Read},
-    os::unix::fs::OpenOptionsExt,
+    io::{self, Read, Write},
+    os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
@@ -174,39 +174,127 @@ impl Config {
         self.resolve_using(name, || self.discover())
     }
 
-    pub fn list(&self) {
-        let models = self.discover();
+    pub fn list(&self, paths: bool, color: bool) -> Result<()> {
+        let mut models = self.discover();
+        models.sort_by(|a, b| {
+            (a.path.parent(), &a.stem, &a.path).cmp(&(b.path.parent(), &b.stem, &b.path))
+        });
+        let mut out = io::stdout().lock();
+        if paths {
+            for model in models {
+                out.write_all(model.path.as_os_str().as_bytes())?;
+                writeln!(out)?;
+            }
+            return Ok(());
+        }
         if models.is_empty() {
-            println!(
+            writeln!(
+                out,
                 "No GGUF models found. Searched [{}] using config {}.",
                 self.searched(),
                 self.path.display()
-            );
-            return;
+            )?;
+            return Ok(());
         }
         let default = self.default_model.as_deref().and_then(|name| {
             self.resolve_using(name, || models.clone())
                 .map_err(|e| eprintln!("warning: default_model: {e}"))
                 .ok()
         });
-        for m in models {
+        write_table(
+            &mut out,
+            &models,
+            default.as_deref(),
+            env_path("HOME").as_deref(),
+            color,
+        )?;
+        Ok(())
+    }
+}
+
+fn header_path(parent: &Path, home: Option<&Path>) -> PathBuf {
+    match home.and_then(|home| parent.strip_prefix(home).ok()) {
+        Some(relative) if relative.as_os_str().is_empty() => PathBuf::from("~"),
+        Some(relative) => Path::new("~").join(relative),
+        None => parent.to_path_buf(),
+    }
+}
+
+fn table_text(text: &str) -> String {
+    let mut result = String::new();
+    for c in text.chars() {
+        if c.is_control() {
+            result.extend(c.escape_default());
+        } else {
+            result.push(c);
+        }
+    }
+    result
+}
+
+fn write_table(
+    out: &mut impl Write,
+    models: &[Model],
+    default: Option<&Path>,
+    home: Option<&Path>,
+    color: bool,
+) -> io::Result<()> {
+    let (dim, highlight, reset) = if color {
+        ("\x1b[2m", "\x1b[1;32m", "\x1b[0m")
+    } else {
+        ("", "", "")
+    };
+    let rows: Vec<_> = models
+        .iter()
+        .map(|m| {
             let size = if m.bytes >= 1 << 30 {
                 format!("{:.2} GiB", m.bytes as f64 / (1u64 << 30) as f64)
             } else {
                 format!("{:.1} MiB", m.bytes as f64 / (1u64 << 20) as f64)
             };
-            println!(
-                "{}\t{size}\t{}{}",
-                m.stem,
-                m.path.display(),
-                if default.as_ref() == Some(&m.path) {
-                    " [default]"
-                } else {
-                    ""
-                }
-            );
+            (m, table_text(&m.stem), size)
+        })
+        .collect();
+    let stem_width = rows
+        .iter()
+        .map(|(_, stem, _)| stem.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(12);
+    let size_width = rows
+        .iter()
+        .map(|(_, _, size)| size.len())
+        .max()
+        .unwrap_or(0)
+        .max(9);
+    for (i, group) in rows
+        .chunk_by(|a, b| a.0.path.parent() == b.0.path.parent())
+        .enumerate()
+    {
+        if i != 0 {
+            writeln!(out)?;
+        }
+        let parent = group[0].0.path.parent().unwrap_or(Path::new(""));
+        let dir = header_path(parent, home);
+        let count = group.len();
+        let plural = if count == 1 { "" } else { "s" };
+        writeln!(
+            out,
+            "{dim}{} ({count} model{plural}){reset}",
+            table_text(&dir.to_string_lossy())
+        )?;
+        for (model, stem, size) in group {
+            if default == Some(model.path.as_path()) {
+                writeln!(out, "{highlight}* {stem:<stem_width$}{reset}   {dim}{size:>size_width$}{reset}  {highlight}(default){reset}")?;
+            } else {
+                writeln!(
+                    out,
+                    "  {stem:<stem_width$}   {dim}{size:>size_width$}{reset}"
+                )?;
+            }
         }
     }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -251,5 +339,50 @@ fn scan(dir: &Path, depth: usize, models: &mut Vec<Model>) {
         if let Err(e) = result {
             eprintln!("warning: scanning {}: {e}", dir.display());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_uses_whole_home_components() {
+        let home = Path::new("/home/ann");
+        for (dir, prefix, expected) in [
+            ("/home/ann", Some(home), "~"),
+            ("/home/ann/models", Some(home), "~/models"),
+            ("/home/anna/models", Some(home), "/home/anna/models"),
+            ("/home/ann/models", None, "/home/ann/models"),
+        ] {
+            assert_eq!(header_path(Path::new(dir), prefix), Path::new(expected));
+        }
+    }
+
+    #[test]
+    fn group_sizes_align_across_directories() -> io::Result<()> {
+        let models = [
+            ("a/éé", 610 << 20),
+            ("a/short", 2 << 30),
+            ("b/longer-than-twelve", 20 << 30),
+        ]
+        .map(|(path, bytes)| Model {
+            path: PathBuf::from(path).with_extension("gguf"),
+            stem: path.split('/').next_back().unwrap().into(),
+            bytes,
+        });
+        let mut bytes = Vec::new();
+        write_table(&mut bytes, &models, Some(&models[1].path), None, false)?;
+        assert_eq!(
+            String::from_utf8_lossy(&bytes),
+            concat!(
+                "a (2 models)\n",
+                "  éé                   610.0 MiB\n",
+                "* short                 2.00 GiB  (default)\n\n",
+                "b (1 model)\n",
+                "  longer-than-twelve   20.00 GiB\n",
+            )
+        );
+        Ok(())
     }
 }

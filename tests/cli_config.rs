@@ -57,6 +57,8 @@ fn config_file_boundaries() -> Result<()> {
     let s = Sandbox::new()?;
     let default = s.run(&["models"])?;
     assert!(default.status.success() && output(&default).contains("cache/anamnesis/models"));
+    let empty_paths = s.run(&["models", "--paths"])?;
+    assert!(empty_paths.status.success() && empty_paths.stdout.is_empty());
     let list = |file: &str| s.run(&["models", "--config", file]);
     assert!(!list("missing")?.status.success());
     assert!(!list(".")?.status.success());
@@ -94,8 +96,24 @@ fn discovery_and_resolution() -> Result<()> {
     fifo(&s.0.join("a/pipe.gguf"))?;
     s.config("model_dirs=['~/a','missing','a/sub','a','b']\ndefault_model='qwen3-0.6b'")?;
     let list = output(&s.run(&["models", "--config", "test.toml"])?);
-    assert_eq!(list.lines().count(), 3);
-    assert_eq!(list.matches("[default]").count(), 1);
+    assert_eq!(
+        list,
+        concat!(
+            "~/a (1 model)\n  Qwen3-4B            0.0 MiB\n\n",
+            "~/a/sub (1 model)\n* Qwen3-0.6B-Q8_0     0.0 MiB  (default)\n\n",
+            "~/b (1 model)\n  Qwen3-4B            0.0 MiB\n",
+        )
+    );
+    let paths = s.run(&["models", "--paths", "--no-color", "--config", "test.toml"])?;
+    assert!(paths.status.success());
+    let expected = [
+        "a/Qwen3-4B.gguf",
+        "a/sub/Qwen3-0.6B-Q8_0.GGUF",
+        "b/Qwen3-4B.gguf",
+    ]
+    .map(|p| format!("{}\n", s.0.join(p).display()))
+    .concat();
+    assert_eq!(paths.stdout, expected.as_bytes());
     for name in ["qwen3-0.6b", "qWeN3-0.6B-Q8_0.gGuF", "local", "./local"] {
         let out = s.run(&["serve", "--config", "test.toml", "-m", name])?;
         assert!(
@@ -160,5 +178,46 @@ fn cpu_profile_lifecycle() -> Result<()> {
     let explicit = run(Some(&saved))?;
     assert!(!explicit.contains("calibrating") && !explicit.contains("could not cache"));
     assert_eq!(fs::read_dir(cache)?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn terminal_colors_respect_flag_and_environment() -> Result<()> {
+    let s = Sandbox::new()?;
+    fs::write(s.0.join("model.gguf"), "")?;
+    s.config("model_dirs=['.']\ndefault_model='model'")?;
+    let plain = s.run(&["models", "--config", "test.toml"])?;
+    assert!(plain.status.success() && !plain.stdout.contains(&0x1b));
+    for (env_value, flag, colored) in [
+        (None, "", true),
+        (Some(""), "", true),
+        (Some("1"), "", false),
+        (None, "--no-color", false),
+    ] {
+        let mut cmd = Command::new("script");
+        cmd.current_dir(&s.0)
+            .env("HOME", &s.0)
+            .env_remove("NO_COLOR")
+            .env("ANAMNESIS_BIN", env!("CARGO_BIN_EXE_anamnesis"));
+        if let Some(value) = env_value {
+            cmd.env("NO_COLOR", value);
+        }
+        let out = cmd
+            .args([
+                "-qec",
+                &format!(r#""$ANAMNESIS_BIN" models --config test.toml {flag}"#),
+                "/dev/null",
+            ])
+            .output()?;
+        assert!(out.status.success(), "{}", output(&out));
+        let tty = String::from_utf8(out.stdout)?.replace("\r\n", "\n");
+        assert_eq!(tty.contains("\x1b[1;32m"), colored);
+        assert_eq!(tty.contains("\x1b[2m"), colored);
+        let stripped = tty
+            .replace("\x1b[1;32m", "")
+            .replace("\x1b[2m", "")
+            .replace("\x1b[0m", "");
+        assert_eq!(stripped.as_bytes(), plain.stdout);
+    }
     Ok(())
 }

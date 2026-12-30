@@ -23,9 +23,10 @@ use std::{
     path::{Path, PathBuf},
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const HELP: &str = "anamnesis models [--config <path>]
+const HELP: &str = "anamnesis models [--config <path>] [--no-color] [--paths]
 anamnesis repl|serve [--model <path-or-name>] [options]
   -m, --model <name>  GGUF path or model name (defaults to default_model)
+  --paths             Print one canonical path per line (models)
   --config <path>     Read config from this TOML file
   --index <dir>       Index a source directory (repeatable)
   --pack <path>       Mount a pointer index (repeatable)
@@ -76,6 +77,7 @@ fn run() -> Result<()> {
         _ => return Err(format!("unknown subcommand {cmd} (see --help)").into()),
     }
     let mut config_path = None;
+    let mut paths = false;
     let mut model = None;
     let mut o = Options {
         model: String::new(),
@@ -105,6 +107,8 @@ fn run() -> Result<()> {
                 return Ok(());
             }
             "--config" => config_path = Some(value()?),
+            "--no-color" => o.no_color = true,
+            "--paths" if cmd == "models" => paths = true,
             _ if cmd == "models" => return Err(format!("unknown models option {arg}").into()),
             "--model" | "-m" => model = Some(value()?),
             "--index" => o.index.push(value()?.into()),
@@ -118,7 +122,6 @@ fn run() -> Result<()> {
             "--bind" if cmd == "serve" => o.bind = value()?,
             "--python" => o.python = true,
             "--nope" => o.nope = true,
-            "--no-color" => o.no_color = true,
             "--tap" => {
                 o.tap = Some(
                     args.next_if(|s| !s.starts_with('-'))
@@ -130,8 +133,10 @@ fn run() -> Result<()> {
     }
     let config = config::Config::load(config_path.as_deref())?;
     if cmd == "models" {
-        config.list();
-        return Ok(());
+        let color = io::stdout().is_terminal()
+            && !o.no_color
+            && env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
+        return config.list(paths, color);
     }
     o.model = config
         .resolve(model.as_deref())?

@@ -7,3 +7,7 @@ description = "Anamnesis v2 Pointer Architecture: zero-duplication content-addre
 
 [dependencies]
 fovea-kv = { version = "~2.3.2", path = "../fovea-kv/rust/fovea-kv" }
+
+[[bin]]
+name = "anamnesis"
+path = "src/bin/anamnesis.rs"

@@ -245,16 +245,46 @@ impl PackCatalog {
                 &spec.bm25_path,
             )?))?;
         }
-        if let Some((path, fp)) = spec.sub_anchors {
+        if let Some((path, fp)) = &spec.sub_anchors {
             let bank =
-                SubAnchorSidecar::load_verified_under_root(&policy, root, &path, &index, fp, true)?
+                SubAnchorSidecar::load_verified_under_root(&policy, root, path, &index, *fp, true)?
                     .ok_or_else(|| Error::InvalidArg("incompatible sub-anchor bank".into()))?;
             index.set_sub_anchors(Some(bank));
         }
-        if let Some(path) = spec.aliases {
+        if let Some(path) = &spec.aliases {
             index.realized =
-                RealizedConceptSidecar::load_verified_under_root(&policy, root, &path, &index)?;
+                RealizedConceptSidecar::load_verified_under_root(&policy, root, path, &index)?;
         }
+        self.attach_index(spec, policy, index, mode)
+    }
+
+    /// Attach a freshly indexed source directory without writing sidecars into it.
+    pub fn mount_live_index(
+        &mut self,
+        id: String,
+        root: &std::path::Path,
+        index: PointerIndex,
+    ) -> Result<()> {
+        if !safe_id(&id) || self.packs.contains_key(&id) {
+            return Err(Error::InvalidArg("invalid or duplicate pack identifier".into()));
+        }
+        let policy = RootPolicy::pack_scope(ROOT_WORKSPACE, root)?;
+        index.set_bm25_sidecar(Some(Bm25Sidecar::build(&index, &policy)?))?;
+        self.attach_index(
+            PackSpec::new(id, root),
+            policy,
+            index,
+            RetrievalMode::Bm25Hybrid,
+        )
+    }
+
+    fn attach_index(
+        &mut self,
+        spec: PackSpec,
+        policy: RootPolicy,
+        index: PointerIndex,
+        mode: RetrievalMode,
+    ) -> Result<()> {
         let card = PackCard::build(&index, spec.tags, spec.description, mode);
         let lexical = index.bm25_index();
         let contributes_terms = matches!(mode, RetrievalMode::Bm25Only | RetrievalMode::Bm25Hybrid);

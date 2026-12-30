@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: MIT
+use std::{
+    env, fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::{Shutdown, TcpStream},
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+struct Server(Child);
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+fn request(addr: &str, bytes: &[u8]) -> std::io::Result<String> {
+    let mut s = TcpStream::connect(addr)?;
+    s.set_read_timeout(Some(Duration::from_secs(60)))?;
+    s.write_all(bytes)?;
+    s.shutdown(Shutdown::Write)?;
+    let mut out = String::new();
+    s.read_to_string(&mut out)?;
+    Ok(out)
+}
+#[test]
+fn real_http() -> Result<()> {
+    let Ok(model) = env::var("ANAMNESIS_TEST_MODEL_06B") else {
+        return Ok(());
+    };
+    let docs = env::temp_dir().join(format!("anamnesis-cli-http-{}", std::process::id()));
+    fs::create_dir(&docs)?;
+    struct Docs(std::path::PathBuf);
+    impl Drop for Docs {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let docs = Docs(docs);
+    fs::write(
+        docs.0.join("deployment.txt"),
+        "Station Vega deployment record. The Station Vega docking beacon code is FALCON-5521.\n",
+    )?;
+    fs::write(
+        docs.0.join("inventory.txt"),
+        "Warehouse inventory lists twelve boxes of copper wire.",
+    )?;
+    use std::os::unix::fs::PermissionsExt;
+    let private = docs.0.join("private.txt");
+    fs::write(&private, "")?;
+    fs::set_permissions(&private, fs::Permissions::from_mode(0))?;
+    let enforce_permissions = fs::File::open(&private).is_err();
+    let mut warned = false;
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_anamnesis"));
+    cmd.args([
+        "serve",
+        "--model",
+        &model,
+        "--max-tokens",
+        "24",
+        "--bind",
+        "127.0.0.1:0",
+        "--index",
+    ])
+    .arg(&docs.0);
+    if let Ok(p) = env::var("ANAMNESIS_TEST_PROFILE") {
+        cmd.env("FOVEA_KV_PROFILE", p);
+    }
+    let mut server = Server(cmd.stderr(Stdio::piped()).spawn()?);
+    let mut lines = BufReader::new(server.0.stderr.take().ok_or("missing stderr")?).lines();
+    let addr = loop {
+        let line = lines.next().ok_or("server exited")??;
+        warned |= line.contains("skipping") && line.contains("private.txt");
+        println!("{line}");
+        if let Some(a) = line.strip_prefix("listening on ") {
+            break a.to_string();
+        }
+    };
+    assert!(!enforce_permissions || warned);
+    let empty = r#"{"messages":[{"role":"user","content":"","tool_calls":null}],"max_tokens":null,"tools":null,"stream":null}"#;
+    let raw = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: local\r\nContent-Length: {}\r\n\r\n{empty}",
+        empty.len()
+    );
+    let reply = request(&addr, raw.as_bytes())?;
+    println!("{reply}");
+    assert!(reply.starts_with("HTTP/1.1 200 "));
+    assert!(reply.contains("\"skipped\":true"));
+    assert!(reply.contains("\"band2_tokens_saved\":0"));
+    let replies = thread::scope(|scope| {
+        let one = scope.spawn(|| request(&addr, b"GET /health HTTP/1.1\r\nHost: local\r\n\r\n"));
+        let two = request(&addr, b"GET /v1/models HTTP/1.1\r\nHost: local\r\n\r\n");
+        (one.join(), two)
+    });
+    let health = replies.0.map_err(|_| "health worker failed")??;
+    let models = replies.1?;
+    println!("{health}\n{models}");
+    assert!(health.contains("\"indexed_docs\":2"));
+    assert!(models.contains("\"owned_by\":\"anamnesis\""));
+    for (raw, code) in [
+        ("GET /missing HTTP/1.1\r\nHost: local\r\n\r\n", 404),
+        (
+            "GET /v1/chat/completions HTTP/1.1\r\nHost: local\r\n\r\n",
+            405,
+        ),
+        (
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: local\r\nContent-Length: 1\r\n\r\n{",
+            400,
+        ),
+        (
+            "POST / HTTP/1.1\r\nHost: local\r\nContent-Length: 8388608\r\n\r\n",
+            413,
+        ),
+        (
+            "POST / HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\n\r\n",
+            501,
+        ),
+        ("GET /health HTTP/1.1\r\nTruncated", 400),
+    ] {
+        let r = request(&addr, raw.as_bytes())?;
+        println!("{}", r.lines().next().unwrap_or("missing response"));
+        assert!(r.starts_with(&format!("HTTP/1.1 {code} ")));
+    }
+    for stream in [false, true] {
+        let body=format!("{{\"messages\":[{{\"role\":\"user\",\"content\":\"What is the Station Vega docking beacon code? Respond with just the code.\"}}],\"stream\":{stream}}}");
+        let raw = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: local\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let r = request(&addr, raw.as_bytes())?;
+        println!("{r}");
+        assert!(r.starts_with("HTTP/1.1 200 "));
+        if stream {
+            assert!(r.contains("chat.completion.chunk"));
+            assert!(r.ends_with("data: [DONE]\n\n"));
+            let mut abandoned = TcpStream::connect(&addr)?;
+            abandoned.write_all(raw.as_bytes())?;
+            drop(abandoned);
+        } else {
+            assert!(r.contains("FALCON-5521"));
+            assert!(r.contains("deployment.txt@SHARP"));
+            assert!(r.contains("inventory.txt@BOKEH+"));
+            assert!(!r.contains("\"band2_tokens_saved\":0"));
+        }
+    }
+    assert!(
+        request(&addr, b"GET /health HTTP/1.1\r\nHost: local\r\n\r\n")?
+            .starts_with("HTTP/1.1 200 ")
+    );
+    assert!(Command::new("kill")
+        .args(["-TERM", &server.0.id().to_string()])
+        .status()?
+        .success());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(s) = server.0.try_wait()? {
+            assert!(s.success());
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err("server shutdown timeout".into());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+#[test]
+fn real_local_python_and_caller_tools() -> Result<()> {
+    let Ok(model) = env::var("ANAMNESIS_TEST_MODEL_06B") else {
+        return Ok(());
+    };
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_anamnesis"));
+    cmd.args([
+        "serve",
+        "--model",
+        &model,
+        "--python",
+        "--max-tokens",
+        "96",
+        "--bind",
+        "127.0.0.1:0",
+    ]);
+    if let Ok(profile) = env::var("ANAMNESIS_TEST_PROFILE") {
+        cmd.env("FOVEA_KV_PROFILE", profile);
+    }
+    let mut server = Server(cmd.stderr(Stdio::piped()).spawn()?);
+    let mut lines = BufReader::new(server.0.stderr.take().ok_or("missing stderr")?).lines();
+    let addr = loop {
+        let line = lines.next().ok_or("server exited")??;
+        println!("{line}");
+        if let Some(addr) = line.strip_prefix("listening on ") {
+            break addr.to_owned();
+        }
+    };
+    let complete = |prompt: &str, limit: u32| -> Result<(String, u64)> {
+        let body = format!("{{{prompt},\"max_tokens\":{limit}}}");
+        let raw = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: local\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let reply = request(&addr, raw.as_bytes())?;
+        println!("{reply}");
+        assert!(reply.starts_with("HTTP/1.1 200 "));
+        let count = reply
+            .split_once("\"prompt_tokens\":")
+            .ok_or("missing usage")?
+            .1
+            .split([',', '}'])
+            .next()
+            .ok_or("missing prompt token count")?
+            .parse()?;
+        Ok((reply, count))
+    };
+    let math = r#""messages":[{"role":"user","content":"Calculate 12345 * 6789 using Python."}]"#;
+    let (_, initial) = complete(math, 1)?;
+    let (reply, with_feedback) = complete(math, 96)?;
+    assert!(reply.contains("\"content\":\"83810205\""));
+    // Only appending the local tool response adds prompt tokens within a turn.
+    assert!(with_feedback > initial);
+
+    let caller = r#""messages":[{"role":"system","content":"You are a tool-calling assistant. Use the requested function and JSON arguments."},{"role":"user","content":"Call the run_python tool to print 313*79. Begin your answer with <tool_call> on its own line."}],"tools":[{"type":"function","function":{"name":"run_python","description":"Calculate using Python.","parameters":{"type":"object","properties":{"code":{"type":"string"}},"required":["code"]}}}]"#;
+    let (_, initial) = complete(caller, 1)?;
+    let (reply, without_feedback) = complete(caller, 96)?;
+    assert!(reply.contains("\"finish_reason\":\"tool_calls\""));
+    assert!(reply.contains("\"name\":\"run_python\""));
+    assert_eq!(initial, without_feedback);
+    Ok(())
+}
+
+#[test]
+fn real_instruct_repl_calls_python_once_for_arithmetic() -> Result<()> {
+    let Ok(model) = env::var("ANAMNESIS_TEST_MODEL_4B") else {
+        return Ok(());
+    };
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_anamnesis"));
+    cmd.args(["repl", "--model", &model, "--python", "--max-tokens", "128"]);
+    if let Ok(profile) = env::var("ANAMNESIS_TEST_PROFILE_4B") {
+        cmd.env("FOVEA_KV_PROFILE", profile);
+    }
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child.stdin.take().ok_or("missing stdin")?.write_all(
+        b"Calculate 9876543 * 7654321 using Python and print the result.\n/clear\nWhat is the capital of France? One word.\n/quit\n",
+    )?;
+    let result = child.wait_with_output()?;
+    let stdout = String::from_utf8(result.stdout)?;
+    let stderr = String::from_utf8(result.stderr)?;
+    println!("{stdout}\n{stderr}");
+    assert!(result.status.success());
+    assert_eq!(stderr.matches("[band1]").count(), 2);
+    let (arithmetic, geography) = stdout
+        .split_once("cleared /clear")
+        .ok_or("missing turn boundary")?;
+    assert_eq!(arithmetic.matches("run_python").count(), 1);
+    let (call, answer) = arithmetic
+        .split_once("</tool_call>")
+        .ok_or("missing tool call")?;
+    assert!(call.contains("print("));
+    assert!(answer.replace(',', "").contains("75598230492303"));
+    assert_eq!(geography.trim(), "Paris");
+    Ok(())
+}

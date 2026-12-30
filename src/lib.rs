@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Anamnesis v2 Pointer Architecture — Safe Rust prototype built directly on standalone `fovea-kv`.
 
+pub mod autobrane_tap;
 pub mod bm25;
 pub mod coherency;
 mod dense;

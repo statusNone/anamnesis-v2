@@ -307,3 +307,67 @@ fn optional_wpk_tap_index_preserves_zero() {
         assert_eq!(meta.wpk_tap_index_opt(), expected);
     }
 }
+
+#[test]
+fn studio_paths_and_absent_listener() -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::net::UnixDatagram;
+    for path in ["", "inside\0nul", &"a".repeat(108)] {
+        assert!(matches!(
+            AutobraneTapPublisher::new(path),
+            Err(TapError::Invalid(_))
+        ));
+    }
+    AutobraneTapPublisher::new("a".repeat(107))?;
+    let scratch = Scratch::new()?;
+    let path = scratch.0.join("studio.sock");
+    let publisher = AutobraneTapPublisher::new(&path)?;
+    assert!(!publisher.send_bytes(b"missing")?);
+    drop(UnixDatagram::bind(&path)?);
+    assert!(!publisher.send_bytes(b"unbound")?);
+    Ok(())
+}
+
+#[test]
+fn studio_packet_delivery_and_backpressure() -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::net::UnixDatagram;
+    let scratch = Scratch::new()?;
+    let path = scratch.0.join("studio.sock");
+    let receiver = UnixDatagram::bind(&path)?;
+    receiver.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let publisher = AutobraneTapPublisher::new(path)?;
+    let mut buffer = [0; 1024];
+    for frame in all() {
+        let wire = encode_frame(&frame)?;
+        assert!(publisher.send_frame(&frame)?);
+        let len = receiver.recv(&mut buffer)?;
+        assert_eq!(&buffer[..len], wire);
+        assert_eq!(decode_frame(&buffer[..len])?, frame);
+    }
+    assert!(matches!(
+        publisher.send_bytes(&[]),
+        Err(TapError::Invalid(_))
+    ));
+    assert!(matches!(
+        publisher.send_bytes(&vec![0; 9 << 20]),
+        Err(TapError::Invalid(_))
+    ));
+    assert!(matches!(
+        publisher.send_frame(&TapFrame::Unknown {
+            magic: *b"TEST",
+            version: 1,
+            raw_len: 6
+        }),
+        Err(TapError::Invalid(_))
+    ));
+    let max_queue: usize = std::fs::read_to_string("/proc/sys/net/unix/max_dgram_qlen")?
+        .trim()
+        .parse()?;
+    for _ in 0..max_queue + 2 {
+        if !publisher.send_bytes(b"fill")? {
+            receiver.recv(&mut buffer)?;
+            assert!(publisher.send_bytes(b"resumed")?);
+            return Ok(());
+        }
+    }
+    Err("queue did not apply backpressure".into())
+}

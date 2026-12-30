@@ -6,7 +6,7 @@ use std::{fmt, io};
 #[cfg(target_os = "linux")]
 mod socket;
 #[cfg(target_os = "linux")]
-pub use socket::AutobraneTapClient;
+pub use socket::{AutobraneTapClient, AutobraneTapPublisher};
 
 pub const TAP_PROTOCOL_VERSION: u16 = 1;
 pub const NO_WPK_TAP_INDEX: u32 = u32::MAX;

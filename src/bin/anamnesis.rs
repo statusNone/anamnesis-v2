@@ -15,6 +15,8 @@ mod scratch;
 mod tap;
 #[path = "cli/toml.rs"]
 mod toml;
+#[path = "cli/update.rs"]
+mod update;
 use anamnesis_v2::autobrane_tap::DEFAULT_TAP_DGRAM_SOCKET;
 use engine::{Engine, Messages};
 use std::{
@@ -24,6 +26,7 @@ use std::{
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HELP: &str = "anamnesis models [--config <path>] [--no-color] [--paths]
+anamnesis update [--check] [--pull] [--force] [--backend auto|cuda|cpu]
 anamnesis repl|serve [--model <path-or-name>] [options]
   -m, --model <name>  GGUF path or model name (defaults to default_model)
   --paths             Print one canonical path per line (models)
@@ -70,9 +73,16 @@ fn run() -> Result<()> {
             return Ok(());
         }
         "--version" | "-V" => {
-            println!("anamnesis {}", env!("CARGO_PKG_VERSION"));
+            let sha = env!("ANAMNESIS_BUILD_SHA");
+            let version = env!("CARGO_PKG_VERSION");
+            if sha.is_empty() {
+                println!("anamnesis {version}");
+            } else {
+                println!("anamnesis {version} ({sha})");
+            }
             return Ok(());
         }
+        "update" => return update::run(args),
         "repl" | "serve" | "models" => {}
         _ => return Err(format!("unknown subcommand {cmd} (see --help)").into()),
     }

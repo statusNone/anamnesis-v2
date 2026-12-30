@@ -27,7 +27,7 @@ fn home() -> Result<PathBuf> {
     env_path("HOME").ok_or_else(|| "HOME is unset or empty".into())
 }
 
-fn base(key: &str, fallback: &str) -> Result<PathBuf> {
+pub(super) fn base(key: &str, fallback: &str) -> Result<PathBuf> {
     let base = match env_path(key) {
         Some(path) => path,
         None => home()?.join(fallback),
@@ -59,20 +59,24 @@ fn read(path: &Path, explicit: bool) -> Result<toml::Settings> {
         Err(e) if e.kind() == io::ErrorKind::NotFound && !explicit => return Ok(Default::default()),
         Err(e) => return Err(e.into()),
     };
+    Ok(toml::parse(&read_text(file, "config")?)?)
+}
+
+pub(super) fn read_text(file: fs::File, name: &str) -> Result<String> {
     let meta = file.metadata()?;
     if !meta.is_file() {
-        return Err("expected a regular config file".into());
+        return Err(format!("expected a regular {name} file").into());
     }
     const LIMIT: u64 = 65536;
     if meta.len() > LIMIT {
-        return Err("config exceeds 64 KiB".into());
+        return Err(format!("{name} exceeds 64 KiB").into());
     }
     let mut data = Vec::new();
     file.take(LIMIT + 1).read_to_end(&mut data)?;
     if data.len() as u64 > LIMIT {
-        return Err("config exceeds 64 KiB".into());
+        return Err(format!("{name} exceeds 64 KiB").into());
     }
-    Ok(toml::parse(std::str::from_utf8(&data)?)?)
+    Ok(String::from_utf8(data)?)
 }
 
 impl Config {

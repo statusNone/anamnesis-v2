@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
-//! The four-key CLI schema, restricted to single-line strings and string arrays.
+//! CLI TOML schemas restricted to single-line strings and string arrays.
+use std::collections::BTreeMap;
 #[derive(Default)]
 pub struct Settings {
     pub model_dirs: Option<Vec<String>>,
@@ -22,6 +23,34 @@ pub fn parse(input: &str) -> Result<Settings> {
         line: 1,
     };
     p.settings().map_err(|e| format!("line {}: {e}", p.line))
+}
+
+pub fn receipt_fields(input: &str) -> Result<BTreeMap<String, String>> {
+    let normalized = input.replace("\r\n", "\n");
+    let mut parser = Parser {
+        rest: &normalized,
+        line: 1,
+    };
+    let mut fields = BTreeMap::new();
+    parser
+        .fields(|key, p| {
+            if !matches!(
+                key,
+                "repo_dir" | "fovea_kv_dir" | "prefix" | "backend" | "installed_sha"
+            ) {
+                return Err(format!("unknown receipt key {key}"));
+            }
+            let value = p.string()?;
+            if value.chars().any(char::is_control) {
+                return Err(format!("control character in {key}"));
+            }
+            if fields.insert(key.to_owned(), value).is_some() {
+                return Err(format!("duplicate receipt key {key}"));
+            }
+            Ok(())
+        })
+        .map_err(|e| format!("receipt line {}: {e}", parser.line))?;
+    Ok(fields)
 }
 
 impl Parser<'_> {
@@ -137,12 +166,11 @@ impl Parser<'_> {
         }
     }
 
-    fn settings(&mut self) -> Result<Settings> {
-        let mut s = Settings::default();
+    fn fields(&mut self, mut value: impl FnMut(&str, &mut Self) -> Result<()>) -> Result<()> {
         loop {
             self.whitespace()?;
             if self.rest.is_empty() {
-                return Ok(s);
+                return Ok(());
             }
             let end = self
                 .rest
@@ -155,26 +183,33 @@ impl Parser<'_> {
                 return Err("expected key = value".into());
             }
             self.spaces();
-            match key {
-                "model_dirs" if s.model_dirs.is_none() => s.model_dirs = Some(self.array()?),
-                "default_index_dirs" if s.default_index_dirs.is_none() => {
-                    s.default_index_dirs = Some(self.array()?)
-                }
-                "default_model" if s.default_model.is_none() => {
-                    s.default_model = Some(self.string()?)
-                }
-                "profiles_dir" if s.profiles_dir.is_none() => s.profiles_dir = Some(self.string()?),
-                "model_dirs" | "default_index_dirs" | "default_model" | "profiles_dir" => {
-                    return Err(format!("duplicate key {key}"))
-                }
-                _ => return Err(format!("unknown key {key}")),
-            }
+            value(key, self)?;
             self.spaces();
             self.comment()?;
             if !self.rest.is_empty() && !self.take('\n') {
                 return Err("unexpected text after value".into());
             }
         }
+    }
+
+    fn settings(&mut self) -> Result<Settings> {
+        let mut s = Settings::default();
+        self.fields(|key, p| {
+            match key {
+                "model_dirs" if s.model_dirs.is_none() => s.model_dirs = Some(p.array()?),
+                "default_index_dirs" if s.default_index_dirs.is_none() => {
+                    s.default_index_dirs = Some(p.array()?)
+                }
+                "default_model" if s.default_model.is_none() => s.default_model = Some(p.string()?),
+                "profiles_dir" if s.profiles_dir.is_none() => s.profiles_dir = Some(p.string()?),
+                "model_dirs" | "default_index_dirs" | "default_model" | "profiles_dir" => {
+                    return Err(format!("duplicate key {key}"))
+                }
+                _ => return Err(format!("unknown key {key}")),
+            }
+            Ok(())
+        })?;
+        Ok(s)
     }
 }
 

@@ -10,7 +10,12 @@ OpenSSL, SQLite, pkg-config and jansson. Model downloads are opt-in.
 HELP
 }
 die() { echo "install: $*" >&2; exit 1; }
-root=$(cd -- "$(dirname -- "$0")" && pwd)
+canonical() {
+    IFS= read -r -d '' REPLY < <(realpath -ze -- "$1") || die "invalid path: $1"
+    [[ ! $REPLY =~ [[:cntrl:]] ]] || die "control character in path"
+}
+canonical "$0"
+root=${REPLY%/*}
 prefix=$HOME/.local
 backend=auto
 kv=
@@ -28,7 +33,7 @@ while (($#)); do
             case $1 in
                 --prefix) prefix=$2 ;;
                 --backend) backend=$2 ;;
-                --fovea-kv) kv=$(cd -- "$2" && pwd) ;;
+                --fovea-kv) canonical "$2"; kv=$REPLY ;;
             esac
             shift 2 ;;
         *) die "unknown option $1" ;;
@@ -45,17 +50,45 @@ case $backend in
     cpu) export CUDA_VISIBLE_DEVICES="" ;;
     *) die "unknown backend $backend" ;;
 esac
-if [[ -z $kv && -d $root/../fovea-kv ]]; then kv=$(cd -- "$root/../fovea-kv" && pwd); fi
+if [[ -z $kv && -d $root/../fovea-kv ]]; then canonical "$root/../fovea-kv"; kv=$REPLY; fi
 echo "backend=$backend prefix=$prefix fovea-kv=${kv:-clone v2.3.2} download=${download:-none}"
 if $dry; then exit 0; fi
+[[ ! $prefix =~ [[:cntrl:]] ]] || die "control character in prefix"
+mkdir -p -- "$prefix"
+canonical "$prefix"
+prefix=$REPLY
+share=$prefix/share/anamnesis
+install -d -- "$prefix/bin" "$prefix/lib" "$share"
+# Serialize installers targeting the same prefix.
+exec {lock_fd}<"$share"
+flock -x "$lock_fd"
 scratch=$(mktemp -d)
-trap 'rm -rf -- "$scratch"' EXIT
+tmp_bin= tmp_lib= tmp_receipt= partial= clone_dir=
+cleanup() {
+    rm -rf -- "$scratch"
+    if [[ -n $clone_dir ]]; then rm -rf -- "$clone_dir"; fi
+    rm -f -- "$tmp_bin" "$tmp_lib" "$tmp_receipt" "$partial"
+}
+trap cleanup EXIT
 if [[ -z $kv ]]; then
-    kv=$scratch/fovea-kv
-    git clone --depth 1 --branch v2.3.2 https://github.com/statusNone/fovea-kv "$kv"
-else
-    ln -s -- "$kv" "$scratch/fovea-kv"
+    kv=$share/fovea-kv
+    if [[ ! -d $kv ]]; then
+        clone_dir=$(mktemp -d -- "$share/.fovea-kv.XXXXXX")
+        git clone --depth 1 --branch v2.3.2 https://github.com/statusNone/fovea-kv "$clone_dir"
+        mv -T -- "$clone_dir" "$kv"
+        clone_dir=
+    fi
 fi
+canonical "$kv"
+kv=$REPLY
+ln -s -- "$kv" "$scratch/fovea-kv"
+ANAMNESIS_BUILD_SHA=
+if [[ -e $root/.git ]]; then
+    ANAMNESIS_BUILD_SHA=$(git -C "$root" rev-parse --short=12 HEAD)
+    dirty=$(git -C "$root" status --porcelain --untracked-files=normal)
+    if [[ -n $dirty ]]; then ANAMNESIS_BUILD_SHA+=-dirty; fi
+fi
+export ANAMNESIS_BUILD_SHA
 cmake -S "$kv" -B "$scratch/native" -DCMAKE_BUILD_TYPE=Release
 cmake --build "$scratch/native" --parallel 2 --target fovea_kv
 mkdir "$scratch/app"
@@ -64,9 +97,6 @@ ln -s -- "$root/src" "$scratch/app/src"
 export ANAMNESIS_BACKEND=$backend FOVEA_KV_LIB_DIR="$scratch/native" CARGO_TARGET_DIR="$scratch/target"
 export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-rpath,\$ORIGIN/../lib"
 cargo build --release --offline --manifest-path "$scratch/app/Cargo.toml" --bin anamnesis
-install -d -- "$prefix/bin" "$prefix/lib"
-install -m 755 -- "$scratch/native/libfovea_kv.so" "$prefix/lib/libfovea_kv.so"
-install -m 755 -- "$scratch/target/release/anamnesis" "$prefix/bin/anamnesis"
 if [[ -n $download ]]; then
     case $download in
         qwen3-0.6b)
@@ -87,12 +117,34 @@ if [[ -n $download ]]; then
         verify_model "$name"
     else
         partial=$(mktemp -- "$models/.download.XXXXXX")
-        trap 'rm -rf -- "$scratch"; rm -f -- "$partial"' EXIT
         curl -fL --retry 2 "$url" -o "$partial"
         verify_model "${partial##*/}"
         mv -- "$partial" "$models/$name"
     fi
     echo "model=$models/$name"
 fi
+tmp_bin=$(mktemp -- "$prefix/bin/.anamnesis.XXXXXX")
+tmp_lib=$(mktemp -- "$prefix/lib/.libfovea_kv.XXXXXX")
+tmp_receipt=$(mktemp -- "$share/.install.toml.XXXXXX")
+install -m 755 -- "$scratch/native/libfovea_kv.so" "$tmp_lib"
+install -m 755 -- "$scratch/target/release/anamnesis" "$tmp_bin"
+field() {
+    local value=$2
+    value=${value//\\/\\\\}
+    value=${value//\"/\\\"}
+    printf '%s = "%s"\n' "$1" "$value"
+}
+{
+    echo '# Written by anamnesis install.sh'
+    field repo_dir "$root"
+    field fovea_kv_dir "$kv"
+    field prefix "$prefix"
+    field backend "$backend"
+    field installed_sha "$ANAMNESIS_BUILD_SHA"
+} > "$tmp_receipt"
+chmod 644 -- "$tmp_receipt"
+mv -fT -- "$tmp_lib" "$prefix/lib/libfovea_kv.so"
+mv -fT -- "$tmp_bin" "$prefix/bin/anamnesis"
+mv -fT -- "$tmp_receipt" "$share/install.toml"
 echo "installed $prefix/bin/anamnesis"
 echo "Tip: configure ~/.config/anamnesis/config.toml and list GGUFs with anamnesis models."

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #[path = "cli/catalog.rs"]
 mod catalog;
+#[path = "cli/config.rs"]
+mod config;
 #[path = "cli/engine.rs"]
 mod engine;
 #[path = "cli/http.rs"]
@@ -11,15 +13,20 @@ mod json;
 mod scratch;
 #[path = "cli/tap.rs"]
 mod tap;
+#[path = "cli/toml.rs"]
+mod toml;
 use anamnesis_v2::autobrane_tap::DEFAULT_TAP_DGRAM_SOCKET;
 use engine::{Engine, Messages};
 use std::{
     env,
     io::{self, BufRead, IsTerminal, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const HELP: &str = "anamnesis repl|serve --model <gguf> [options]
+const HELP: &str = "anamnesis models [--config <path>]
+anamnesis repl|serve [--model <path-or-name>] [options]
+  -m, --model <name>  GGUF path or model name (defaults to default_model)
+  --config <path>     Read config from this TOML file
   --index <dir>       Index a source directory (repeatable)
   --pack <path>       Mount a pointer index (repeatable)
   --python            Enable offline bubblewrap Python (caller-supplied tools use passthrough)
@@ -34,11 +41,12 @@ const HELP: &str = "anamnesis repl|serve --model <gguf> [options]
   --no-color          Disable terminal color
   --bind <host:port>  Listen address for serve (default 127.0.0.1:8080)
   --help, --version
-Calibration runs on CPU at startup. Set FOVEA_KV_PROFILE to reuse a verified profile.";
+CPU calibration profiles are cached. Set FOVEA_KV_PROFILE to select an explicit profile.";
 const COMMANDS:&str="/help  /index <dir>  /packs  /mount <file-or-query>  /unmount  /clear  /tap [on|off|path]  /quit  /exit";
 struct Options {
     model: String,
-    index: Vec<String>,
+    index: Vec<PathBuf>,
+    profiles_dir: PathBuf,
     packs: Vec<String>,
     python: bool,
     tap: Option<String>,
@@ -64,12 +72,15 @@ fn run() -> Result<()> {
             println!("anamnesis {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
-        "repl" | "serve" => {}
+        "repl" | "serve" | "models" => {}
         _ => return Err(format!("unknown subcommand {cmd} (see --help)").into()),
     }
+    let mut config_path = None;
+    let mut model = None;
     let mut o = Options {
         model: String::new(),
         index: Vec::new(),
+        profiles_dir: PathBuf::new(),
         packs: Vec::new(),
         python: false,
         tap: None,
@@ -93,8 +104,10 @@ fn run() -> Result<()> {
                 println!("{HELP}");
                 return Ok(());
             }
-            "--model" => o.model = value()?,
-            "--index" => o.index.push(value()?),
+            "--config" => config_path = Some(value()?),
+            _ if cmd == "models" => return Err(format!("unknown models option {arg}").into()),
+            "--model" | "-m" => model = Some(value()?),
+            "--index" => o.index.push(value()?.into()),
             "--pack" => o.packs.push(value()?),
             "--threads" => o.threads = value()?.parse()?,
             "--ctx" => o.ctx = value()?.parse()?,
@@ -115,8 +128,19 @@ fn run() -> Result<()> {
             _ => return Err(format!("unknown option {arg}").into()),
         }
     }
-    if o.model.is_empty() {
-        return Err("--model <gguf> is required".into());
+    let config = config::Config::load(config_path.as_deref())?;
+    if cmd == "models" {
+        config.list();
+        return Ok(());
+    }
+    o.model = config
+        .resolve(model.as_deref())?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| "model path requires UTF-8")?;
+    o.profiles_dir = config.profiles_dir;
+    if o.index.is_empty() {
+        o.index = config.default_index_dirs;
     }
     if o.threads <= 0
         || !(512..=1_048_576).contains(&o.ctx)

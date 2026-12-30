@@ -10,6 +10,8 @@ use std::{
     path::Path,
     time::{Duration, Instant},
 };
+#[path = "profile.rs"]
+mod profile;
 pub type Messages = Vec<(String, String)>;
 pub struct Engine {
     pub kv: FoveaKv,
@@ -49,11 +51,7 @@ impl Engine {
         cfg.band0_sink_cap = opts.ctx;
         cfg.threads = opts.threads;
         cfg.band1_max_slots = 3;
-        let delta = match std::env::var("FOVEA_KV_PROFILE") {
-            Ok(p) => cfg.load_profile(&p, true)?,
-            Err(_) if opts.nope => 0,
-            Err(_) => calibrate(&mut cfg)?,
-        };
+        let delta = profile::apply(&mut cfg, &opts.profiles_dir)?;
         let mut kv = FoveaKv::open(&cfg)?;
         let nope = opts.nope || kv.arch_info()?.is_nope;
         if nope && kv.backend_caps() & FOVEA_KV_CAP_NOPE_DIMMER == 0 {
@@ -253,7 +251,7 @@ fn assistant_prefix_from_template(template: &str) -> &'static str {
                 generating = true;
             }
             _ if !generating => continue,
-            "if enable_thinking" => {
+            "if enable_thinking" | "if enable_thinking is defined and enable_thinking is true" => {
                 in_thinking_branch = true;
                 continue;
             }
@@ -299,7 +297,7 @@ fn sink(system: &str, python: bool) -> String {
 }
 
 // The C ABI exposes calibration even though the v2.3.2 Rust wrapper only exposes profile loading.
-fn calibrate(cfg: &mut Config) -> Result<i32> {
+fn calibrate(cfg: &mut Config) -> Result<(i32, String)> {
     use std::ffi::{c_char, CString};
     unsafe extern "C" {
         fn fovea_kv_calibrate(
@@ -328,9 +326,9 @@ fn calibrate(cfg: &mut Config) -> Result<i32> {
     if status != 0 {
         return Err(format!("GGUF calibration failed ({status}): {report}").into());
     }
-    let report = super::json::parse_json(report)?;
+    let fields = super::json::parse_json(report)?;
     let value = |k: &str| -> Result<i32> {
-        Ok(report
+        Ok(fields
             .get(k)
             .and_then(J::as_u64)
             .ok_or_else(|| format!("invalid calibration field {k}"))?
@@ -338,12 +336,28 @@ fn calibrate(cfg: &mut Config) -> Result<i32> {
     };
     cfg.wsig_layer = value("peak_wsig_layer")?;
     cfg.gaze_layer = value("peak_gaze_layer")?;
-    value("bokeh_delta")
+    Ok((value("bokeh_delta")?, report.to_owned()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{assistant_prefix_from_template, PLAIN};
+
+    #[test]
+    fn qwen35_4b_hybrid_defaults_to_thinking_off() {
+        let template = r#"{%- if add_generation_prompt %}
+            {{- '<|im_start|>assistant\n' }}
+            {%- if enable_thinking is defined and enable_thinking is true %}
+                {{- '<think>\n' }}
+            {%- else %}
+                {{- '<think>\n\n</think>\n\n' }}
+            {%- endif %}
+        {%- endif %}"#;
+        assert_eq!(
+            assistant_prefix_from_template(template),
+            "<|im_start|>assistant\n<think>\n\n</think>\n"
+        );
+    }
 
     #[test]
     fn disabled_thinking_generation_prefixes() {

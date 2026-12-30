@@ -95,3 +95,4 @@ if [[ -n $download ]]; then
     echo "model=$models/$name"
 fi
 echo "installed $prefix/bin/anamnesis"
+echo "Tip: configure ~/.config/anamnesis/config.toml and list GGUFs with anamnesis models."

@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/statusNone/anamnesis-v2/blob/main/Cargo.toml"><img src="https://img.shields.io/badge/release-v1.10.0-F59E0B?style=flat-square&labelColor=0F172A" alt="Release v1.10.0"></a>
+  <a href="https://github.com/statusNone/anamnesis-v2/blob/main/Cargo.toml"><img src="https://img.shields.io/badge/release-v1.11.0-F59E0B?style=flat-square&labelColor=0F172A" alt="Release v1.11.0"></a>
   <img src="https://img.shields.io/badge/rust-0%20crates.io%20deps-34D399?style=flat-square&labelColor=0F172A" alt="Pure Rust, 0 crates.io dependencies">
   <a href="https://github.com/statusNone/fovea-kv"><img src="https://img.shields.io/badge/driver-fovea--kv%20v2.3.2-38BDF8?style=flat-square&labelColor=0F172A" alt="Requires fovea-kv v2.3.2"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748B?style=flat-square&labelColor=0F172A" alt="MIT License"></a>
@@ -13,9 +13,52 @@
 
 Give a running language model memory it can read directly through attention. Anamnesis finds a pointer, checks that the source is current, and mounts its verified passage. Retrieved prose uses **zero Band-2 working-stream tokens**. Each Band-1 page still needs encoding, occupies KV cells inside `n_ctx` and consumes attention FLOPs during generation.
 
-Version 1.10.0 can dim a near-duplicate page, mount an ordered Myers diff, or abstain before decoding when verified evidence falls below a configured threshold. Pass candidates in latest-first order when recency matters. [Mount policy and evidence gating](docs/architecture.md#mount-policy-and-evidence-gating)
+The mount policy can dim a near-duplicate page, mount an ordered Myers diff, or abstain before decoding when verified evidence falls below a configured threshold. Pass candidates in latest-first order when recency matters. [Mount policy and evidence gating](docs/architecture.md#mount-policy-and-evidence-gating)
 
 The engine accepts an owned `FoveaBackend` through `AnamnesisV2Engine::with_backend`. Stock llama.cpp remains the default. A backend with native NoPE dimming can keep an older revision visible at beta 1 while mounting fresh evidence at beta 0. [Backend integration](docs/architecture.md#backend-integration)
+
+## Quick install
+
+From a Linux checkout, run `./install.sh` with Rust, CMake, a C++20 compiler, pkg-config, SQLite, OpenSSL, Jansson and shared llama.cpp/ggml development files installed. The installer selects CUDA when NVIDIA devices are visible and `nvcc` is available, and CPU otherwise. It uses a sibling fovea-kv checkout or fetches v2.3.2. It builds the Rust binary offline with zero crates.io dependencies, installs under `~/.local` and links the binary to its sibling library with a `$ORIGIN/../lib` RUNPATH. To fetch a SHA-256-pinned GGUF during installation, use `./install.sh --download-model` (Qwen3-0.6B) or `./install.sh --download-model qwen3-4b`.
+
+With `~/.local/bin` on your PATH, select your model directories and default GGUF, then start a session.
+
+```sh
+anamnesis setup
+anamnesis models
+anamnesis repl
+```
+
+Setup saves your choices in `~/.config/anamnesis/config.toml` by default. Use `anamnesis models --paths` for canonical paths or `--model` on `repl` and `serve` to override the default by name or path. CPU calibration profiles are cached per model. After a Git checkout install, `anamnesis update --check` compares the installed revision with local HEAD. Add `--pull` to check upstream too. Run `anamnesis update --pull` to fast-forward and install, or `anamnesis update --force` to rebuild the current revision.
+
+## Interactive memory
+
+`anamnesis repl` mounts verified passages in native Band-1 optical memory with **zero Band-2 excerpt tokens**. It evicts `<think>` blocks from assistant history and selects the assistant prefix from supported patterns in the GGUF’s `tokenizer.chat_template`. After each turn the telemetry bar shows page focus, mount time, void score, tokens per second and Band-2 tokens saved.
+
+| In the REPL | Action |
+| --- | --- |
+| `/ingest <path>`, `/find <query>` | Index a file or directory, then inspect matching viewports. |
+| `/mount <file-or-query>`, `/unmount` | Pin a page for subsequent turns or release it. |
+| `/status`, `/models`, `/model <name-or-path>` | Inspect session state, list available models or switch models. |
+| `/system [text]`, `/save <path>`, `/setup` | Read or set the system prompt, save the transcript as Markdown or reopen setup. |
+| `/python`, `/tap` | Show scratchpad or telemetry state. Use `/python on` or `/tap on` to enable, and `/python off` or `/tap off` to disable. |
+
+Start with `anamnesis repl --python` to enable the offline Python scratchpad. Execution requires the bubblewrap (`bwrap`) sandbox and fails closed if it cannot start.
+
+## Server and control client
+
+Run `anamnesis serve` and point an OpenAI-compatible chat client at `http://127.0.0.1:8080/v1`. Use `GET /health` for readiness and `GET /v1/models` for the loaded model. `POST /v1/chat/completions` returns JSON or streams SSE with `"stream": true`. With caller-supplied tools, recognized `<tool_call>` output is returned as OpenAI-style `tool_calls` for the client to execute.
+
+With the server running from the checkout, use the zero-dependency client from a second shell, for example `anamnesis ctl ingest README.md` followed by `anamnesis ctl --json status`. The Option A REST controls share the prefix `/v1/anamnesis/`. Use GET for `status`, `packs` and `models`. Use POST for `ingest`, `index`, `find`, `mount`, `unmount`, `model`, `system`, `python` and `tap`. Send nonempty POST bodies as JSON. Control routes require a loopback listener and loopback Host by default to guard against DNS rebinding. A non-loopback bind returns 403 on control routes unless started with `--allow-remote-control`. Requests carrying an Origin header or a Sec-Fetch-Site value other than `none` are rejected to guard against CSRF.
+
+## Autobrane telemetry
+
+The Linux Unified Binary Telemetry Tap v1 subscriber reads one frame per `AF_UNIX SOCK_SEQPACKET` packet. The router can use live `IXPK` frames containing `W_PK` vectors to rank mounted packs. In the other direction, `AutobraneTapPublisher` sends non-blocking `AF_UNIX SOCK_DGRAM` telemetry to MLTQ/Autobrane Studio. Both paths use zero crates.io dependencies. Run the example from the checkout with the native library on the build and runtime search paths. [Tap implementation](src/autobrane_tap.rs) · [Runnable example](examples/autobrane_tap_demo.rs)
+
+```sh
+cargo run --offline --example autobrane_tap_demo -- --self-test
+cargo run --offline --example autobrane_tap_demo -- --emit-studio
+```
 
 ## Two-minute CPU demo
 

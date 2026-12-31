@@ -29,7 +29,7 @@ verify() {
     local sha=$1 version
     version=$("$bin" --version)
     echo "$version"
-    [[ $version == "anamnesis 1.10.0 ($sha)" ]]
+    [[ $version == "anamnesis 1.11.0 ($sha)" ]]
     echo "receipt mode=$(stat -c %a "$receipt")"
     [[ $(stat -c %a "$receipt") == 644 ]]
     cat "$receipt"

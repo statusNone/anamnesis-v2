@@ -14,6 +14,10 @@ use std::{
 mod profile;
 pub type Messages = Vec<(String, String)>;
 pub struct Engine {
+    pub turns: u64,
+    pub saved: u64,
+    pub last_pages: Vec<String>,
+    pub sources: Vec<(std::path::PathBuf, bool)>,
     pub kv: FoveaKv,
     pub lib: Library,
     pub opts: Options,
@@ -61,7 +65,10 @@ impl Engine {
         if cfg.ngl == 0 && (fds != 0 || kv.model_info()?.open_nvidia_fds != 0) {
             return Err("CPU mode found open NVIDIA descriptors".into());
         }
-        eprintln!("[model] {} open_nvidia_fds={fds}", opts.model);
+        eprintln!(
+            "[model] {} open_nvidia_fds={fds}",
+            super::ui::safe(&opts.model)
+        );
         kv.set_sinks_text(&sink(&opts.system, opts.python))?;
         let mut lib = Library::default();
         for dir in &opts.index {
@@ -76,6 +83,10 @@ impl Engine {
             .map(|p| Tap::new(p, &opts.model, kv.model_info()?))
             .transpose()?;
         Ok(Self {
+            turns: 0,
+            saved: 0,
+            last_pages: Vec::new(),
+            sources: Vec::new(),
             assistant_prefix,
             kv,
             lib,
@@ -87,7 +98,7 @@ impl Engine {
     }
     pub fn turn(
         &mut self,
-        messages: &Messages,
+        messages: &[(String, String)],
         tools: Option<&J>,
         budget: u32,
         emit: impl FnMut(&str) -> Result<()>,
@@ -96,11 +107,14 @@ impl Engine {
         let reset = self.kv.stream_reset();
         let answer = answer?;
         reset?;
+        self.turns += 1;
+        self.saved += u64::from(answer.mount.saved);
+        self.last_pages = answer.mount.pages.clone();
         Ok(answer)
     }
     fn generate(
         &mut self,
-        messages: &Messages,
+        messages: &[(String, String)],
         tools: Option<&J>,
         budget: u32,
         mut emit: impl FnMut(&str) -> Result<()>,

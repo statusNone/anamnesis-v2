@@ -10,9 +10,9 @@ use std::{
 };
 
 pub struct Config {
-    path: PathBuf,
-    model_dirs: Vec<PathBuf>,
-    default_model: Option<String>,
+    pub path: PathBuf,
+    pub model_dirs: Vec<PathBuf>,
+    pub default_model: Option<String>,
     pub profiles_dir: PathBuf,
     pub default_index_dirs: Vec<PathBuf>,
 }
@@ -35,12 +35,18 @@ pub(super) fn base(key: &str, fallback: &str) -> Result<PathBuf> {
     Ok(base.join("anamnesis"))
 }
 
-fn expand(s: &str) -> Result<PathBuf> {
+pub fn expand(s: &str) -> Result<PathBuf> {
+    if s.chars().any(char::is_control) {
+        return Err("control character in path".into());
+    }
     if s == "~" {
         return home();
     }
     if let Some(tail) = s.strip_prefix("~/") {
         return Ok(home()?.join(tail.trim_start_matches('/')));
+    }
+    if s.is_empty() || s.starts_with('~') {
+        return Err("invalid path".into());
     }
     Ok(PathBuf::from(s))
 }
@@ -81,12 +87,14 @@ pub(super) fn read_text(file: fs::File, name: &str) -> Result<String> {
 
 impl Config {
     pub fn load(explicit: Option<&str>) -> Result<Self> {
+        Self::load_for(explicit, explicit.is_some())
+    }
+    pub fn load_for(explicit: Option<&str>, required: bool) -> Result<Self> {
         let path = match explicit {
             Some(s) => expand(s)?,
             None => base("XDG_CONFIG_HOME", ".config")?.join("config.toml"),
         };
-        let settings =
-            read(&path, explicit.is_some()).map_err(|e| format!("{}: {e}", path.display()))?;
+        let settings = read(&path, required).map_err(|e| format!("{}: {e}", path.display()))?;
         let model_dirs = match settings.model_dirs {
             Some(items) => dirs(items)?,
             None => vec![base("XDG_CACHE_HOME", ".cache")?.join("models")],
@@ -104,7 +112,7 @@ impl Config {
         })
     }
 
-    fn discover(&self) -> Vec<Model> {
+    pub fn discover(&self) -> Vec<Model> {
         let mut roots = BTreeSet::new();
         let mut models = Vec::new();
         for dir in &self.model_dirs {
@@ -115,7 +123,7 @@ impl Config {
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => eprintln!("warning: {}: {e}", dir.display()),
+                Err(e) => eprintln!("warning: {}: {e}", table_text(&dir.to_string_lossy())),
             }
         }
         models.sort_by(|a, b| (&a.stem, &a.path).cmp(&(&b.stem, &b.path)));
@@ -126,7 +134,7 @@ impl Config {
     fn searched(&self) -> String {
         self.model_dirs
             .iter()
-            .map(|p| p.display().to_string())
+            .map(|p| table_text(&p.to_string_lossy()))
             .collect::<Vec<_>>()
             .join(", ")
     }
@@ -160,7 +168,11 @@ impl Config {
                 "ambiguous model {value:?}:\n{}",
                 matches
                     .iter()
-                    .map(|m| format!("  {}  {}", m.stem, m.path.display()))
+                    .map(|m| format!(
+                        "  {}  {}",
+                        table_text(&m.stem),
+                        table_text(&m.path.to_string_lossy())
+                    ))
                     .collect::<Vec<_>>()
                     .join("\n")
             )
@@ -172,7 +184,7 @@ impl Config {
         let name = cli.or(self.default_model.as_deref()).ok_or_else(|| {
             format!(
                 "pass --model <path-or-name> or set default_model in {}",
-                self.path.display()
+                table_text(&self.path.to_string_lossy())
             )
         })?;
         self.resolve_using(name, || self.discover())
@@ -196,7 +208,7 @@ impl Config {
                 out,
                 "No GGUF models found. Searched [{}] using config {}.",
                 self.searched(),
-                self.path.display()
+                table_text(&self.path.to_string_lossy())
             )?;
             return Ok(());
         }
@@ -224,7 +236,7 @@ fn header_path(parent: &Path, home: Option<&Path>) -> PathBuf {
     }
 }
 
-fn table_text(text: &str) -> String {
+pub fn table_text(text: &str) -> String {
     let mut result = String::new();
     for c in text.chars() {
         if c.is_control() {
@@ -302,17 +314,17 @@ fn write_table(
 }
 
 #[derive(Clone)]
-struct Model {
-    stem: String,
-    path: PathBuf,
-    bytes: u64,
+pub struct Model {
+    pub stem: String,
+    pub path: PathBuf,
+    pub bytes: u64,
 }
 
 fn scan(dir: &Path, depth: usize, models: &mut Vec<Model>) {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) => {
-            eprintln!("warning: {}: {e}", dir.display());
+            eprintln!("warning: {}: {e}", table_text(&dir.to_string_lossy()));
             return;
         }
     };
@@ -341,7 +353,10 @@ fn scan(dir: &Path, depth: usize, models: &mut Vec<Model>) {
             Ok(())
         })();
         if let Err(e) = result {
-            eprintln!("warning: scanning {}: {e}", dir.display());
+            eprintln!(
+                "warning: scanning {}: {e}",
+                table_text(&dir.to_string_lossy())
+            );
         }
     }
 }

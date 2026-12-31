@@ -3,6 +3,10 @@
 mod catalog;
 #[path = "cli/config.rs"]
 mod config;
+#[path = "cli/control.rs"]
+mod control;
+#[path = "cli/ctl.rs"]
+mod ctl;
 #[path = "cli/engine.rs"]
 mod engine;
 #[path = "cli/http.rs"]
@@ -11,10 +15,14 @@ mod http;
 mod json;
 #[path = "cli/scratch.rs"]
 mod scratch;
+#[path = "cli/setup.rs"]
+mod setup;
 #[path = "cli/tap.rs"]
 mod tap;
 #[path = "cli/toml.rs"]
 mod toml;
+#[path = "cli/ui.rs"]
+mod ui;
 #[path = "cli/update.rs"]
 mod update;
 use anamnesis_v2::autobrane_tap::DEFAULT_TAP_DGRAM_SOCKET;
@@ -25,7 +33,11 @@ use std::{
     path::{Path, PathBuf},
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const HELP: &str = "anamnesis models [--config <path>] [--no-color] [--paths]
+const HELP: &str = "anamnesis setup [--config <path>] [--no-color]  Guide configuration
+anamnesis ctl [--url http://host:port] [--json] [--no-color] <command> [--] [arguments]
+  status | packs | models | find <query> | ingest <path> | index <dir>
+  mount <target> | unmount | tap on|off [socket] | python on|off | system <prompt> | model <name>
+anamnesis models [--config <path>] [--no-color] [--paths]
 anamnesis update [--check] [--pull] [--force] [--backend auto|cuda|cpu]
 anamnesis repl|serve [--model <path-or-name>] [options]
   -m, --model <name>  GGUF path or model name (defaults to default_model)
@@ -44,9 +56,16 @@ anamnesis repl|serve [--model <path-or-name>] [options]
   --system <text>     Set system instruction
   --no-color          Disable terminal color
   --bind <host:port>  Listen address for serve (default 127.0.0.1:8080)
+  --allow-remote-control  Enable serve controls on a non-loopback listener
   --help, --version
 CPU calibration profiles are cached. Set FOVEA_KV_PROFILE to select an explicit profile.";
-const COMMANDS:&str="/help  /index <dir>  /packs  /mount <file-or-query>  /unmount  /clear  /tap [on|off|path]  /quit  /exit";
+const COMMANDS: &str = "◈ anamnesis · commands
+  Memory     /ingest <path>   /index <dir>   /packs   /find <query>
+  Focus      /mount <file-or-query>   /unmount
+  Model      /models   /model <name-or-path>   /setup
+  Session    /status   /system [text]   /python [on|off]   /tap [on [socket] | off | <socket>]
+  History    /save <path>   /clear   /help   /quit   /exit";
+#[derive(Clone)]
 struct Options {
     model: String,
     index: Vec<PathBuf>,
@@ -63,6 +82,7 @@ struct Options {
     system: String,
     no_color: bool,
     bind: String,
+    allow_remote: bool,
 }
 fn run() -> Result<()> {
     let mut args = env::args().skip(1).peekable();
@@ -82,8 +102,9 @@ fn run() -> Result<()> {
             }
             return Ok(());
         }
+        "ctl" => return ctl::run(args),
         "update" => return update::run(args),
-        "repl" | "serve" | "models" => {}
+        "repl" | "serve" | "models" | "setup" => {}
         _ => return Err(format!("unknown subcommand {cmd} (see --help)").into()),
     }
     let mut config_path = None;
@@ -104,6 +125,7 @@ fn run() -> Result<()> {
         nope: false,
         system: "Answer from the current record when available.".into(),
         no_color: false,
+        allow_remote: false,
         bind: "127.0.0.1:8080".into(),
     };
     while let Some(arg) = args.next() {
@@ -118,6 +140,7 @@ fn run() -> Result<()> {
             }
             "--config" => config_path = Some(value()?),
             "--no-color" => o.no_color = true,
+            _ if cmd == "setup" => return Err(format!("unknown setup option {arg}").into()),
             "--paths" if cmd == "models" => paths = true,
             _ if cmd == "models" => return Err(format!("unknown models option {arg}").into()),
             "--model" | "-m" => model = Some(value()?),
@@ -129,6 +152,7 @@ fn run() -> Result<()> {
             "--temp" => o.temp = value()?.parse()?,
             "--top-p" => o.top_p = value()?.parse()?,
             "--system" => o.system = value()?,
+            "--allow-remote-control" if cmd == "serve" => o.allow_remote = true,
             "--bind" if cmd == "serve" => o.bind = value()?,
             "--python" => o.python = true,
             "--nope" => o.nope = true,
@@ -141,11 +165,17 @@ fn run() -> Result<()> {
             _ => return Err(format!("unknown option {arg}").into()),
         }
     }
-    let config = config::Config::load(config_path.as_deref())?;
+    if cmd == "setup" {
+        setup::walk(
+            config::Config::load_for(config_path.as_deref(), false)?,
+            &mut io::stdin().lock().lines(),
+            o.no_color,
+        )?;
+        return Ok(());
+    }
+    let mut config = config::Config::load(config_path.as_deref())?;
     if cmd == "models" {
-        let color = io::stdout().is_terminal()
-            && !o.no_color
-            && env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
+        let color = ui::color(o.no_color);
         return config.list(paths, color);
     }
     o.model = config
@@ -153,9 +183,9 @@ fn run() -> Result<()> {
         .into_os_string()
         .into_string()
         .map_err(|_| "model path requires UTF-8")?;
-    o.profiles_dir = config.profiles_dir;
+    o.profiles_dir = config.profiles_dir.clone();
     if o.index.is_empty() {
-        o.index = config.default_index_dirs;
+        o.index = config.default_index_dirs.clone();
     }
     if o.threads <= 0
         || !(512..=1_048_576).contains(&o.ctx)
@@ -172,15 +202,45 @@ fn run() -> Result<()> {
     }
     let mut engine = Engine::open(o)?;
     if cmd == "serve" {
-        http::serve(&mut engine)
+        http::serve(&mut engine, &config)
     } else {
-        repl(&mut engine)
+        repl(&mut engine, &mut config)
     }
 }
-fn repl(e: &mut Engine) -> Result<()> {
+fn tap_args(arg: &str) -> Result<Vec<String>> {
+    match arg.split_once(char::is_whitespace) {
+        Some(("on", path)) if !path.trim().is_empty() => Ok(vec!["on".into(), path.trim().into()]),
+        Some(_) => Err("usage: /tap [on [socket] | off | <socket>]".into()),
+        None if matches!(arg, "on" | "off") => Ok(vec![arg.into()]),
+        None => Ok(vec!["on".into(), arg.into()]),
+    }
+}
+fn repl(e: &mut Engine, config: &mut config::Config) -> Result<()> {
     let mut history = Messages::new();
+    let mut conversation_start = 0;
     let tty = io::stdin().is_terminal();
-    let color = !e.opts.no_color && io::stderr().is_terminal() && io::stdout().is_terminal();
+    let color = ui::color(e.opts.no_color);
+    let stderr_color = ui::terminal_color(e.opts.no_color, io::stderr().is_terminal());
+    if tty && io::stdout().is_terminal() {
+        let stem = Path::new(&e.opts.model)
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy();
+        let name = ui::accent("◈ anamnesis", color);
+        let version = env!("CARGO_PKG_VERSION");
+        let build = env!("ANAMNESIS_BUILD_SHA");
+        let model = ui::safe(&stem);
+        println!("{name} {version} ({build}) · {model}");
+        println!(
+            "  band-1 ready · {} docs ({} packs) · ctx {} · python {} · tap {}",
+            e.lib.count(),
+            e.lib.catalog.mounted_packs().count(),
+            e.opts.ctx,
+            if e.opts.python { "on" } else { "off" },
+            if e.tap.is_some() { "on" } else { "off" }
+        );
+        println!("  /help commands · /setup configure · /quit exit");
+    }
     let mut lines = io::stdin().lock().lines();
     loop {
         if tty {
@@ -199,59 +259,65 @@ fn repl(e: &mut Engine) -> Result<()> {
         let action = (|| -> Result<()> {
             match cmd {
                 "/help" => println!("{COMMANDS}"),
-                "/index" => {
-                    if arg.is_empty() {
-                        return Err("usage: /index <dir>".into());
-                    }
-                    e.lib.index(&mut e.kv, Path::new(arg))?;
-                    println!("indexed_docs={}", e.lib.count());
-                }
-                "/packs" => {
-                    for p in e.lib.catalog.mounted_packs() {
-                        println!("{} docs={}", p.id(), p.index().len());
+                "/setup" => {
+                    let config_path = config.path.to_str().ok_or("config path needs UTF-8")?;
+                    let current = config::Config::load_for(Some(config_path), false)?;
+                    if let Some(c) = setup::walk(current, &mut lines, e.opts.no_color)? {
+                        *config = c;
                     }
                 }
-                "/mount" => {
-                    e.lib.pin(&mut e.kv, arg)?;
-                    println!("pinned {arg}");
+                "/models" => config.list(false, color)?,
+                "/save" => {
+                    let path = config::expand(arg)?;
+                    let mut data = String::new();
+                    for (role, msg) in &history {
+                        let name = if role == "user" { "User" } else { "Assistant" };
+                        data.push_str(&format!("## {name}\n\n{msg}\n\n"));
+                    }
+                    setup::atomic_write(&path, &data)?;
+                    println!("✓ saved {}", ui::path(&path));
                 }
-                "/clear" | "/unmount" => {
+                "/clear" => {
                     e.kv.stream_reset()?;
                     e.kv.pool_clear()?;
                     e.lib.pin = None;
-                    if cmd == "/clear" {
-                        history.clear();
-                    }
-                    println!("cleared {cmd}");
+                    history.clear();
+                    conversation_start = 0;
+                    println!("cleared /clear");
                 }
-                "/tap" => {
-                    match arg {
-                        "" => {}
-                        "off" => e.tap = None,
-                        path => {
-                            e.tap = Some(tap::Tap::new(
-                                if path == "on" {
-                                    DEFAULT_TAP_DGRAM_SOCKET
-                                } else {
-                                    path
-                                },
-                                &e.opts.model,
-                                e.kv.model_info()?,
-                            )?);
-                        }
+                "/system" if arg.is_empty() => println!("{}", ui::safe(&e.opts.system)),
+                "/python" if arg.is_empty() => println!("python={}", e.opts.python),
+                "/tap" if arg.is_empty() => println!("tap={}", e.tap.is_some()),
+                _ if cmd.strip_prefix('/').and_then(control::method).is_some() => {
+                    let name = &cmd[1..];
+                    let args = if name == "tap" {
+                        tap_args(arg)?
+                    } else if arg.is_empty() {
+                        vec![]
+                    } else {
+                        vec![arg.into()]
+                    };
+                    let value = control::execute(e, config, name, &ctl::payload(name, &args)?)?;
+                    if name == "model" {
+                        conversation_start = history.len();
                     }
-                    println!("tap={}", e.tap.is_some());
+                    ui::display(name, &value, color);
                 }
                 "/quit" | "/exit" => {}
                 _ if cmd.starts_with('/') => return Err("unknown slash command (see /help)".into()),
                 _ => {
                     history.push(("user".into(), line.into()));
-                    let response = e.turn(&history, None, e.opts.max_tokens, |s| {
-                        let mut stdout = io::stdout().lock();
-                        stdout.write_all(s.as_bytes())?;
-                        stdout.flush()?;
-                        Ok(())
-                    });
+                    let response = e.turn(
+                        &history[conversation_start..],
+                        None,
+                        e.opts.max_tokens,
+                        |s| {
+                            let mut stdout = io::stdout().lock();
+                            stdout.write_all(s.as_bytes())?;
+                            stdout.flush()?;
+                            Ok(())
+                        },
+                    );
                     let a = match response {
                         Ok(a) => a,
                         Err(err) => {
@@ -261,12 +327,28 @@ fn repl(e: &mut Engine) -> Result<()> {
                     };
                     println!();
                     history.push(("assistant".into(), scratch::strip_think(&a.text)));
+                    let focus = if a.mount.skipped {
+                        "○ closed-book".to_owned()
+                    } else {
+                        a.mount
+                            .pages
+                            .iter()
+                            .map(|page| {
+                                let (doc, mode) = page.rsplit_once('@').unwrap_or((page, "SHARP"));
+                                format!(
+                                    "{} {mode} {}",
+                                    if mode == "SHARP" { "●" } else { "◐" },
+                                    ui::safe(doc)
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("  ")
+                    };
                     let bar = format!(
-                        "[band1] mounted=[{}] mount={}us void={:.3} skipped={} tok/s={:.1} saved={}t",
-                        a.mount.pages.join(", "), a.mount.us, a.mount.void,
-                        a.mount.skipped, a.speed, a.mount.saved
+                        "[band1] {focus}  ·  {} µs  ·  void {:.3}  ·  {:.1} tok/s  ·  saved={}t",
+                        a.mount.us, a.mount.void, a.speed, a.mount.saved
                     );
-                    if color {
+                    if stderr_color {
                         eprintln!("\x1b[36m{bar}\x1b[0m");
                     } else {
                         eprintln!("{bar}");
@@ -279,7 +361,7 @@ fn repl(e: &mut Engine) -> Result<()> {
             Ok(())
         })();
         if let Err(err) = action {
-            eprintln!("error: {err}");
+            eprintln!("error: {}", ui::safe(&err.to_string()));
         }
         if matches!(cmd, "/quit" | "/exit") {
             break;
@@ -289,7 +371,23 @@ fn repl(e: &mut Engine) -> Result<()> {
 }
 fn main() {
     if let Err(e) = run() {
-        eprintln!("anamnesis: {e}");
+        eprintln!("anamnesis: {}", ui::safe(&e.to_string()));
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn tap_arguments() -> Result<()> {
+        assert_eq!(tap_args("on")?, ["on"]);
+        assert_eq!(tap_args("off")?, ["off"]);
+        assert_eq!(tap_args("on\t  /tmp/a b")?, ["on", "/tmp/a b"]);
+        assert_eq!(tap_args("~/tap.sock")?, ["on", "~/tap.sock"]);
+        for invalid in ["off ~/tap.sock", "a b"] {
+            assert!(tap_args(invalid).is_err());
+        }
+        Ok(())
     }
 }

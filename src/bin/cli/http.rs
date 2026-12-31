@@ -1,4 +1,8 @@
 use super::{
+    config::Config,
+    control::{self, obj},
+};
+use super::{
     engine::{Engine, Messages},
     json::{parse_json, JsonValue as J, MAX_JSON_BYTES},
     scratch, Result,
@@ -17,10 +21,54 @@ extern "C" fn stop(_: i32) {
 unsafe extern "C" {
     fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
 }
-fn obj<const N: usize>(fields: [(&str, J); N]) -> J {
-    J::obj(fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect())
+#[derive(Default)]
+struct ControlHeaders {
+    browser: bool,
+    local_host: bool,
+    json: Option<bool>,
+}
+
+fn loopback_host(authority: &str) -> bool {
+    // Only syntactic IP literals and localhost are trusted. Never resolve Host.
+    if let Ok(addr) = authority.parse::<std::net::SocketAddr>() {
+        return addr.ip().is_loopback();
+    }
+    if let Ok(addr) = authority.parse::<std::net::Ipv4Addr>() {
+        return addr.is_loopback();
+    }
+    if let Some(ip) = authority
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+    {
+        return ip
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    }
+    let (host, port) = authority
+        .split_once(':')
+        .map_or((authority, None), |(h, p)| (h, Some(p)));
+    host.eq_ignore_ascii_case("localhost")
+        && port.is_none_or(|p| p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok())
+}
+fn json_media_type(value: &str) -> bool {
+    let mut parts = value.split(';');
+    parts
+        .next()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"))
+        && parts.all(|p| {
+            p.trim().split_once('=').is_some_and(|(name, v)| {
+                let v = v.trim();
+                http_token(name.trim())
+                    && http_token(
+                        v.strip_prefix('"')
+                            .and_then(|v| v.strip_suffix('"'))
+                            .unwrap_or(v),
+                    )
+            })
+        })
 }
 struct Request {
+    control_headers: ControlHeaders,
     method: String,
     path: String,
     body: Vec<u8>,
@@ -79,6 +127,7 @@ fn read_request(s: &mut TcpStream) -> std::result::Result<Request, u16> {
     }
     let mut length = None;
     let mut host = false;
+    let mut control_headers = ControlHeaders::default();
     for line in lines {
         let (k, v) = line.split_once(':').ok_or(400u16)?;
         if !http_token(k) || v.bytes().any(|c| (c < 32 && c != 9) || c == 127) {
@@ -93,6 +142,15 @@ fn read_request(s: &mut TcpStream) -> std::result::Result<Request, u16> {
                 return Err(400);
             }
             host = true;
+            control_headers.local_host = loopback_host(v);
+        }
+        if k.eq_ignore_ascii_case("origin")
+            || (k.eq_ignore_ascii_case("sec-fetch-site") && v != "none")
+        {
+            control_headers.browser = true;
+        }
+        if k.eq_ignore_ascii_case("content-type") {
+            control_headers.json = Some(control_headers.json.is_none() && json_media_type(v));
         }
         if k.eq_ignore_ascii_case("content-length") {
             if length.is_some() || v.is_empty() || !v.bytes().all(|c| c.is_ascii_digit()) {
@@ -114,14 +172,21 @@ fn read_request(s: &mut TcpStream) -> std::result::Result<Request, u16> {
         read(&mut body)?;
     }
     body.truncate(len);
-    Ok(Request { method, path, body })
+    Ok(Request {
+        control_headers,
+        method,
+        path,
+        body,
+    })
 }
 fn response(s: &mut TcpStream, code: u16, value: J) -> Result<()> {
     let reason = match code {
         200 => "OK",
         400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        415 => "Unsupported Media Type",
         413 => "Payload Too Large",
         501 => "Not Implemented",
         _ => "Internal Server Error",
@@ -246,12 +311,70 @@ fn native_calls(answer: &str, tools: &J) -> (String, Vec<(String, J)>) {
     }
     (text, Vec::new())
 }
-fn handle(e: &mut Engine, s: &mut TcpStream, id: u64) -> Result<()> {
+const REMOTE_ERROR: &str =
+    "control endpoints disabled on non-loopback bind; pass --allow-remote-control to opt in";
+fn control_gate(
+    bind: std::net::SocketAddr,
+    allow_remote: bool,
+    cmd: &str,
+    verb: &str,
+    headers: &ControlHeaders,
+    has_body: bool,
+) -> std::result::Result<(), (u16, &'static str)> {
+    if !bind.ip().is_loopback() && !allow_remote {
+        return Err((403, REMOTE_ERROR));
+    }
+    if headers.browser {
+        return Err((403, "browser requests to control endpoints are forbidden"));
+    }
+    if !allow_remote && !headers.local_host {
+        return Err((403, "loopback Host required for control endpoints"));
+    }
+    match control::method(cmd) {
+        None => Err((404, "unknown control endpoint")),
+        Some(m) if m != verb => Err((405, "method not allowed")),
+        Some("POST") if has_body && headers.json != Some(true) => {
+            Err((415, "application/json required for control requests"))
+        }
+        _ => Ok(()),
+    }
+}
+fn handle(
+    e: &mut Engine,
+    config: &Config,
+    bind: std::net::SocketAddr,
+    s: &mut TcpStream,
+    id: u64,
+) -> Result<()> {
     s.set_write_timeout(Some(Duration::from_secs(2)))?;
     let req = match read_request(s) {
         Ok(r) => r,
         Err(code) => return error(s, code, "invalid or unsupported HTTP framing"),
     };
+    if let Some(cmd) = req.path.strip_prefix("/v1/anamnesis/") {
+        if let Err((code, msg)) = control_gate(
+            bind,
+            e.opts.allow_remote,
+            cmd,
+            &req.method,
+            &req.control_headers,
+            !req.body.is_empty(),
+        ) {
+            return error(s, code, msg);
+        }
+        let result = (|| -> Result<J> {
+            let data = if req.body.is_empty() && (req.method == "GET" || cmd == "unmount") {
+                obj([])
+            } else {
+                parse_json(std::str::from_utf8(&req.body)?)?
+            };
+            control::execute(e, config, cmd, &data)
+        })();
+        return match result {
+            Ok(v) => response(s, 200, v),
+            Err(err) => error(s, 400, &err.to_string()),
+        };
+    }
     let model = J::str(&e.opts.model);
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health") => {
@@ -430,7 +553,7 @@ fn handle(e: &mut Engine, s: &mut TcpStream, id: u64) -> Result<()> {
         ]),
     )
 }
-pub fn serve(e: &mut Engine) -> Result<()> {
+pub fn serve(e: &mut Engine, config: &Config) -> Result<()> {
     unsafe {
         signal(2, stop);
         signal(15, stop);
@@ -438,12 +561,13 @@ pub fn serve(e: &mut Engine) -> Result<()> {
     let listener = TcpListener::bind(&e.opts.bind)?;
     listener.set_nonblocking(true)?;
     eprintln!("listening on {}", listener.local_addr()?);
+    let bind = listener.local_addr()?;
     let mut id = 0;
     while !STOP.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((mut s, _)) => {
                 id += 1;
-                if let Err(err) = handle(e, &mut s, id) {
+                if let Err(err) = handle(e, config, bind, &mut s, id) {
                     eprintln!("request {id}: {err}");
                 }
             }
@@ -461,6 +585,78 @@ pub fn serve(e: &mut Engine) -> Result<()> {
 mod tests {
     use super::*;
     use std::net::Shutdown;
+    #[test]
+    fn control_authority_and_media_type() {
+        for host in [
+            "localhost",
+            "LOCALHOST:1234",
+            "127.0.0.1",
+            "127.0.0.2:80",
+            "[::1]",
+            "[::1]:80",
+        ] {
+            assert!(loopback_host(host), "{host}");
+        }
+        for host in [
+            "example.org",
+            "localhost:abc",
+            "localhost:65536",
+            "127.0.0.1.example.org",
+            "::1",
+            "[::2]",
+            "localhost:",
+        ] {
+            assert!(!loopback_host(host), "{host}");
+        }
+        assert!(json_media_type("APPLICATION/JSON; charset=\"utf-8\""));
+        assert!(!json_media_type("application/json, text/plain"));
+    }
+    #[test]
+    fn bound_address_gate() -> Result<()> {
+        let headers = ControlHeaders {
+            local_host: true,
+            ..Default::default()
+        };
+        let bind = "0.0.0.0:8080".parse()?;
+        for cmd in ["status", "unknown"] {
+            assert_eq!(
+                control_gate(bind, false, cmd, "GET", &headers, false),
+                Err((403, REMOTE_ERROR))
+            );
+        }
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let mut client = TcpStream::connect(listener.local_addr()?)?;
+        let (mut server, _) = listener.accept()?;
+        let (code, message) = control_gate(bind, false, "status", "GET", &headers, false)
+            .expect_err("non-loopback controls disabled");
+        error(&mut server, code, message)?;
+        server.shutdown(Shutdown::Write)?;
+        let mut reply = String::new();
+        client.read_to_string(&mut reply)?;
+        println!("{reply}");
+        assert!(reply.starts_with("HTTP/1.1 403 Forbidden"));
+        assert!(reply.ends_with(&format!(r#"{{"error":{{"message":"{REMOTE_ERROR}"}}}}"#)));
+        assert!(control_gate(bind, true, "status", "GET", &headers, false).is_ok());
+        let foreign_host = ControlHeaders::default();
+        assert!(control_gate(bind, true, "status", "GET", &foreign_host, false).is_ok());
+        let browser = ControlHeaders {
+            browser: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            control_gate(bind, true, "status", "GET", &browser, false),
+            Err((403, _))
+        ));
+
+        assert_eq!(
+            control_gate(bind, true, "status", "POST", &headers, false)
+                .err()
+                .map(|e| e.0),
+            Some(405)
+        );
+        assert!(control_gate("[::1]:0".parse()?, false, "status", "GET", &headers, false).is_ok());
+        Ok(())
+    }
     #[test]
     fn framing() -> Result<()> {
         for (request, wanted) in [

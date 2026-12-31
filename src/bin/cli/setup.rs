@@ -1,0 +1,227 @@
+use super::{
+    config::{expand, Config},
+    ui, Result,
+};
+use std::{
+    fs::{self, OpenOptions},
+    io::{self, IsTerminal, Write},
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+pub fn atomic_write(path: &Path, data: &str) -> Result<()> {
+    fn check(path: &Path) -> Result<()> {
+        match fs::metadata(path) {
+            Ok(m) if !m.is_file() => Err("destination must be a regular file".into()),
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+    check(path)?;
+    let parent = path.parent().ok_or("missing parent")?;
+    fs::create_dir_all(parent)?;
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let (tmp, mut f) = loop {
+        let p = parent.join(format!(
+            ".anamnesis-{}-{}.tmp",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        match OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&p)
+        {
+            Ok(f) => break (p, f),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    };
+    let res = (|| -> Result<()> {
+        f.write_all(data.as_bytes())?;
+        f.set_permissions(fs::Permissions::from_mode(0o644))?;
+        f.sync_all()?;
+        check(path)?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    res
+}
+fn quoted(s: &str) -> Result<String> {
+    if s.chars().any(char::is_control) {
+        return Err("control character in configuration".into());
+    }
+    Ok(format!(
+        "\"{}\"",
+        s.replace('\\', "\\\\").replace('"', "\\\"")
+    ))
+}
+fn path_str(p: &Path) -> Result<&str> {
+    p.to_str().ok_or_else(|| "path needs UTF-8".into())
+}
+fn array(paths: &[PathBuf]) -> Result<String> {
+    let values = paths
+        .iter()
+        .map(|p| quoted(path_str(p)?))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(format!("[{}]", values.join(", ")))
+}
+fn directories(value: &str) -> Result<Vec<PathBuf>> {
+    if value == "[]" {
+        return Ok(Vec::new());
+    }
+    value
+        .split(',')
+        .map(|s| {
+            let p = expand(s.trim())?;
+            if !p.is_dir() {
+                return Err(format!("expected directory: {}", p.display()).into());
+            }
+            Ok(p)
+        })
+        .collect()
+}
+pub fn walk(
+    mut c: Config,
+    lines: &mut impl Iterator<Item = io::Result<String>>,
+    no_color: bool,
+) -> Result<Option<Config>> {
+    let color = ui::color(no_color);
+    let step = |n, label: &str, help: &str| {
+        println!(
+            "\n{}\n  {}",
+            ui::accent(&format!("Step {n}/4 · {label}"), color),
+            help
+        );
+    };
+    let mut prompt = |label: &str| -> Result<Option<String>> {
+        print!("{label} > ");
+        io::stdout().flush()?;
+        let line = lines.next().transpose()?;
+        if !io::stdin().is_terminal() {
+            println!();
+        }
+        if line
+            .as_ref()
+            .is_some_and(|s| s.chars().any(char::is_control))
+        {
+            return Err("control character in input".into());
+        }
+        Ok(line.map(|s| s.trim().to_string()))
+    };
+    println!("{}", ui::accent("◈ anamnesis setup", color));
+    step(1,"Model Folders","Anamnesis discovers GGUF models in these folders. Enter keeps them, +directory adds one, or enter a comma-separated list.");
+    let Some(v) = prompt(&array(&c.model_dirs)?)? else {
+        return Ok(None);
+    };
+    if let Some(add) = v.strip_prefix('+') {
+        c.model_dirs.extend(directories(add)?);
+    } else if !v.is_empty() {
+        c.model_dirs = directories(&v)?;
+    }
+    let models = c.discover();
+    println!("  {} .gguf files found", models.len());
+    step(
+        2,
+        "Default Model",
+        "Choose a number, model name or path. Enter keeps the current model. Type none to clear.",
+    );
+    let width = models
+        .iter()
+        .map(|m| ui::safe(&m.stem).chars().count())
+        .max()
+        .unwrap_or(0);
+    for (i, m) in models.iter().enumerate() {
+        println!(
+            "  {:>2}) {:width$}  ({:.2} GiB)",
+            i + 1,
+            ui::safe(&m.stem),
+            m.bytes as f64 / 1073741824.0
+        );
+    }
+    let Some(v) = prompt(&ui::safe(c.default_model.as_deref().unwrap_or("none")))? else {
+        return Ok(None);
+    };
+    if v.eq_ignore_ascii_case("none") {
+        c.default_model = None;
+    } else if !v.is_empty() {
+        let name = if v.bytes().all(|c| c.is_ascii_digit()) {
+            let m = v
+                .parse::<usize>()?
+                .checked_sub(1)
+                .and_then(|i| models.get(i))
+                .ok_or("model number out of range")?;
+            path_str(&m.path)?.to_owned()
+        } else {
+            c.resolve(Some(&v))?;
+            v
+        };
+        c.default_model = Some(name);
+    }
+    step(
+        3,
+        "Calibration Cache",
+        "fovea-kv saves Band-1 RoPE/Bokeh calibration once per model here for fast startup.",
+    );
+    let Some(v) = prompt(&ui::path(&c.profiles_dir))? else {
+        return Ok(None);
+    };
+    if !v.is_empty() {
+        c.profiles_dir = expand(&v)?;
+    }
+    step(4,"Auto-Index Folders","When --index is omitted these folders supply Band-1 memory. Enter keeps them, [] clears them.");
+    let Some(v) = prompt(&array(&c.default_index_dirs)?)? else {
+        return Ok(None);
+    };
+    if !v.is_empty() {
+        c.default_index_dirs = directories(&v)?;
+    }
+    let model = c
+        .default_model
+        .as_deref()
+        .map(quoted)
+        .transpose()?
+        .map(|v| format!("default_model = {v}"))
+        .unwrap_or_else(|| "# default_model is unset".into());
+    let models = array(&c.model_dirs)?;
+    let profiles = quoted(path_str(&c.profiles_dir)?)?;
+    let indexes = array(&c.default_index_dirs)?;
+    let data = format!(
+        "# Folders searched for GGUF models
+model_dirs = {models}
+
+# Model used by repl and serve
+{model}
+
+# Band-1 calibration cache
+profiles_dir = {profiles}
+
+# Folders indexed on startup
+default_index_dirs = {indexes}
+"
+    );
+    if data.len() > 65536 {
+        return Err("config exceeds 64 KiB".into());
+    }
+    println!("\n┌─ {}", ui::path(&c.path));
+    for line in data.lines() {
+        println!("│ {line}");
+    }
+    println!("└─");
+    let Some(reply) = prompt(&format!("Write to {}? [Y/n]", ui::path(&c.path)))? else {
+        return Ok(None);
+    };
+    match reply.to_ascii_lowercase().as_str() {
+        "" | "y" => {}
+        "n" => return Ok(None),
+        _ => return Err("expected y or n".into()),
+    }
+    atomic_write(&c.path, &data)?;
+    println!("✓ saved {}", ui::path(&c.path));
+    Ok(Some(Config::load(Some(path_str(&c.path)?))?))
+}

@@ -81,19 +81,25 @@ pub(super) fn apply(cfg: &mut Config, dir: &Path) -> Result<i32> {
     match fs::symlink_metadata(&path) {
         Ok(_) => match load(cfg, &path) {
             Ok(delta) => {
-                eprintln!("[profile] loaded {}", path.display());
+                eprintln!("[profile] loaded {}", super::super::ui::path(&path));
                 return Ok(delta);
             }
-            Err(e) => eprintln!("warning: rejected cached profile {}: {e}", path.display()),
+            Err(e) => eprintln!(
+                "warning: rejected cached profile {}: {e}",
+                super::super::ui::path(&path)
+            ),
         },
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => eprintln!("warning: {}: {e}", path.display()),
+        Err(e) => eprintln!("warning: {}: {e}", super::super::ui::path(&path)),
     }
     eprintln!("[profile] calibrating on CPU");
     let (delta, report) = calibrate(cfg)?;
     match store(cfg, &path, &report) {
-        Ok(()) => eprintln!("[profile] saved {}", path.display()),
-        Err(e) => eprintln!("warning: could not cache profile {}: {e}", path.display()),
+        Ok(()) => eprintln!("[profile] saved {}", super::super::ui::path(&path)),
+        Err(e) => eprintln!(
+            "warning: could not cache profile {}: {e}",
+            super::super::ui::path(&path)
+        ),
     }
     Ok(delta)
 }

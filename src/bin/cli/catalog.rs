@@ -29,7 +29,7 @@ fn signature(kv: &mut FoveaKv, text: &str) -> Result<Option<Vec<f32>>> {
 fn readable<T>(path: &Path, result: std::io::Result<T>) -> std::io::Result<Option<T>> {
     match result {
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            eprintln!("warning: skipping {}: {e}", path.display());
+            eprintln!("warning: skipping {}: {e}", super::ui::path(path.as_ref()));
             Ok(None)
         }
         other => other.map(Some),
@@ -112,55 +112,46 @@ impl Library {
                                 detail == std::io::Error::from_raw_os_error(n).to_string()
                             }) =>
                         {
-                            eprintln!("warning: skipping {}: {detail}", path.display());
+                            eprintln!(
+                                "warning: skipping {}: {detail}",
+                                super::ui::path(path.as_ref())
+                            );
                             continue;
                         }
                         Err(e) => return Err(e.into()),
                     };
-                let Ok(text) = std::str::from_utf8(&bytes) else {
-                    continue;
-                };
-                if text.trim().is_empty()
-                    || text.chars().any(|c| c.is_control() && !c.is_whitespace())
-                {
-                    continue;
-                }
-                let hash = sha256_bytes(&bytes);
-                let source = SourceRef::LocalFile {
-                    whole_file: true,
-                    root_id: ROOT_WORKSPACE.into(),
-                    rel_path: rel.into(),
-                    byte_start: 0,
-                    byte_end: bytes.len() as u64,
-                    expected_sha256: hash,
-                };
-                let birth_role = BirthRole::External;
-                let pointer_id = PointerId::derive(&source, birth_role);
-                let Some(wsig) = signature(kv, text)? else {
-                    continue;
-                };
-                index.insert(PointerRecord {
-                    pointer_id,
-                    source,
-                    birth_role,
-                    source_sha256: hash,
-                    stat_hint: Some(hint),
-                    created_at_ns: 0,
-                    created_step: 0,
-                    last_access_step: 0,
-                    access_count: 0,
-                    peak_gaze_mass: 0.0,
-                    jepa_source_tag: JepaSourceTag::WsigProjected512,
-                    projector_fp: DETERMINISTIC_PROJECTOR_FP,
-                    jepa_512: project_wsig_to_jepa512(&wsig),
-                    key_a2: extract_key_a2(text),
-                    state: PointerState::ColdDormant,
-                })?;
+                add_record(kv, &mut index, rel, &bytes, hint)?;
             }
         }
         Ok(self.catalog.mount_live_index(self.next(), &root, index)?)
     }
-    fn rank(&self, kv: &mut FoveaKv, q: &str) -> Result<(Vec<PackHit>, EpistemicVoidSignal)> {
+    pub fn ingest(&mut self, kv: &mut FoveaKv, path: &Path, dir_only: bool) -> Result<()> {
+        let ty = fs::symlink_metadata(path)?.file_type();
+        if ty.is_dir() {
+            return self.index(kv, path);
+        }
+        if dir_only {
+            return Err("expected a directory".into());
+        }
+        if !ty.is_file() {
+            return Err("expected a regular file or directory".into());
+        }
+        let path = std::path::absolute(path)?;
+        let root = path.parent().ok_or("file needs a parent")?;
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or("invalid filename")?;
+        let mut policy = RootPolicy::new();
+        let root = policy.register_root(ROOT_WORKSPACE, root)?;
+        let (bytes, hint) = policy.read_all_under_root_bounded(ROOT_WORKSPACE, name, FILE_CAP)?;
+        let mut index = PointerIndex::new();
+        if !add_record(kv, &mut index, name, &bytes, hint)? {
+            return Err("expected non-empty UTF-8 text".into());
+        }
+        Ok(self.catalog.mount_live_index(self.next(), &root, index)?)
+    }
+    pub fn rank(&self, kv: &mut FoveaKv, q: &str) -> Result<(Vec<PackHit>, EpistemicVoidSignal)> {
         if self.count() == 0 || q.trim().is_empty() {
             return Ok((Vec::new(), Default::default()));
         }
@@ -197,9 +188,16 @@ impl Library {
         if q.trim().is_empty() {
             return Err("usage: /mount <file-or-query>".into());
         }
+        let qualified = q
+            .split_once(':')
+            .filter(|(id, _)| self.catalog.pack(id).is_some());
+        let name = qualified.map_or(q, |(_, name)| name);
         for p in self.catalog.mounted_packs() {
+            if qualified.is_some_and(|(id, _)| p.id() != id) {
+                continue;
+            }
             for r in p.index().records() {
-                if matches!(&r.source,SourceRef::LocalFile{rel_path,..} if rel_path==q) {
+                if matches!(&r.source,SourceRef::LocalFile{rel_path,..} if rel_path==name) {
                     self.pin = Some(PackPointerId {
                         pack_id: p.id().into(),
                         pointer_id: r.pointer_id,
@@ -207,6 +205,9 @@ impl Library {
                     return Ok(());
                 }
             }
+        }
+        if qualified.is_some() {
+            return Err("unknown page in specified pack".into());
         }
         self.pin = Some(
             self.rank(kv, q)?
@@ -270,4 +271,51 @@ impl Library {
         metrics.us = start.elapsed().as_micros();
         Ok(metrics)
     }
+}
+
+fn add_record(
+    kv: &mut FoveaKv,
+    index: &mut PointerIndex,
+    rel: &str,
+    bytes: &[u8],
+    hint: StatHint,
+) -> Result<bool> {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Ok(false);
+    };
+    if text.trim().is_empty() || text.chars().any(|c| c.is_control() && !c.is_whitespace()) {
+        return Ok(false);
+    }
+    let hash = sha256_bytes(bytes);
+    let source = SourceRef::LocalFile {
+        whole_file: true,
+        root_id: ROOT_WORKSPACE.into(),
+        rel_path: rel.into(),
+        byte_start: 0,
+        byte_end: bytes.len() as u64,
+        expected_sha256: hash,
+    };
+    let birth_role = BirthRole::External;
+    let pointer_id = PointerId::derive(&source, birth_role);
+    let Some(wsig) = signature(kv, text)? else {
+        return Ok(false);
+    };
+    index.insert(PointerRecord {
+        pointer_id,
+        source,
+        birth_role,
+        source_sha256: hash,
+        stat_hint: Some(hint),
+        created_at_ns: 0,
+        created_step: 0,
+        last_access_step: 0,
+        access_count: 0,
+        peak_gaze_mass: 0.0,
+        jepa_source_tag: JepaSourceTag::WsigProjected512,
+        projector_fp: DETERMINISTIC_PROJECTOR_FP,
+        jepa_512: project_wsig_to_jepa512(&wsig),
+        key_a2: extract_key_a2(text),
+        state: PointerState::ColdDormant,
+    })?;
+    Ok(true)
 }

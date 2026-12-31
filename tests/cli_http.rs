@@ -53,8 +53,21 @@ fn real_http() -> Result<()> {
     let enforce_permissions = fs::File::open(&private).is_err();
     let mut warned = false;
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_anamnesis"));
+    let config = docs.0.join(".config.toml");
+    let model_dir = std::path::Path::new(&model)
+        .parent()
+        .ok_or("model parent")?;
+    fs::write(
+        &config,
+        format!(
+            "model_dirs = [{:?}]\ndefault_model={model:?}",
+            model_dir.to_str().ok_or("model dir")?
+        ),
+    )?;
     cmd.args([
         "serve",
+        "--config",
+        config.to_str().ok_or("config path")?,
         "--model",
         &model,
         "--max-tokens",
@@ -148,6 +161,7 @@ fn real_http() -> Result<()> {
         request(&addr, b"GET /health HTTP/1.1\r\nHost: local\r\n\r\n")?
             .starts_with("HTTP/1.1 200 ")
     );
+    exercise_controls(&addr, &docs.0, &model)?;
     assert!(Command::new("kill")
         .args(["-TERM", &server.0.id().to_string()])
         .status()?
@@ -162,6 +176,191 @@ fn real_http() -> Result<()> {
             return Err("server shutdown timeout".into());
         }
         thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+fn exercise_controls(addr: &str, dir: &std::path::Path, model: &str) -> Result<()> {
+    let ctl = |args: &[&str], ok: bool| -> Result<String> {
+        let out = Command::new(env!("CARGO_BIN_EXE_anamnesis"))
+            .env("ANAMNESIS_URL", format!("http://{addr}"))
+            .arg("ctl")
+            .args(args)
+            .output()?;
+        let text = format!(
+            "{}{}",
+            String::from_utf8(out.stdout)?,
+            String::from_utf8(out.stderr)?
+        );
+        println!("$ anamnesis ctl {}\n{text}", args.join(" "));
+        assert_eq!(out.status.success(), ok, "{text}");
+        Ok(text)
+    };
+    let call = |path: &str, data: &str| -> Result<String> {
+        Ok(request(
+            addr,
+            format!(
+                "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{data}",
+                data.len()
+            )
+            .as_bytes(),
+        )?)
+    };
+    let body = r#"{"enabled":false}"#;
+    for (label, host, headers, want) in [
+        (
+            "origin",
+            "localhost",
+            "Origin: https://evil.example\r\nContent-Type: text/plain\r\n",
+            403,
+        ),
+        (
+            "fetch site",
+            "localhost",
+            "Sec-Fetch-Site: cross-site\r\nContent-Type: application/json\r\n",
+            403,
+        ),
+        (
+            "noncanonical fetch site",
+            "localhost",
+            "Sec-Fetch-Site: NONE\r\nContent-Type: application/json\r\n",
+            403,
+        ),
+        (
+            "nonlocal host",
+            "evil.attacker.example:8080",
+            "Content-Type: application/json\r\n",
+            403,
+        ),
+        ("plain", "localhost", "Content-Type: text/plain\r\n", 415),
+        (
+            "form",
+            "localhost",
+            "Content-Type: application/x-www-form-urlencoded\r\n",
+            415,
+        ),
+        (
+            "multipart",
+            "localhost",
+            "Content-Type: multipart/form-data\r\n",
+            415,
+        ),
+        ("missing media type", "localhost", "", 415),
+        (
+            "local JSON",
+            "[::1]:8080",
+            "Sec-Fetch-Site: none\r\nContent-Type: Application/JSON; charset=utf-8\r\n",
+            200,
+        ),
+    ] {
+        let frame=format!("POST /v1/anamnesis/python HTTP/1.1\r\nHost: {host}\r\n{headers}Content-Length: {}\r\n\r\n{body}",body.len());
+        let reply = request(addr, frame.as_bytes())?;
+        println!(
+            "control headers {label}: {}",
+            reply.lines().next().unwrap_or_default()
+        );
+        assert!(reply.starts_with(&format!("HTTP/1.1 {want} ")));
+        assert!(if want == 200 {
+            reply.contains("\"python_enabled\":false")
+        } else {
+            reply.contains("\"error\"")
+        });
+    }
+    assert!(ctl(&["status"], true)?.contains("2 docs"));
+    assert!(ctl(&["models"], true)?.contains("Qwen3-0.6B"));
+    let ingestion = dir.join(".ingestion");
+    fs::create_dir(&ingestion)?;
+    let dir = ingestion.as_path();
+    let note = dir.join("message.md");
+    fs::write(&note, "The Station Silica access code is MARLIN-6802.\n")?;
+    let chat = r#"{"messages":[{"role":"user","content":"What is the Station Silica access code? Reply with just the code."}]}"#;
+    let before = call("/v1/chat/completions", chat)?;
+    assert!(!before.contains("MARLIN-6802"));
+    ctl(&["ingest", note.to_str().ok_or("path")?], true)?;
+    assert!(ctl(&["packs"], true)?.contains("message.md"));
+    assert!(ctl(&["find", "Station", "Silica"], true)?.contains("message.md"));
+    assert!(ctl(&["find", "--", "--allow-remote-control"], true)?.contains("◈ anamnesis · find"));
+    assert!(
+        ctl(&["system", "--", "Use", "--verbose", "mode"], true)?.contains("Use --verbose mode")
+    );
+    ctl(
+        &["system", "Answer from the current record when available."],
+        true,
+    )?;
+    ctl(&["mount", "message.md"], true)?;
+    println!("before ingest: {before}");
+    let after = call("/v1/chat/completions", chat)?;
+    println!("{after}");
+    assert!(after.contains("MARLIN-6802") && after.contains("message.md@SHARP"));
+    let prompt_tokens = |s: &str| {
+        s.split_once("\"prompt_tokens\":")
+            .and_then(|(_, s)| s.split(',').next())
+            .and_then(|s| s.parse::<u64>().ok())
+    };
+    assert!(prompt_tokens(&before).is_some());
+    assert_eq!(prompt_tokens(&before), prompt_tokens(&after));
+    for text in ["/packs", "/ingest /etc/passwd"] {
+        let reply = call(
+            "/v1/chat/completions",
+            &format!(r#"{{"messages":[{{"role":"user","content":"{text}"}}],"max_tokens":1}}"#),
+        )?;
+        println!("{text} -> {reply}");
+        assert!(reply.contains("chat.completion") && reply.starts_with("HTTP/1.1 200 "));
+    }
+    assert!(ctl(&["--json", "status"], true)?.contains("\"indexed_docs\":3"));
+    ctl(&["unmount"], true)?;
+    ctl(&["python", "on"], true)?;
+    ctl(&["python", "off"], true)?;
+    ctl(
+        &[
+            "tap",
+            "on",
+            dir.join("tap.sock").to_str().ok_or("tap socket")?,
+        ],
+        true,
+    )?;
+    ctl(&["tap", "off"], true)?;
+    ctl(&["system", "Use", "evidence."], true)?;
+    ctl(&["model", model], true)?;
+    ctl(&["model", "missing-123"], false)?;
+    let status = ctl(&["--json", "status"], true)?;
+    assert!(
+        status.contains("\"indexed_docs\":3")
+            && status.contains(model)
+            && status.contains("Use evidence.")
+    );
+    fs::write(dir.join("invalid"), [0xff])?;
+    fs::write(dir.join("large"), vec![b'a'; 1048577])?;
+    std::os::unix::fs::symlink("message.md", dir.join("alias"))?;
+    assert!(Command::new("mkfifo")
+        .arg(dir.join("pipe"))
+        .status()?
+        .success());
+    for name in ["invalid", "large", "pipe", "alias", "absent"] {
+        ctl(&["ingest", dir.join(name).to_str().ok_or("path")?], false)?;
+    }
+    ctl(&["index", note.to_str().ok_or("path")?], false)?;
+    let folder = dir.join("sub");
+    fs::create_dir(&folder)?;
+    fs::write(folder.join("sample.rs"), "fn main() {}")?;
+    for cmd in ["index", "ingest"] {
+        assert!(ctl(&["--json", cmd, folder.to_str().ok_or("path")?], true)?
+            .contains("\"ingested_files\":1"));
+    }
+    for (cmd, body, code) in [
+        ("status", "{}", 405),
+        ("missing", "{}", 404),
+        ("python", "{}", 400),
+        ("python", r#"{"enabled":"yes"}"#, 400),
+        ("tap", r#"{"enabled":false,"junk":1}"#, 400),
+        ("tap", r#"{"enabled":true,"socket":"bad\u0000.sock"}"#, 400),
+        ("tap", r#"{"enabled":true,"socket":"bad\u009b.sock"}"#, 400),
+        ("ingest", "{", 400),
+        ("unmount", "", 200),
+    ] {
+        assert!(
+            call(&format!("/v1/anamnesis/{cmd}"), body)?.starts_with(&format!("HTTP/1.1 {code} "))
+        );
     }
     Ok(())
 }

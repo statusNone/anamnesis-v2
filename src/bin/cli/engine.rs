@@ -1095,6 +1095,9 @@ impl Engine {
             ));
         }
         // Condition Band-0 ONCE with the calm refusal contract BEFORE the timed per-hop loop.
+        // Callback backends reject set_sinks_text while Band-1 is populated or logits are live (A3-B1).
+        self.kv.stream_reset()?;
+        self.kv.pool_clear()?;
         let paged_sink_text = sink(&direct_paging_system(system), local_python);
         let sink_len = self.kv.set_sinks_text(&paged_sink_text)?;
         let mut hop_meta: Vec<(u32, u64, u64, Duration, &'static str, String)> = Vec::new();

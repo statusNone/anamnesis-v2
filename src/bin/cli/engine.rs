@@ -783,9 +783,7 @@ impl Engine {
             emit(0, "", &[], Some(win_choice.finish))?;
         }
         let win_plan = &hop_plans[outcome.hops[chosen_idx].source_index];
-        if outcome.answered {
-            self.record_tab_from_hop(win_plan);
-        }
+        // A2-H1: /v1/completions is always stateless Loom-gated; never mutate global tabs.
         let summary = DirectPagingSummary {
             enabled: true,
             abstained: outcome.abstained,
@@ -884,7 +882,14 @@ impl Engine {
                     if self.tab_pointers.get(&active.session_id) == Some(&pin_id) {
                         let mount_start = Instant::now();
                         let (framed, page_id, label, updated, _) =
-                            self.prepare_verified_tab_slice(&active.session_id)?;
+                            match self.prepare_verified_tab_slice(&active.session_id) {
+                                Ok(v) => v,
+                                Err(err) => {
+                                    // A2-L2: evict any pre-tamper Band-1 page on mid-turn error.
+                                    let _ = self.kv.pool_clear();
+                                    return Err(err);
+                                }
+                            };
                         self.kv.stream_reset()?;
                         self.kv.pool_clear()?;
                         let sink_len = self.kv.set_sinks_text(&sink(&system, local_python))?;
@@ -1142,7 +1147,8 @@ impl Engine {
             .unwrap_or_else(|| outcome.hops.len().saturating_sub(1));
         let (win_saved, _, _, _, win_finish, win_label) = &hop_meta[chosen_idx];
         let win_plan = &hop_plans[outcome.hops[chosen_idx].source_index];
-        if outcome.answered {
+        // A2-H1: stateless Loom-gated chat requests must not mutate global ViewportTabSet.
+        if should_record_direct_paging_tab(outcome.answered, plan.report.is_some()) {
             self.record_tab_from_hop(win_plan);
         }
         let total_op_us: f64 = outcome.hops.iter().map(|h| h.op_us).sum();
@@ -1243,9 +1249,21 @@ impl Engine {
             .catalog
             .materialize_viewport(&pin_id, "", Some(0), ViewportConfig::default())?;
         let bytes = self.lib.read_verified_tab_bytes(&pin_id)?;
-        let byte_start = vp.state.center_start as usize;
-        let byte_end = vp.state.center_end as usize;
-        let doc_len = vp.state.file_len as usize;
+        let is_local = self
+            .lib
+            .catalog
+            .pack(&pin_id.pack_id)
+            .and_then(|p| p.index().get(&pin_id.pointer_id))
+            .is_some_and(|r| matches!(r.source, anamnesis_v2::SourceRef::LocalFile { .. }));
+        let (byte_start, byte_end, doc_len) = if is_local {
+            (
+                vp.state.center_start as usize,
+                vp.state.center_end as usize,
+                vp.state.file_len as usize,
+            )
+        } else {
+            (0, bytes.len(), bytes.len())
+        };
         let line_span = compute_line_span(&bytes, byte_start, byte_end);
         self.tab_pointers.insert(session_id.clone(), pin_id);
         if let Some(existing) = self.tabs.switch_tab(&session_id).cloned() {
@@ -1523,6 +1541,10 @@ pub(super) fn tab_cursor_to_json(t: &TabCursor, is_active: bool) -> J {
                 .unwrap_or(J::Null),
         ),
     ])
+}
+
+fn should_record_direct_paging_tab(answered: bool, has_gate_report: bool) -> bool {
+    answered && !has_gate_report
 }
 
 fn execute_direct_paging_hops<'a, F>(
@@ -1971,5 +1993,15 @@ mod tests {
         assert_eq!(resolve_tab_selector(&open, "guide.md").unwrap(), "pack2:dir/guide.md");
         // Undelimited partial suffix does not match
         assert!(resolve_tab_selector(&open, "tes.md").is_err());
+    }
+
+    #[test]
+    fn loom_gated_direct_paging_never_records_global_tab() {
+        use super::should_record_direct_paging_tab;
+        // A2-H1: only ungated answered direct-paging turns update global ViewportTabSet.
+        assert!(should_record_direct_paging_tab(true, false));
+        assert!(!should_record_direct_paging_tab(true, true));
+        assert!(!should_record_direct_paging_tab(false, false));
+        assert!(!should_record_direct_paging_tab(false, true));
     }
 }

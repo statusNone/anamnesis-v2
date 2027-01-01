@@ -210,7 +210,9 @@ pub(super) fn read_verified_tab_bytes_in(
         }
         other => {
             let resolved = resolve_source_live(other, pack.policy())?;
-            if resolved.observed_sha256 != rec.source_sha256 {
+            if resolved.observed_sha256 != other.expected_sha256()
+                || resolved.observed_sha256 != rec.source_sha256
+            {
                 return Err(Error::PointerStale {
                     pointer_id: rec.pointer_id.to_hex(),
                     old_sha256: hex_encode(&rec.source_sha256),
@@ -1150,11 +1152,21 @@ impl Library {
         let selected = select_direct_candidates(&raw_candidates, Some(&bank_scores), cfg);
         let mut hops = Vec::with_capacity(selected.len());
         for sel in selected {
-            let (id, _) = hit_records[sel.source_index];
+            let (id, rec) = hit_records[sel.source_index];
             let vp = active_catalog.materialize_viewport(id, q, None, ViewportConfig::default())?;
-            let byte_start = vp.state.center_start as usize;
-            let byte_end = vp.state.center_end as usize;
-            let doc_len = vp.state.file_len as usize;
+            // A2-L1: normalize non-LocalFile spans (e.g. GitBlob with byte_start > 0)
+            // relative to resolved.bytes (0..slice_len) so tab mount & line_span match.
+            let (byte_start, byte_end, doc_len) =
+                if matches!(rec.source, SourceRef::LocalFile { .. }) {
+                    (
+                        vp.state.center_start as usize,
+                        vp.state.center_end as usize,
+                        vp.state.file_len as usize,
+                    )
+                } else {
+                    let slice_len = vp.state.center_end.saturating_sub(vp.state.center_start) as usize;
+                    (0, slice_len, slice_len)
+                };
             let line_span = read_local_line_span(active_catalog, id, byte_start, byte_end);
             let page_id = format!("{}_{}", id.pack_id, id.pointer_id.to_hex());
             hops.push(DirectPagingHopPlan {

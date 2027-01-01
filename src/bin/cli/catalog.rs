@@ -117,19 +117,110 @@ pub struct DirectPagingHopPlan {
     pub line_span: Option<LineSpan>,
 }
 
-fn read_local_bytes_in(catalog: &PackCatalog, id: &PackPointerId) -> Option<Vec<u8>> {
-    let pack = catalog.pack(&id.pack_id)?;
-    let rec = pack.index().get(&id.pointer_id)?;
-    let SourceRef::LocalFile {
-        root_id, rel_path, ..
-    } = &rec.source
-    else {
-        return None;
-    };
-    pack.policy()
-        .read_all_under_root_bounded(root_id, rel_path, anamnesis_v2::posix_io::MAX_SAFE_READ_BYTES)
-        .ok()
-        .map(|(bytes, _)| bytes)
+pub(super) fn read_verified_tab_bytes_in(
+    catalog: &PackCatalog,
+    id: &PackPointerId,
+) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let pack = catalog
+        .pack(&id.pack_id)
+        .ok_or_else(|| Error::NotFound(id.pack_id.clone()))?;
+    let rec = pack
+        .index()
+        .get(&id.pointer_id)
+        .ok_or_else(|| Error::NotFound(id.pointer_id.to_hex()))?;
+    if matches!(
+        rec.state,
+        PointerState::Stale { .. } | PointerState::Tombstoned
+    ) {
+        return Err(Error::PointerStale {
+            pointer_id: rec.pointer_id.to_hex(),
+            old_sha256: hex_encode(&rec.source_sha256),
+            observed_sha256: "pointer is stale or tombstoned".into(),
+        }
+        .into());
+    }
+    match &rec.source {
+        SourceRef::LocalFile {
+            root_id,
+            rel_path,
+            byte_start,
+            byte_end,
+            expected_sha256,
+            whole_file,
+        } => {
+            let max_bytes = anamnesis_v2::posix_io::MAX_SAFE_READ_BYTES;
+            let (file, hint) = pack.policy().open_regular_under_root(root_id, rel_path)?;
+            if hint.size > max_bytes {
+                return Err(Error::InvalidArg(format!(
+                    "file {root_id}:{rel_path} size {} exceeds max_bytes ({max_bytes})",
+                    hint.size
+                ))
+                .into());
+            }
+            if (*whole_file && *byte_end != hint.size) || *byte_end > hint.size {
+                return Err(Error::PointerStale {
+                    pointer_id: rec.pointer_id.to_hex(),
+                    old_sha256: hex_encode(&rec.source_sha256),
+                    observed_sha256: "file metadata changed".into(),
+                }
+                .into());
+            }
+            let cap = usize::try_from(hint.size).map_err(|_| "file size overflow")?;
+            let mut bytes = Vec::with_capacity(cap);
+            let mut limited = (&file).take(max_bytes.saturating_add(1));
+            limited.read_to_end(&mut bytes)?;
+            if (bytes.len() as u64) > max_bytes || bytes.len() != cap {
+                return Err(Error::PointerStale {
+                    pointer_id: rec.pointer_id.to_hex(),
+                    old_sha256: hex_encode(&rec.source_sha256),
+                    observed_sha256: "file size changed during read".into(),
+                }
+                .into());
+            }
+            let s = usize::try_from(*byte_start).map_err(|_| "byte_start overflow")?;
+            let e = usize::try_from(*byte_end).map_err(|_| "byte_end overflow")?;
+            if s > e || e > bytes.len() {
+                return Err(Error::PointerStale {
+                    pointer_id: rec.pointer_id.to_hex(),
+                    old_sha256: hex_encode(&rec.source_sha256),
+                    observed_sha256: "file shrunk below indexed span".into(),
+                }
+                .into());
+            }
+            let digest = sha256_bytes(&bytes[s..e]);
+            if digest != *expected_sha256 || digest != rec.source_sha256 {
+                return Err(Error::PointerStale {
+                    pointer_id: rec.pointer_id.to_hex(),
+                    old_sha256: hex_encode(&rec.source_sha256),
+                    observed_sha256: hex_encode(&digest),
+                }
+                .into());
+            }
+            let post_hint = StatHint::from_metadata(&file.metadata()?)?;
+            if post_hint != hint {
+                return Err(Error::PointerStale {
+                    pointer_id: rec.pointer_id.to_hex(),
+                    old_sha256: hex_encode(&rec.source_sha256),
+                    observed_sha256: "file changed during read".into(),
+                }
+                .into());
+            }
+            Ok(bytes)
+        }
+        other => {
+            let resolved = resolve_source_live(other, pack.policy())?;
+            if resolved.observed_sha256 != rec.source_sha256 {
+                return Err(Error::PointerStale {
+                    pointer_id: rec.pointer_id.to_hex(),
+                    old_sha256: hex_encode(&rec.source_sha256),
+                    observed_sha256: hex_encode(&resolved.observed_sha256),
+                }
+                .into());
+            }
+            Ok(resolved.bytes)
+        }
+    }
 }
 
 fn read_local_line_span(
@@ -138,7 +229,7 @@ fn read_local_line_span(
     byte_start: usize,
     byte_end: usize,
 ) -> Option<LineSpan> {
-    let bytes = read_local_bytes_in(catalog, id)?;
+    let bytes = read_verified_tab_bytes_in(catalog, id).ok()?;
     compute_line_span(&bytes, byte_start, byte_end)
 }
 
@@ -624,8 +715,8 @@ impl Library {
     pub fn rank(&self, kv: &mut FoveaKv, q: &str) -> Result<(Vec<PackHit>, EpistemicVoidSignal)> {
         Self::rank_in(&self.catalog, kv, q)
     }
-    pub fn read_local_bytes(&self, id: &PackPointerId) -> Option<Vec<u8>> {
-        read_local_bytes_in(&self.catalog, id)
+    pub fn read_verified_tab_bytes(&self, id: &PackPointerId) -> Result<Vec<u8>> {
+        read_verified_tab_bytes_in(&self.catalog, id)
     }
     pub fn session_id_and_date(&self, id: &PackPointerId) -> Option<(String, Option<String>, String)> {
         let rec = self
@@ -1269,6 +1360,69 @@ mod tests {
         pad_sparse_bank_scores(&mut tied_sparse, 4, true);
         let z_tied = compute_z_scores(&tied_sparse);
         assert!((z_tied[0] - 1.0).abs() < 1e-5 && (z_tied[1] - 1.0).abs() < 1e-5);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn read_verified_tab_bytes_rejects_tamper_shrink_and_stale() -> Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("anamnesis-a1h1-verify-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        let original = b"Original verified content 1234567890.";
+        let hash = sha256_bytes(original);
+        let src = SourceRef::LocalFile {
+            whole_file: true,
+            root_id: ROOT_WORKSPACE.into(),
+            rel_path: "report.txt".into(),
+            byte_start: 0,
+            byte_end: original.len() as u64,
+            expected_sha256: hash,
+        };
+        let pid = PointerId::derive(&src, BirthRole::External);
+        fs::write(dir.join("report.txt"), original)?;
+        let mut idx = PointerIndex::new();
+        idx.insert(PointerRecord {
+            pointer_id: pid,
+            source: src,
+            birth_role: BirthRole::External,
+            source_sha256: hash,
+            stat_hint: None,
+            created_at_ns: 0,
+            created_step: 0,
+            last_access_step: 0,
+            access_count: 0,
+            peak_gaze_mass: 0.0,
+            jepa_source_tag: JepaSourceTag::TextSketch512,
+            projector_fp: DETERMINISTIC_PROJECTOR_FP,
+            jepa_512: text_to_jepa512_sketch("Original verified content"),
+            key_a2: extract_key_a2("Original verified content"),
+            state: PointerState::ColdDormant,
+        })?;
+        let mut lib = Library::default();
+        lib.catalog.mount_live_index("pack1".into(), &dir, idx)?;
+        lib.pack_roots.insert("pack1".into(), dir.clone());
+        let id = PackPointerId {
+            pack_id: "pack1".into(),
+            pointer_id: pid,
+        };
+        // Clean read succeeds
+        assert_eq!(lib.read_verified_tab_bytes(&id)?, original);
+        // Same-length tamper fails closed with PointerStale
+        let tampered = b"Tampered injected payload 9999999999!";
+        assert_eq!(tampered.len(), original.len());
+        fs::write(dir.join("report.txt"), tampered)?;
+        let err = lib
+            .read_verified_tab_bytes(&id)
+            .expect_err("tamper must fail closed");
+        assert!(err.to_string().to_ascii_lowercase().contains("stale"), "{err}");
+        // Shrunk file fails closed cleanly with PointerStale
+        fs::write(dir.join("report.txt"), b"short")?;
+        let err = lib
+            .read_verified_tab_bytes(&id)
+            .expect_err("shrink must fail closed");
+        assert!(err.to_string().to_ascii_lowercase().contains("stale"), "{err}");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

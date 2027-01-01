@@ -447,7 +447,11 @@ fn repl(e: &mut Engine, config: &mut config::Config) -> Result<()> {
                     let step = if arg.is_empty() {
                         None
                     } else {
-                        Some(arg.parse::<usize>()?)
+                        let parsed = arg.parse::<usize>()?;
+                        if parsed == 0 {
+                            return Err("step must be > 0".into());
+                        }
+                        Some(parsed)
                     };
                     match e.pan_active_tab(dir, step)? {
                         Some(t) => {

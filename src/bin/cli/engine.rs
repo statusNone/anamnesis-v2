@@ -875,6 +875,53 @@ impl Engine {
                 );
             }
         }
+        // A1-B1: When an active tab bookmark matches the pinned pointer (from /up, /down,
+        // /tab, /back, or /mount), serve that exact verified viewport slice instead of
+        // re-anchoring via self.lib.mount(..., hint = None) and overwriting Band-1.
+        if gate.is_none() {
+            if let Some(pin_id) = self.lib.pin.clone() {
+                if let Some(active) = self.tabs.active().cloned() {
+                    if self.tab_pointers.get(&active.session_id) == Some(&pin_id) {
+                        let mount_start = Instant::now();
+                        let (framed, page_id, label, updated, _) =
+                            self.prepare_verified_tab_slice(&active.session_id)?;
+                        self.kv.stream_reset()?;
+                        self.kv.pool_clear()?;
+                        let sink_len = self.kv.set_sinks_text(&sink(&system, local_python))?;
+                        let meta = self.kv.pool_encode_page(&page_id, &framed)?;
+                        self.kv.pool_set_state(&page_id, PageMode::Sharp, 0)?;
+                        let mount_us = mount_start.elapsed().as_micros();
+                        let _ = self.tabs.update_active_span(
+                            updated.byte_start,
+                            updated.byte_end,
+                            updated.line_span,
+                        );
+                        let mount = Mounts {
+                            pages: vec![format!("{}:{label}@SHARP", pin_id.pack_id)],
+                            ids: vec![page_id],
+                            saved: meta.n_tokens,
+                            us: mount_us,
+                            void: 0.0,
+                            skipped: false,
+                        };
+                        let (final_text, prompt_tokens, tokens, elapsed, finish) =
+                            self.decode_loop(&prompt, budget, local_python, sink_len, &mut emit)?;
+                        return Ok((
+                            Answer {
+                                text: final_text,
+                                mount,
+                                paging: None,
+                                prompt: prompt_tokens,
+                                tokens,
+                                speed: tokens as f64 / elapsed.as_secs_f64().max(f64::EPSILON),
+                                finish,
+                            },
+                            None,
+                        ));
+                    }
+                }
+            }
+        }
         self.kv.stream_reset()?;
         self.kv.pool_clear()?;
         let sink_len = self.kv.set_sinks_text(&sink(&system, local_python))?;
@@ -1186,21 +1233,24 @@ impl Engine {
         let Some((session_id, date, rel_path)) = self.lib.session_id_and_date(&pin_id) else {
             return Ok(None);
         };
-        self.tab_pointers.insert(session_id.clone(), pin_id.clone());
-        if let Some(existing) = self.tabs.switch_tab(&session_id).cloned() {
-            return Ok(Some(existing));
+        if let Some(existing) = self.tabs.active().filter(|t| t.session_id == session_id) {
+            let _ = self.lib.read_verified_tab_bytes(&pin_id)?;
+            self.tab_pointers.insert(session_id.clone(), pin_id);
+            return Ok(Some(existing.clone()));
         }
         let vp = self
             .lib
             .catalog
             .materialize_viewport(&pin_id, "", Some(0), ViewportConfig::default())?;
+        let bytes = self.lib.read_verified_tab_bytes(&pin_id)?;
         let byte_start = vp.state.center_start as usize;
         let byte_end = vp.state.center_end as usize;
         let doc_len = vp.state.file_len as usize;
-        let line_span = self
-            .lib
-            .read_local_bytes(&pin_id)
-            .and_then(|bytes| compute_line_span(&bytes, byte_start, byte_end));
+        let line_span = compute_line_span(&bytes, byte_start, byte_end);
+        self.tab_pointers.insert(session_id.clone(), pin_id);
+        if let Some(existing) = self.tabs.switch_tab(&session_id).cloned() {
+            return Ok(Some(existing));
+        }
         let cursor = TabCursor {
             session_id,
             byte_start,
@@ -1217,7 +1267,12 @@ impl Engine {
         Ok(Some(saved))
     }
 
-    pub fn mount_tab_cursor(&mut self, session_id: &str) -> Result<TabCursor> {
+    /// Reads, SHA-256 verifies (`A1-H1`), UTF-8 snaps, and frames a bookmarked tab slice
+    /// without mutating Band-1 KV or tab state.
+    fn prepare_verified_tab_slice(
+        &mut self,
+        session_id: &str,
+    ) -> Result<(String, String, String, TabCursor, PackPointerId)> {
         let cursor = self
             .tabs
             .tabs()
@@ -1233,10 +1288,7 @@ impl Engine {
                 id
             }
         };
-        let bytes = self
-            .lib
-            .read_local_bytes(&ptr_id)
-            .ok_or("cannot mount tab slice for non-local or unreadable source")?;
+        let bytes = self.lib.read_verified_tab_bytes(&ptr_id)?;
         let (s, e) = snap_span_to_utf8_boundaries(&bytes, cursor.byte_start, cursor.byte_end);
         if s >= e || e > bytes.len() {
             return Err("tab viewport span is empty or out of bounds".into());
@@ -1262,26 +1314,36 @@ impl Engine {
             slice,
         );
         let page_id = format!("{}_{}", ptr_id.pack_id, ptr_id.pointer_id.to_hex());
-        let label = cursor.label.as_deref().unwrap_or(&cursor.session_id);
+        let label = cursor
+            .label
+            .clone()
+            .unwrap_or_else(|| cursor.session_id.clone());
+        let updated = TabCursor {
+            byte_start: s,
+            byte_end: e,
+            doc_len: bytes.len(),
+            line_span,
+            ..cursor
+        };
+        Ok((framed, page_id, label, updated, ptr_id))
+    }
+
+    pub fn mount_tab_cursor(&mut self, session_id: &str) -> Result<TabCursor> {
+        let (framed, page_id, label, updated, ptr_id) =
+            self.prepare_verified_tab_slice(session_id)?;
         self.kv.stream_reset()?;
         self.kv.pool_clear()?;
-        let meta = self.kv.pool_encode_page(&page_id, &framed)?;
+        let _ = self.kv.pool_encode_page(&page_id, &framed)?;
         self.kv.pool_set_state(&page_id, PageMode::Sharp, 0)?;
-        self.saved += u64::from(meta.n_tokens);
         self.last_pages = vec![format!("{}:{label}@SHARP", ptr_id.pack_id)];
         self.last_paging = None;
         self.lib.pin = Some(ptr_id);
-        let updated = self
+        let saved = self
             .tabs
-            .update_active_span(s, e, line_span)
+            .update_active_span(updated.byte_start, updated.byte_end, updated.line_span)
             .cloned()
-            .unwrap_or(TabCursor {
-                byte_start: s,
-                byte_end: e,
-                line_span,
-                ..cursor
-            });
-        Ok(updated)
+            .unwrap_or(updated);
+        Ok(saved)
     }
 
     pub fn pan_active_tab(
@@ -1289,7 +1351,11 @@ impl Engine {
         dir: isize,
         step_bytes: Option<usize>,
     ) -> Result<Option<TabCursor>> {
-        let Some(prev) = self.tabs.active().cloned() else {
+        if step_bytes == Some(0) {
+            return Err("step must be > 0".into());
+        }
+        let saved_tabs = self.tabs.clone();
+        let Some(_) = self.tabs.active() else {
             return Ok(None);
         };
         let moved = if dir < 0 {
@@ -1303,40 +1369,15 @@ impl Engine {
         match self.mount_tab_cursor(&next.session_id) {
             Ok(updated) => Ok(Some(updated)),
             Err(err) => {
-                let _ = self
-                    .tabs
-                    .update_active_span(prev.byte_start, prev.byte_end, prev.line_span);
+                self.tabs = saved_tabs;
                 Err(err)
             }
         }
     }
 
     pub fn focus_tab_by_selector(&mut self, selector: &str) -> Result<TabCursor> {
-        let sel = selector.trim();
-        if sel.is_empty() {
-            return Err("usage: /tab <index|session>".into());
-        }
-        let open = self.tabs.tabs();
-        let target = if let Ok(idx) = sel.parse::<usize>() {
-            if idx == 0 || idx > open.len() {
-                return Err(format!("tab index {idx} out of range (1..={})", open.len()).into());
-            }
-            open[idx - 1].session_id.clone()
-        } else if let Some(exact) = open.iter().find(|t| t.session_id == sel) {
-            exact.session_id.clone()
-        } else {
-            let matches: Vec<&TabCursor> = open
-                .iter()
-                .copied()
-                .filter(|t| t.label.as_deref() == Some(sel) || t.session_id.ends_with(sel))
-                .collect();
-            match matches.as_slice() {
-                [one] => one.session_id.clone(),
-                [] => return Err(format!("unknown tab {sel:?}").into()),
-                _ => return Err(format!("ambiguous tab {sel:?}").into()),
-            }
-        };
-        let prev = self.tabs.active().map(|t| t.session_id.clone());
+        let target = resolve_tab_selector(&self.tabs.tabs(), selector)?;
+        let saved_tabs = self.tabs.clone();
         let _ = self
             .tabs
             .switch_tab(&target)
@@ -1344,25 +1385,21 @@ impl Engine {
         match self.mount_tab_cursor(&target) {
             Ok(cursor) => Ok(cursor),
             Err(err) => {
-                if let Some(prev_id) = prev {
-                    let _ = self.tabs.switch_tab(&prev_id);
-                }
+                self.tabs = saved_tabs;
                 Err(err)
             }
         }
     }
 
     pub fn back_to_previous_tab(&mut self) -> Result<Option<TabCursor>> {
-        let prev_active = self.tabs.active().map(|t| t.session_id.clone());
+        let saved_tabs = self.tabs.clone();
         let Some(target) = self.tabs.back_tab().map(|t| t.session_id.clone()) else {
             return Ok(None);
         };
         match self.mount_tab_cursor(&target) {
             Ok(cursor) => Ok(Some(cursor)),
             Err(err) => {
-                if let Some(prev_id) = prev_active {
-                    let _ = self.tabs.switch_tab(&prev_id);
-                }
+                self.tabs = saved_tabs;
                 Err(err)
             }
         }
@@ -1392,6 +1429,50 @@ impl Engine {
             .map(|t| tab_cursor_to_json(t, active_id == Some(t.session_id.as_str())))
             .collect();
         J::arr(rows)
+    }
+}
+
+/// Resolves `/tab <selector>` in strict precedence order (`A1-M2`):
+/// 1. 1-based numeric index (`1..=open.len()`)
+/// 2. Exact `session_id`
+/// 3. Exact `label`
+/// 4. Delimited suffix (`:{sel}` or `/{sel}`)
+pub(super) fn resolve_tab_selector(open: &[&TabCursor], selector: &str) -> Result<String> {
+    let sel = selector.trim();
+    if sel.is_empty() {
+        return Err("usage: /tab <index|session>".into());
+    }
+    if let Ok(idx) = sel.parse::<usize>() {
+        if idx == 0 || idx > open.len() {
+            return Err(format!("tab index {idx} out of range (1..={})", open.len()).into());
+        }
+        return Ok(open[idx - 1].session_id.clone());
+    }
+    if let Some(exact) = open.iter().find(|t| t.session_id == sel) {
+        return Ok(exact.session_id.clone());
+    }
+    let exact_labels: Vec<&TabCursor> = open
+        .iter()
+        .copied()
+        .filter(|t| t.label.as_deref() == Some(sel))
+        .collect();
+    if !exact_labels.is_empty() {
+        return match exact_labels.as_slice() {
+            [one] => Ok(one.session_id.clone()),
+            _ => Err(format!("ambiguous tab {sel:?}").into()),
+        };
+    }
+    let colon_suffix = format!(":{sel}");
+    let slash_suffix = format!("/{sel}");
+    let suffix_matches: Vec<&TabCursor> = open
+        .iter()
+        .copied()
+        .filter(|t| t.session_id.ends_with(&colon_suffix) || t.session_id.ends_with(&slash_suffix))
+        .collect();
+    match suffix_matches.as_slice() {
+        [one] => Ok(one.session_id.clone()),
+        [] => Err(format!("unknown tab {sel:?}").into()),
+        _ => Err(format!("ambiguous tab {sel:?}").into()),
     }
 }
 
@@ -1858,5 +1939,37 @@ mod tests {
         assert!(super::super::json::parse_json(&tab_json).is_ok());
         assert!(tab_json.contains("\"active\":true"));
         assert!(tab_json.contains("\"line_label\":\"lines 2-5 of 12\""));
+    }
+
+    #[test]
+    fn resolve_tab_selector_prefers_exact_label_over_suffix() {
+        use super::resolve_tab_selector;
+        use anamnesis_v2::TabCursor;
+
+        let make = |sid: &str, label: &str| TabCursor {
+            session_id: sid.into(),
+            byte_start: 0,
+            byte_end: 10,
+            doc_len: 10,
+            window_bytes: 10,
+            line_span: None,
+            date: None,
+            label: Some(label.into()),
+            last_z_score: None,
+        };
+        let t1 = make("pack1:notes.md", "notes.md");
+        let t2 = make("pack1:old_notes.md", "old_notes.md");
+        let t3 = make("pack2:dir/guide.md", "dir/guide.md");
+        let open = vec![&t1, &t2, &t3];
+        // Exact index
+        assert_eq!(resolve_tab_selector(&open, "2").unwrap(), "pack1:old_notes.md");
+        // Exact session_id
+        assert_eq!(resolve_tab_selector(&open, "pack1:notes.md").unwrap(), "pack1:notes.md");
+        // Exact label beats suffix match against old_notes.md (A1-M2)
+        assert_eq!(resolve_tab_selector(&open, "notes.md").unwrap(), "pack1:notes.md");
+        // Delimited suffix match works
+        assert_eq!(resolve_tab_selector(&open, "guide.md").unwrap(), "pack2:dir/guide.md");
+        // Undelimited partial suffix does not match
+        assert!(resolve_tab_selector(&open, "tes.md").is_err());
     }
 }

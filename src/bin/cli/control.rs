@@ -229,8 +229,12 @@ pub fn execute(e: &mut Engine, c: &Config, cmd: &str, body: &J) -> Result<J> {
             ])
         }
         "mount" => {
+            let prev_pin = e.lib.pin.clone();
             e.lib.pin(&mut e.kv, string("target")?)?;
-            let _ = e.record_pinned_tab()?;
+            if let Err(err) = e.record_pinned_tab() {
+                e.lib.pin = prev_pin;
+                return Err(err);
+            }
             obj([("pinned", pin(e))])
         }
         "unmount" => {

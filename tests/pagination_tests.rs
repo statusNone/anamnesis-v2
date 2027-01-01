@@ -1669,5 +1669,130 @@ mod viewport_tabs_tests {
         single.open_or_focus(make_tab("y", 0, 10, 50, 10));
         assert_eq!(single.len(), 1);
         assert_eq!(single.active().unwrap().session_id, "y");
+
+        // A1-M1: snapshot/restore cleanly preserves active, lru, and history
+        let mut h = ViewportTabSet::with_capacity(4, 8);
+        h.open_or_focus(make_tab("a", 0, 20, 100, 20));
+        h.open_or_focus(make_tab("b", 10, 30, 100, 20));
+        let snap = h.clone();
+        let _ = h.switch_tab("a");
+        // Simulate failed mount rollback
+        h = snap;
+        assert_eq!(h.active().unwrap().session_id, "b");
+        assert_eq!(h.back_tab().unwrap().session_id, "a");
+        assert_eq!(h.back_tab(), None);
+    }
+
+    #[test]
+    fn multipack_key_a2_projector_mismatch_does_not_collapse() {
+        // A1-H2: two external packs WITHOUT terms.anmb and with mismatched projector_fp
+        // must still produce positive z_score for a single lexical match in KeyA2Hybrid.
+        use anamnesis_v2::{
+            extract_key_a2, sha256_bytes, text_to_jepa512_sketch, BirthRole, JepaSourceTag,
+            PackCatalog, PackSpec, PointerId, PointerIndex, PointerRecord, PointerState,
+            RetrievalMode, SourceRef, ROOT_WORKSPACE,
+        };
+        let base = std::env::temp_dir().join(format!(
+            "anamnesis-a1h2-keya2-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let p1 = base.join("p1");
+        let p2 = base.join("p2");
+        std::fs::create_dir_all(&p1).unwrap();
+        std::fs::create_dir_all(&p2).unwrap();
+
+        let make_pack = |dir: &std::path::Path, files: &[(&str, &str)]| {
+            let mut idx = PointerIndex::new();
+            for (name, body) in files {
+                std::fs::write(dir.join(name), body.as_bytes()).unwrap();
+                let hash = sha256_bytes(body.as_bytes());
+                let source = SourceRef::LocalFile {
+                    whole_file: true,
+                    root_id: ROOT_WORKSPACE.into(),
+                    rel_path: (*name).into(),
+                    byte_start: 0,
+                    byte_end: body.len() as u64,
+                    expected_sha256: hash,
+                };
+                idx.insert(PointerRecord {
+                    pointer_id: PointerId::derive(&source, BirthRole::External),
+                    source,
+                    birth_role: BirthRole::External,
+                    source_sha256: hash,
+                    stat_hint: None,
+                    created_at_ns: 0,
+                    created_step: 0,
+                    last_access_step: 0,
+                    access_count: 0,
+                    peak_gaze_mass: 0.0,
+                    jepa_source_tag: JepaSourceTag::WsigProjected512,
+                    projector_fp: [0xde; 8],
+                    jepa_512: text_to_jepa512_sketch(body),
+                    key_a2: extract_key_a2(body),
+                    state: PointerState::ColdDormant,
+                })
+                .unwrap();
+            }
+            let mut policy = anamnesis_v2::RootPolicy::new();
+            policy.register_root(ROOT_WORKSPACE, dir).unwrap();
+            idx.save_atomic_under_root(&policy, ROOT_WORKSPACE, "pointers.anmp")
+                .unwrap();
+        };
+
+        make_pack(
+            &p1,
+            &[
+                ("a1.txt", "Zephyr reactor core temperature limit is 840K."),
+                ("a2.txt", "Ordinary cafeteria lunch menu for Tuesday."),
+            ],
+        );
+        make_pack(
+            &p2,
+            &[
+                ("b1.txt", "Office printer paper tray refill instructions."),
+                ("b2.txt", "Parking garage badge renewal schedule notes."),
+            ],
+        );
+
+        let mut catalog = PackCatalog::default();
+        for (id, dir) in [("pack1", &p1), ("pack2", &p2)] {
+            let mut spec = PackSpec::new(id, dir);
+            spec.index_path = "pointers.anmp".into();
+            // Intentionally mount DenseOnly (no terms.anmb sidecar)
+            catalog
+                .mount_pack_with_mode(spec, RetrievalMode::DenseOnly)
+                .unwrap();
+        }
+        let dummy_wsig = vec![0.1f32; 2560];
+        let dense_hits = catalog
+            .search_packs_with_mode(
+                "Zephyr reactor core temperature limit",
+                None,
+                Some(&dummy_wsig),
+                None,
+                RetrievalMode::DenseOnly,
+                4,
+            )
+            .unwrap();
+        assert!(dense_hits.is_empty());
+
+        let key_hits = catalog
+            .search_packs_with_mode(
+                "Zephyr reactor core temperature limit",
+                None,
+                Some(&dummy_wsig),
+                None,
+                RetrievalMode::KeyA2Hybrid,
+                4,
+            )
+            .unwrap();
+        assert_eq!(key_hits.len(), 1);
+        assert!(
+            key_hits[0].z_score > 0.0,
+            "expected positive KeyA2Hybrid z_score, got {}",
+            key_hits[0].z_score
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

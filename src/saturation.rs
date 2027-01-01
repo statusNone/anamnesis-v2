@@ -292,7 +292,13 @@ impl GateOptions {
             // Only a corroborated or well-covered leader may narrow the pool.
             (RetrievalRegime::Sharp, self.fusion.sharp_w_bm25)
         } else if !reliable || peak < self.fusion.tau_low {
-            (RetrievalRegime::Blind, self.fusion.blind_w_bm25)
+            if !dense_active && peak > 0. {
+                // Preserve the sole active lexical channel when no compatible dense
+                // scores exist (e.g., projector-mismatched KeyA2Hybrid packs).
+                (RetrievalRegime::Sharp, 1.)
+            } else {
+                (RetrievalRegime::Blind, self.fusion.blind_w_bm25)
+            }
         } else if pool
             .get(2)
             .is_some_and(|&i| bm[i] / peak >= self.fusion.tau_sat)
@@ -809,6 +815,35 @@ mod lexical_evidence_tests {
         let hit = &rank(&lexical, 1.)?[0];
         assert_eq!(hit.regime, RetrievalRegime::Blind);
         assert_eq!(hit.hit.pointer_id, ids[63]);
+        Ok(())
+    }
+
+    #[test]
+    fn inactive_dense_preserves_positive_key_a2_lexical_scores() -> Result<()> {
+        // A1-H2: projector-mismatched KeyA2Hybrid packs with coverage = None and
+        // scores in [0, 1] < tau_low must not be zeroed by blind_w_bm25 = 0.0.
+        let ids = [
+            PointerId([0; 16]),
+            PointerId([1; 16]),
+            PointerId([2; 16]),
+            PointerId([3; 16]),
+        ];
+        let bm = [0.6, 0.0, 0.0, 0.0];
+        let dense = [0.0; 4];
+        let matched = [false; 4];
+        let aliases = [false; 4];
+        let rows = GateOptions::default().fuse_with_coverage(
+            &ids,
+            &bm,
+            &dense,
+            Some((&matched, &aliases)),
+            4,
+            |_| None,
+        )?;
+        assert_eq!(rows[0].hit.pointer_id, ids[0]);
+        assert_eq!(rows[0].regime, RetrievalRegime::Sharp);
+        assert!(rows[0].hit.hybrid_score > 0.99);
+        assert_eq!(rows[1].hit.hybrid_score, 0.0);
         Ok(())
     }
 }

@@ -11,7 +11,10 @@ use super::{
     Options, Result,
 };
 use anamnesis_v2::{
-    run_direct_paging, DirectPagingCandidate, DirectPagingConfig, DirectPagingOutcome,
+    compute_line_span, format_framed_viewport_with_lines, run_direct_paging,
+    snap_span_to_utf8_boundaries, ClosenessTier, DirectPagingCandidate, DirectPagingConfig,
+    DirectPagingOutcome, LineSpan, PackPointerId, TabCursor, ViewportConfig, ViewportHeaderStyle,
+    ViewportTabSet,
 };
 use fovea_kv::{
     ArchKind, Config, FoveaKv, GenConfig, PageMode, StopReason, FOVEA_KV_CAP_ELASTIC_LOOPS,
@@ -35,6 +38,16 @@ pub(super) fn direct_paging_system(system: &str) -> String {
     }
 }
 
+/// Returns Band-0 sink text for raw Loom `/v1/completions` direct paging with a
+/// clean trailing newline boundary before Band-1/Band-2 (`A2-L1`).
+pub(super) fn raw_direct_paging_sink(sink_sensitive: bool) -> String {
+    if sink_sensitive {
+        format!("{}\n", direct_paging_system(NEUTRAL_RAW_SINK))
+    } else {
+        format!("{}\n", DIRECT_PAGING_REFUSAL_HINT.trim_start())
+    }
+}
+
 fn is_sink_sensitive(
     nope_flag: bool,
     is_nope: bool,
@@ -55,6 +68,7 @@ fn should_flush_pending(has_pending: bool, stopped_by_seq: bool) -> bool {
     has_pending && !stopped_by_seq
 }
 use std::{
+    collections::BTreeMap,
     path::Path,
     time::{Duration, Instant},
 };
@@ -113,6 +127,7 @@ pub struct DirectPagingHopSummary {
     pub refused: bool,
     pub op_us: f64,
     pub tokens_saved: u32,
+    pub line_span: Option<LineSpan>,
 }
 
 #[derive(Debug, Clone)]
@@ -145,6 +160,12 @@ impl DirectPagingSummary {
                     ("refused".into(), J::Bool(h.refused)),
                     ("op_us".into(), J::num(h.op_us)),
                     ("tokens_saved".into(), J::uint(u64::from(h.tokens_saved))),
+                    (
+                        "line_label".into(),
+                        h.line_span
+                            .map(|s| J::str(s.format_label()))
+                            .unwrap_or(J::Null),
+                    ),
                 ])
             })
             .collect();
@@ -172,6 +193,8 @@ pub struct Engine {
     pub saved: u64,
     pub last_pages: Vec<String>,
     pub last_paging: Option<DirectPagingSummary>,
+    pub tabs: ViewportTabSet,
+    pub(super) tab_pointers: BTreeMap<String, PackPointerId>,
     pub sources: Vec<(std::path::PathBuf, bool)>,
     pub kv: FoveaKv,
     // Field order invariant: `kv` MUST precede `_backend_lib` so `FoveaKv::drop`
@@ -340,6 +363,8 @@ impl Engine {
             saved: 0,
             last_pages: Vec::new(),
             last_paging: None,
+            tabs: ViewportTabSet::default(),
+            tab_pointers: BTreeMap::new(),
             sources: Vec::new(),
             assistant_prefix,
             kv,
@@ -360,7 +385,14 @@ impl Engine {
     ) -> Result<Answer> {
         let answer = self.generate(messages, tools, budget, None, emit);
         let reset = self.kv.stream_reset();
-        let (answer, _) = answer?;
+        let (answer, _) = match answer {
+            Ok(v) => v,
+            Err(err) => {
+                self.last_pages.clear();
+                self.last_paging = None;
+                return Err(err);
+            }
+        };
         reset?;
         self.turns += 1;
         self.saved += u64::from(answer.mount.saved);
@@ -379,7 +411,14 @@ impl Engine {
         let res = self.generate(messages, tools, budget, Some(gate), emit);
         let reset = self.kv.stream_reset();
         let clear = self.kv.pool_clear();
-        let (answer, report) = res?;
+        let (answer, report) = match res {
+            Ok(v) => v,
+            Err(err) => {
+                self.last_pages.clear();
+                self.last_paging = None;
+                return Err(err);
+            }
+        };
         reset?;
         clear?;
         let report = report.ok_or("missing gate report for gated turn")?;
@@ -398,12 +437,20 @@ impl Engine {
         let res = self.complete_raw_inner(req, gate, &mut emit);
         let reset = self.kv.stream_reset();
         let clear = self.kv.pool_clear();
-        let out = res?;
+        let out = match res {
+            Ok(v) => v,
+            Err(err) => {
+                self.last_pages.clear();
+                self.last_paging = None;
+                return Err(err);
+            }
+        };
         reset?;
         clear?;
         self.turns += 1;
         self.saved += u64::from(out.mount.saved);
         self.last_pages = out.mount.pages.clone();
+        self.last_paging = out.paging.clone();
         Ok(out)
     }
     fn complete_raw_inner(
@@ -501,6 +548,9 @@ impl Engine {
             let seed_base = 1337u64.wrapping_add((choice_idx as u64).wrapping_mul(1_000_003));
             let mut stopped_by_seq = false;
             while tokens < u64::from(req.max_tokens) {
+                if super::http::is_stopping() {
+                    return Err("server stopping".into());
+                }
                 let logits = if req.logprobs.is_some() || self.tap.is_some() {
                     self.kv.get_logits()?
                 } else {
@@ -651,11 +701,7 @@ impl Engine {
                 report,
             });
         }
-        let sink_text = if sink_sensitive {
-            direct_paging_system(NEUTRAL_RAW_SINK)
-        } else {
-            DIRECT_PAGING_REFUSAL_HINT.trim_start().to_owned()
-        };
+        let sink_text = raw_direct_paging_sink(sink_sensitive);
         let sink_len = self.kv.set_sinks_text(&sink_text)?;
         let hop_prompt_tokens =
             u64::from(sink_len) + self.kv.tokenize(&req.prompt, false)?.len() as u64;
@@ -664,6 +710,9 @@ impl Engine {
             &plan.hops,
             &cfg,
             |hop_plan, _hop_idx, _is_swap, framed| {
+                if super::http::is_stopping() {
+                    return Err("server stopping".into());
+                }
                 self.kv.stream_reset()?;
                 let swap_start = Instant::now();
                 self.kv.pool_clear()?;
@@ -693,6 +742,8 @@ impl Engine {
             Ok(v) => v,
             Err(err) => {
                 let _ = self.kv.pool_clear();
+                self.last_pages.clear();
+                self.last_paging = None;
                 return Err(err);
             }
         };
@@ -721,6 +772,7 @@ impl Engine {
                 refused: h.refused,
                 op_us: h.op_us,
                 tokens_saved: *saved,
+                line_span: h.line_span,
             })
             .collect();
         let (win_saved, _, win_choice, win_buffered, win_label) = hop_meta.swap_remove(chosen_idx);
@@ -731,6 +783,9 @@ impl Engine {
             emit(0, "", &[], Some(win_choice.finish))?;
         }
         let win_plan = &hop_plans[outcome.hops[chosen_idx].source_index];
+        if outcome.answered {
+            self.record_tab_from_hop(win_plan);
+        }
         let summary = DirectPagingSummary {
             enabled: true,
             abstained: outcome.abstained,
@@ -995,6 +1050,9 @@ impl Engine {
             &plan.hops,
             &cfg,
             |hop_plan, _hop_idx, _is_swap, framed| {
+                if super::http::is_stopping() {
+                    return Err("server stopping".into());
+                }
                 self.kv.stream_reset()?;
                 let swap_start = Instant::now();
                 self.kv.pool_clear()?;
@@ -1021,6 +1079,8 @@ impl Engine {
             Ok(v) => v,
             Err(err) => {
                 let _ = self.kv.pool_clear();
+                self.last_pages.clear();
+                self.last_paging = None;
                 return Err(err);
             }
         };
@@ -1035,6 +1095,9 @@ impl Engine {
             .unwrap_or_else(|| outcome.hops.len().saturating_sub(1));
         let (win_saved, _, _, _, win_finish, win_label) = &hop_meta[chosen_idx];
         let win_plan = &hop_plans[outcome.hops[chosen_idx].source_index];
+        if outcome.answered {
+            self.record_tab_from_hop(win_plan);
+        }
         let total_op_us: f64 = outcome.hops.iter().map(|h| h.op_us).sum();
         let total_prompt_tokens: u64 = hop_meta.iter().map(|m| m.1).sum();
         let total_completion_tokens: u64 = hop_meta.iter().map(|m| m.2).sum();
@@ -1055,6 +1118,7 @@ impl Engine {
                 refused: h.refused,
                 op_us: h.op_us,
                 tokens_saved: *saved,
+                line_span: h.line_span,
             })
             .collect();
         let summary = DirectPagingSummary {
@@ -1096,6 +1160,288 @@ impl Engine {
             plan.report,
         ))
     }
+
+    pub fn record_tab_from_hop(&mut self, plan: &DirectPagingHopPlan) {
+        let cursor = TabCursor {
+            session_id: plan.session_id.clone(),
+            byte_start: plan.byte_start,
+            byte_end: plan.byte_end,
+            doc_len: plan.doc_len,
+            window_bytes: plan.byte_end.saturating_sub(plan.byte_start).max(1),
+            line_span: plan.line_span,
+            date: plan.date.clone(),
+            label: Some(plan.rel_path.clone()),
+            last_z_score: Some(plan.z_score),
+        };
+        self.tabs.open_or_focus(cursor);
+        self.tab_pointers
+            .insert(plan.session_id.clone(), plan.id.clone());
+        self.prune_tab_pointers();
+    }
+
+    pub fn record_pinned_tab(&mut self) -> Result<Option<TabCursor>> {
+        let Some(pin_id) = self.lib.pin.clone() else {
+            return Ok(None);
+        };
+        let Some((session_id, date, rel_path)) = self.lib.session_id_and_date(&pin_id) else {
+            return Ok(None);
+        };
+        self.tab_pointers.insert(session_id.clone(), pin_id.clone());
+        if let Some(existing) = self.tabs.switch_tab(&session_id).cloned() {
+            return Ok(Some(existing));
+        }
+        let vp = self
+            .lib
+            .catalog
+            .materialize_viewport(&pin_id, "", Some(0), ViewportConfig::default())?;
+        let byte_start = vp.state.center_start as usize;
+        let byte_end = vp.state.center_end as usize;
+        let doc_len = vp.state.file_len as usize;
+        let line_span = self
+            .lib
+            .read_local_bytes(&pin_id)
+            .and_then(|bytes| compute_line_span(&bytes, byte_start, byte_end));
+        let cursor = TabCursor {
+            session_id,
+            byte_start,
+            byte_end,
+            doc_len,
+            window_bytes: byte_end.saturating_sub(byte_start).max(1),
+            line_span,
+            date,
+            label: Some(rel_path),
+            last_z_score: None,
+        };
+        let saved = self.tabs.open_or_focus(cursor).clone();
+        self.prune_tab_pointers();
+        Ok(Some(saved))
+    }
+
+    pub fn mount_tab_cursor(&mut self, session_id: &str) -> Result<TabCursor> {
+        let cursor = self
+            .tabs
+            .tabs()
+            .into_iter()
+            .find(|t| t.session_id == session_id)
+            .cloned()
+            .ok_or_else(|| format!("unknown tab {session_id:?}"))?;
+        let ptr_id = match self.tab_pointers.get(session_id).cloned() {
+            Some(id) => id,
+            None => {
+                let (_, id) = self.lib.resolve_mount_entry(session_id)?;
+                self.tab_pointers.insert(session_id.to_owned(), id.clone());
+                id
+            }
+        };
+        let bytes = self
+            .lib
+            .read_local_bytes(&ptr_id)
+            .ok_or("cannot mount tab slice for non-local or unreadable source")?;
+        let (s, e) = snap_span_to_utf8_boundaries(&bytes, cursor.byte_start, cursor.byte_end);
+        if s >= e || e > bytes.len() {
+            return Err("tab viewport span is empty or out of bounds".into());
+        }
+        let slice = std::str::from_utf8(&bytes[s..e])
+            .map_err(|_| "tab viewport span is not valid UTF-8")?;
+        let line_span = compute_line_span(&bytes, s, e);
+        let (z, tier, style) = match cursor
+            .last_z_score
+            .and_then(|z| ClosenessTier::from_z(z, self.opts.direct_paging_cfg.min_z).map(|t| (z, t)))
+        {
+            Some((z, t)) => (z, t, self.opts.direct_paging_cfg.header_style),
+            None => (0.0, ClosenessTier::Tentative, ViewportHeaderStyle::Plain),
+        };
+        let framed = format_framed_viewport_with_lines(
+            1,
+            1,
+            cursor.date.as_deref(),
+            line_span,
+            z,
+            tier,
+            style,
+            slice,
+        );
+        let page_id = format!("{}_{}", ptr_id.pack_id, ptr_id.pointer_id.to_hex());
+        let label = cursor.label.as_deref().unwrap_or(&cursor.session_id);
+        self.kv.stream_reset()?;
+        self.kv.pool_clear()?;
+        let meta = self.kv.pool_encode_page(&page_id, &framed)?;
+        self.kv.pool_set_state(&page_id, PageMode::Sharp, 0)?;
+        self.saved += u64::from(meta.n_tokens);
+        self.last_pages = vec![format!("{}:{label}@SHARP", ptr_id.pack_id)];
+        self.last_paging = None;
+        self.lib.pin = Some(ptr_id);
+        let updated = self
+            .tabs
+            .update_active_span(s, e, line_span)
+            .cloned()
+            .unwrap_or(TabCursor {
+                byte_start: s,
+                byte_end: e,
+                line_span,
+                ..cursor
+            });
+        Ok(updated)
+    }
+
+    pub fn pan_active_tab(
+        &mut self,
+        dir: isize,
+        step_bytes: Option<usize>,
+    ) -> Result<Option<TabCursor>> {
+        let Some(prev) = self.tabs.active().cloned() else {
+            return Ok(None);
+        };
+        let moved = if dir < 0 {
+            self.tabs.pan_up(step_bytes).cloned()
+        } else {
+            self.tabs.pan_down(step_bytes).cloned()
+        };
+        let Some(next) = moved else {
+            return Ok(None);
+        };
+        match self.mount_tab_cursor(&next.session_id) {
+            Ok(updated) => Ok(Some(updated)),
+            Err(err) => {
+                let _ = self
+                    .tabs
+                    .update_active_span(prev.byte_start, prev.byte_end, prev.line_span);
+                Err(err)
+            }
+        }
+    }
+
+    pub fn focus_tab_by_selector(&mut self, selector: &str) -> Result<TabCursor> {
+        let sel = selector.trim();
+        if sel.is_empty() {
+            return Err("usage: /tab <index|session>".into());
+        }
+        let open = self.tabs.tabs();
+        let target = if let Ok(idx) = sel.parse::<usize>() {
+            if idx == 0 || idx > open.len() {
+                return Err(format!("tab index {idx} out of range (1..={})", open.len()).into());
+            }
+            open[idx - 1].session_id.clone()
+        } else if let Some(exact) = open.iter().find(|t| t.session_id == sel) {
+            exact.session_id.clone()
+        } else {
+            let matches: Vec<&TabCursor> = open
+                .iter()
+                .copied()
+                .filter(|t| t.label.as_deref() == Some(sel) || t.session_id.ends_with(sel))
+                .collect();
+            match matches.as_slice() {
+                [one] => one.session_id.clone(),
+                [] => return Err(format!("unknown tab {sel:?}").into()),
+                _ => return Err(format!("ambiguous tab {sel:?}").into()),
+            }
+        };
+        let prev = self.tabs.active().map(|t| t.session_id.clone());
+        let _ = self
+            .tabs
+            .switch_tab(&target)
+            .ok_or_else(|| format!("unknown tab {target:?}"))?;
+        match self.mount_tab_cursor(&target) {
+            Ok(cursor) => Ok(cursor),
+            Err(err) => {
+                if let Some(prev_id) = prev {
+                    let _ = self.tabs.switch_tab(&prev_id);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    pub fn back_to_previous_tab(&mut self) -> Result<Option<TabCursor>> {
+        let prev_active = self.tabs.active().map(|t| t.session_id.clone());
+        let Some(target) = self.tabs.back_tab().map(|t| t.session_id.clone()) else {
+            return Ok(None);
+        };
+        match self.mount_tab_cursor(&target) {
+            Ok(cursor) => Ok(Some(cursor)),
+            Err(err) => {
+                if let Some(prev_id) = prev_active {
+                    let _ = self.tabs.switch_tab(&prev_id);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    pub fn clear_tabs(&mut self) {
+        self.tabs.clear();
+        self.tab_pointers.clear();
+    }
+
+    fn prune_tab_pointers(&mut self) {
+        let live: std::collections::BTreeSet<String> = self
+            .tabs
+            .tabs()
+            .into_iter()
+            .map(|t| t.session_id.clone())
+            .collect();
+        self.tab_pointers.retain(|k, _| live.contains(k));
+    }
+
+    pub fn tabs_json(&self) -> J {
+        let active_id = self.tabs.active().map(|t| t.session_id.as_str());
+        let rows = self
+            .tabs
+            .tabs()
+            .into_iter()
+            .map(|t| tab_cursor_to_json(t, active_id == Some(t.session_id.as_str())))
+            .collect();
+        J::arr(rows)
+    }
+}
+
+pub(super) fn tab_cursor_to_json(t: &TabCursor, is_active: bool) -> J {
+    J::obj(vec![
+        ("session_id".into(), J::str(&t.session_id)),
+        (
+            "label".into(),
+            t.label.as_deref().map(J::str).unwrap_or(J::Null),
+        ),
+        ("active".into(), J::Bool(is_active)),
+        ("byte_start".into(), J::uint(t.byte_start as u64)),
+        ("byte_end".into(), J::uint(t.byte_end as u64)),
+        ("doc_len".into(), J::uint(t.doc_len as u64)),
+        ("window_bytes".into(), J::uint(t.window_bytes as u64)),
+        (
+            "start_line".into(),
+            t.line_span
+                .map(|s| J::uint(s.start_line as u64))
+                .unwrap_or(J::Null),
+        ),
+        (
+            "end_line".into(),
+            t.line_span
+                .map(|s| J::uint(s.end_line as u64))
+                .unwrap_or(J::Null),
+        ),
+        (
+            "total_lines".into(),
+            t.line_span
+                .map(|s| J::uint(s.total_lines as u64))
+                .unwrap_or(J::Null),
+        ),
+        (
+            "line_label".into(),
+            t.line_span
+                .map(|s| J::str(s.format_label()))
+                .unwrap_or(J::Null),
+        ),
+        (
+            "date".into(),
+            t.date.as_deref().map(J::str).unwrap_or(J::Null),
+        ),
+        (
+            "last_z_score".into(),
+            t.last_z_score
+                .map(|z| J::num(f64::from(z)))
+                .unwrap_or(J::Null),
+        ),
+    ])
 }
 
 fn execute_direct_paging_hops<'a, F>(
@@ -1114,6 +1460,7 @@ where
             score: h.score,
             z_score: Some(h.z_score),
             date: h.date.clone(),
+            line_span: h.line_span,
         })
         .collect();
     let outcome = run_direct_paging(&candidates, None, cfg, |hop_idx, is_swap, framed, sel| {
@@ -1365,10 +1712,18 @@ mod tests {
     #[test]
     fn direct_paging_hops_helper_swaps_and_abstain() {
         use super::{
-            direct_paging_system, execute_direct_paging_hops, DirectPagingHopPlan,
-            DirectPagingHopSummary, DirectPagingSummary, DIRECT_PAGING_REFUSAL_HINT,
+            direct_paging_system, execute_direct_paging_hops, raw_direct_paging_sink,
+            tab_cursor_to_json, DirectPagingHopPlan, DirectPagingHopSummary, DirectPagingSummary,
+            DIRECT_PAGING_REFUSAL_HINT,
         };
-        use anamnesis_v2::{DirectPagingConfig, PackPointerId, PointerId, ViewportHeaderStyle};
+        use anamnesis_v2::{
+            DirectPagingConfig, LineSpan, PackPointerId, PointerId, TabCursor, ViewportHeaderStyle,
+        };
+
+        // A2-L1: raw /v1/completions direct-paging Band-0 sink terminates on a newline boundary
+        assert!(raw_direct_paging_sink(false).ends_with("UNKNOWN.\n"));
+        assert!(raw_direct_paging_sink(true).ends_with("UNKNOWN.\n"));
+        assert!(raw_direct_paging_sink(true).starts_with("\n\n"));
 
         let make_plan = |session: &str, rel: &str, excerpt: &str, z: f32| DirectPagingHopPlan {
             id: PackPointerId {
@@ -1382,6 +1737,14 @@ mod tests {
             score: z,
             z_score: z,
             date: Some("2026-04-12".into()),
+            byte_start: 0,
+            byte_end: excerpt.len(),
+            doc_len: excerpt.len(),
+            line_span: Some(LineSpan {
+                start_line: 10,
+                end_line: 12,
+                total_lines: 40,
+            }),
         };
 
         // B1: Band-0 refusal contract appended idempotently
@@ -1411,8 +1774,12 @@ mod tests {
         assert_eq!(seen.len(), 2);
         assert!(!seen[0].2);
         assert!(seen[1].2);
-        assert!(seen[0].3.starts_with("[excerpt 1/2 | 2026-04-12 | match: strong (+2.6σ)]\n"));
-        assert!(seen[1].3.starts_with("[excerpt 2/2 | 2026-04-12 | match: moderate (+1.8σ)]\n"));
+        assert!(seen[0]
+            .3
+            .starts_with("[excerpt 1/2 | 2026-04-12 | lines 10-12 of 40 | match: strong (+2.6σ)]\n"));
+        assert!(seen[1]
+            .3
+            .starts_with("[excerpt 2/2 | 2026-04-12 | lines 10-12 of 40 | match: moderate (+1.8σ)]\n"));
 
         // H1: Exhausted refusal reports answered=false, abstained=false
         let (refused_out, _) = execute_direct_paging_hops(&plans, &cfg, |_, _, _, _| {
@@ -1457,6 +1824,7 @@ mod tests {
                     refused: h.refused,
                     op_us: h.op_us,
                     tokens_saved: 42,
+                    line_span: h.line_span,
                 })
                 .collect(),
         };
@@ -1465,5 +1833,30 @@ mod tests {
         assert!(encoded.contains("\"winning_hop\":1"));
         assert!(encoded.contains("\"hops_used\":2"));
         assert!(encoded.contains("\"header_style\":\"calm_closeness\""));
+        assert!(encoded.contains("\"line_label\":\"lines 10-12 of 40\""));
+
+        // RFC 8259 JSON escaping check for tab summary
+        let tab_json = tab_cursor_to_json(
+            &TabCursor {
+                session_id: "pack1:a\"b\\c\nd.txt".into(),
+                byte_start: 10,
+                byte_end: 50,
+                doc_len: 100,
+                window_bytes: 40,
+                line_span: Some(LineSpan {
+                    start_line: 2,
+                    end_line: 5,
+                    total_lines: 12,
+                }),
+                date: Some("2026-12-30".into()),
+                label: Some("a\"b\\c\nd.txt".into()),
+                last_z_score: Some(2.8),
+            },
+            true,
+        )
+        .to_json_string();
+        assert!(super::super::json::parse_json(&tab_json).is_ok());
+        assert!(tab_json.contains("\"active\":true"));
+        assert!(tab_json.contains("\"line_label\":\"lines 2-5 of 12\""));
     }
 }

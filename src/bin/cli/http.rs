@@ -1176,6 +1176,7 @@ mod tests {
                     refused: true,
                     op_us: 1.3,
                     tokens_saved: 30,
+                    line_span: None,
                 },
                 DirectPagingHopSummary {
                     hop: 2,
@@ -1189,6 +1190,7 @@ mod tests {
                     refused: false,
                     op_us: 1.4,
                     tokens_saved: 35,
+                    line_span: None,
                 },
             ],
         };

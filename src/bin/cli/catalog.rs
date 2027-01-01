@@ -111,6 +111,45 @@ pub struct DirectPagingHopPlan {
     pub score: f32,
     pub z_score: f32,
     pub date: Option<String>,
+    pub byte_start: usize,
+    pub byte_end: usize,
+    pub doc_len: usize,
+    pub line_span: Option<LineSpan>,
+}
+
+fn read_local_bytes_in(catalog: &PackCatalog, id: &PackPointerId) -> Option<Vec<u8>> {
+    let pack = catalog.pack(&id.pack_id)?;
+    let rec = pack.index().get(&id.pointer_id)?;
+    let SourceRef::LocalFile {
+        root_id, rel_path, ..
+    } = &rec.source
+    else {
+        return None;
+    };
+    pack.policy()
+        .read_all_under_root_bounded(root_id, rel_path, anamnesis_v2::posix_io::MAX_SAFE_READ_BYTES)
+        .ok()
+        .map(|(bytes, _)| bytes)
+}
+
+fn read_local_line_span(
+    catalog: &PackCatalog,
+    id: &PackPointerId,
+    byte_start: usize,
+    byte_end: usize,
+) -> Option<LineSpan> {
+    let bytes = read_local_bytes_in(catalog, id)?;
+    compute_line_span(&bytes, byte_start, byte_end)
+}
+
+pub(super) fn pad_sparse_bank_scores(
+    scores: &mut Vec<f32>,
+    bank_limit: usize,
+    use_z_score_field: bool,
+) {
+    if use_z_score_field && scores.len() < bank_limit {
+        scores.resize(bank_limit, 0.0);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -585,6 +624,20 @@ impl Library {
     pub fn rank(&self, kv: &mut FoveaKv, q: &str) -> Result<(Vec<PackHit>, EpistemicVoidSignal)> {
         Self::rank_in(&self.catalog, kv, q)
     }
+    pub fn read_local_bytes(&self, id: &PackPointerId) -> Option<Vec<u8>> {
+        read_local_bytes_in(&self.catalog, id)
+    }
+    pub fn session_id_and_date(&self, id: &PackPointerId) -> Option<(String, Option<String>, String)> {
+        let rec = self
+            .catalog
+            .pack(&id.pack_id)
+            .and_then(|p| p.index().get(&id.pointer_id))?;
+        let rel = match &rec.source {
+            SourceRef::LocalFile { rel_path, .. } => rel_path.clone(),
+            _ => id.pointer_id.to_hex(),
+        };
+        Some((session_id_for_record(id, rec), record_date(rec), rel))
+    }
     pub fn pin(&mut self, kv: &mut FoveaKv, q: &str) -> Result<()> {
         if q.trim().is_empty() {
             return Err("usage: /mount <file-or-query>".into());
@@ -924,7 +977,7 @@ impl Library {
         }
         // Single-document active banks have undefined population variance (z = 0.0);
         // delegate to standard positive lexical/void gating rather than collapsing to 0 mounts.
-        if should_delegate_single_doc(total, 0) {
+        if should_delegate_single_doc(total, 0, false) {
             return Ok(None);
         }
         let Some(v) = signature(kv, q)? else {
@@ -970,7 +1023,7 @@ impl Library {
                 (key_hits, true)
             }
         };
-        if should_delegate_single_doc(total, hits.len()) {
+        if should_delegate_single_doc(total, hits.len(), use_z_score_field) {
             return Ok(None);
         }
         let (_, signal) = active_catalog.search_packs_with_void(q, Some(&v), None, None, 1)?;
@@ -981,7 +1034,8 @@ impl Library {
                 h.dense_score
             }
         };
-        let bank_scores: Vec<f32> = hits.iter().map(score_of).collect();
+        let mut bank_scores: Vec<f32> = hits.iter().map(score_of).collect();
+        pad_sparse_bank_scores(&mut bank_scores, bank_limit, use_z_score_field);
         let mut raw_candidates = Vec::with_capacity(hits.len());
         let mut hit_records = Vec::with_capacity(hits.len());
         for hit in &hits {
@@ -998,6 +1052,7 @@ impl Library {
                 score: score_of(hit),
                 z_score: None,
                 date: record_date(rec),
+                line_span: None,
             });
             hit_records.push((&hit.id, rec));
         }
@@ -1006,6 +1061,10 @@ impl Library {
         for sel in selected {
             let (id, _) = hit_records[sel.source_index];
             let vp = active_catalog.materialize_viewport(id, q, None, ViewportConfig::default())?;
+            let byte_start = vp.state.center_start as usize;
+            let byte_end = vp.state.center_end as usize;
+            let doc_len = vp.state.file_len as usize;
+            let line_span = read_local_line_span(active_catalog, id, byte_start, byte_end);
             let page_id = format!("{}_{}", id.pack_id, id.pointer_id.to_hex());
             hops.push(DirectPagingHopPlan {
                 id: id.clone(),
@@ -1016,6 +1075,10 @@ impl Library {
                 score: sel.score,
                 z_score: sel.z_score,
                 date: sel.date,
+                byte_start,
+                byte_end,
+                doc_len,
+                line_span,
             });
         }
         Ok(Some(DirectPagingPlan {
@@ -1026,8 +1089,8 @@ impl Library {
     }
 }
 
-fn should_delegate_single_doc(total: usize, hits_len: usize) -> bool {
-    total == 1 || hits_len == 1
+fn should_delegate_single_doc(total: usize, hits_len: usize, use_z_score_field: bool) -> bool {
+    total == 1 || (!use_z_score_field && hits_len == 1)
 }
 
 fn add_record(
@@ -1190,10 +1253,22 @@ mod tests {
         lib.pack_roots.insert("pack1".into(), dir.clone());
         let total: usize = lib.catalog.mounted_packs().map(|p| p.index().len()).sum();
         assert_eq!(total, 1);
-        assert!(should_delegate_single_doc(total, 0));
-        assert!(should_delegate_single_doc(3, 1));
-        assert!(!should_delegate_single_doc(0, 0));
-        assert!(!should_delegate_single_doc(2, 2));
+        assert!(should_delegate_single_doc(total, 0, false));
+        assert!(should_delegate_single_doc(3, 1, false));
+        // A2-M1: multi-pack projector-mismatch lexical single hit MUST NOT delegate to DenseOnly rank_in
+        assert!(!should_delegate_single_doc(4, 1, true));
+        assert!(should_delegate_single_doc(1, 1, true));
+        assert!(!should_delegate_single_doc(0, 0, false));
+        assert!(!should_delegate_single_doc(2, 2, false));
+        let mut sparse = vec![5.0f32];
+        pad_sparse_bank_scores(&mut sparse, 4, true);
+        assert_eq!(sparse, vec![5.0, 0.0, 0.0, 0.0]);
+        let z = compute_z_scores(&sparse);
+        assert!(z[0] > 1.7 && z[0] < 1.74, "expected sqrt(3), got {}", z[0]);
+        let mut tied_sparse = vec![5.0f32, 5.0];
+        pad_sparse_bank_scores(&mut tied_sparse, 4, true);
+        let z_tied = compute_z_scores(&tied_sparse);
+        assert!((z_tied[0] - 1.0).abs() < 1e-5 && (z_tied[1] - 1.0).abs() < 1e-5);
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

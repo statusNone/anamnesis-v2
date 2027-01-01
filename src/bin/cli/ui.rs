@@ -74,6 +74,7 @@ pub fn display(cmd: &str, v: &J, color: bool) {
                     ),
                 ),
                 ("focus", f("pinned_page")),
+                ("tabs", format!("{} open · {}", f("tab_count"), f("active_tab"))),
                 ("last mounted", f("last_mounted_pages")),
                 (
                     "saved",

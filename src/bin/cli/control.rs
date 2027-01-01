@@ -108,6 +108,15 @@ pub fn execute(e: &mut Engine, c: &Config, cmd: &str, body: &J) -> Result<J> {
                 "last_mounted_pages",
                 J::arr(e.last_pages.iter().map(J::str).collect()),
             ),
+            (
+                "active_tab",
+                e.tabs
+                    .active()
+                    .map(|t| J::str(&t.session_id))
+                    .unwrap_or(J::Null),
+            ),
+            ("tab_count", J::uint(e.tabs.len() as u64)),
+            ("tabs", e.tabs_json()),
             ("band2_tokens_saved_total", J::uint(e.saved)),
             ("turns", J::uint(e.turns)),
             ("python_enabled", J::Bool(e.opts.python)),
@@ -221,6 +230,7 @@ pub fn execute(e: &mut Engine, c: &Config, cmd: &str, body: &J) -> Result<J> {
         }
         "mount" => {
             e.lib.pin(&mut e.kv, string("target")?)?;
+            let _ = e.record_pinned_tab()?;
             obj([("pinned", pin(e))])
         }
         "unmount" => {
@@ -261,6 +271,8 @@ pub fn execute(e: &mut Engine, c: &Config, cmd: &str, body: &J) -> Result<J> {
                 next.lib.ingest(&mut next.kv, p, *dir)?;
             }
             next.sources = e.sources.clone();
+            next.tabs = e.tabs.clone();
+            next.tab_pointers = e.tab_pointers.clone();
             next.turns = e.turns;
             next.saved = e.saved;
             *e = next;

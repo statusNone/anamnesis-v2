@@ -696,6 +696,79 @@ impl DirectPagingConfig {
     }
 }
 
+/// 1-indexed inclusive line span of an excerpt within its source document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineSpan {
+    pub start_line: usize,
+    pub end_line: usize,
+    pub total_lines: usize,
+}
+
+impl LineSpan {
+    /// Formats a calm lowercase spatial label: `"line 42 of 1120"` for single-line spans
+    /// or `"lines 410-458 of 1120"` for multi-line ranges.
+    pub fn format_label(&self) -> String {
+        if self.start_line == self.end_line {
+            format!("line {} of {}", self.start_line, self.total_lines)
+        } else {
+            format!(
+                "lines {}-{} of {}",
+                self.start_line, self.end_line, self.total_lines
+            )
+        }
+    }
+}
+
+/// Computes the exact 1-indexed inclusive [`LineSpan`] of `[byte_start..byte_end]` in `doc_bytes`.
+///
+/// - Returns `None` if `doc_bytes` is empty, `byte_start >= doc_bytes.len()`, or
+///   `byte_end <= byte_start`.
+/// - Clamps `end = byte_end.min(doc_bytes.len())`.
+/// - Does not invent an extra trailing line for a final `\n` at EOF, and does not advance
+///   `end_line` into the next line when the slice ends right at `\n`.
+/// - Always preserves `1 <= start_line <= end_line <= total_lines`.
+pub fn compute_line_span(doc_bytes: &[u8], byte_start: usize, byte_end: usize) -> Option<LineSpan> {
+    if doc_bytes.is_empty() || byte_start >= doc_bytes.len() || byte_end <= byte_start {
+        return None;
+    }
+    let end = byte_end.min(doc_bytes.len());
+    let total_nl = doc_bytes.iter().filter(|&&b| b == b'\n').count();
+    let total_lines = (total_nl + usize::from(!doc_bytes.ends_with(b"\n"))).max(1);
+    let start_nl = doc_bytes[..byte_start]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count();
+    let start_line = (1 + start_nl).clamp(1, total_lines);
+    let end_nl = doc_bytes[..end - 1].iter().filter(|&&b| b == b'\n').count();
+    let end_line = (1 + end_nl).clamp(start_line, total_lines);
+    Some(LineSpan {
+        start_line,
+        end_line,
+        total_lines,
+    })
+}
+
+/// Snaps a `[start..end]` byte range outward to UTF-8 code-point boundaries without ever
+/// splitting a multi-byte character.
+pub fn snap_span_to_utf8_boundaries(doc: &[u8], start: usize, end: usize) -> (usize, usize) {
+    let len = doc.len();
+    if len == 0 {
+        return (0, 0);
+    }
+    let mut s = start.min(len);
+    let mut e = end.min(len).max(s);
+    while s > 0 && s < len && (doc[s] & 0xC0) == 0x80 {
+        s -= 1;
+    }
+    while e < len && (doc[e] & 0xC0) == 0x80 {
+        e += 1;
+    }
+    if e < s {
+        e = s;
+    }
+    (s, e)
+}
+
 /// Ranked candidate input to cross-session direct-answer pagination.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DirectPagingCandidate {
@@ -704,6 +777,15 @@ pub struct DirectPagingCandidate {
     pub score: f32,
     pub z_score: Option<f32>,
     pub date: Option<String>,
+    pub line_span: Option<LineSpan>,
+}
+
+impl DirectPagingCandidate {
+    /// Sets an optional spatial [`LineSpan`] on this candidate.
+    pub fn with_line_span(mut self, line_span: Option<LineSpan>) -> Self {
+        self.line_span = line_span;
+        self
+    }
 }
 
 /// Eligible, deduplicated candidate selected for Band-1 direct-answer paging.
@@ -716,6 +798,7 @@ pub struct SelectedDirectCandidate {
     pub z_score: f32,
     pub tier: ClosenessTier,
     pub date: Option<String>,
+    pub line_span: Option<LineSpan>,
 }
 
 /// Telemetry for a single mounted Band-1 direct-answer hop.
@@ -733,6 +816,7 @@ pub struct DirectPagingHop {
     pub answer: String,
     pub refused: bool,
     pub op_us: f64,
+    pub line_span: Option<LineSpan>,
 }
 
 /// Final outcome of `run_direct_paging`.
@@ -865,6 +949,7 @@ pub fn select_direct_candidates(
             z_score,
             tier,
             date: cand.date.clone(),
+            line_span: cand.line_span,
         });
     }
 
@@ -930,25 +1015,45 @@ pub fn format_viewport_header(
     tier: ClosenessTier,
     style: ViewportHeaderStyle,
 ) -> String {
-    let clean_date = sanitize_header_date(date);
-    match style {
-        ViewportHeaderStyle::Plain => match clean_date {
-            Some(d) => format!("[excerpt {hop_one_based}/{total_hops} | {d}]"),
-            None => format!("[excerpt {hop_one_based}/{total_hops}]"),
-        },
-        ViewportHeaderStyle::CalmCloseness => {
-            let sigma = format_sigma(z_score);
-            let match_note = match tier {
-                ClosenessTier::Strong => format!("match: strong ({sigma})"),
-                ClosenessTier::Moderate => format!("match: moderate ({sigma})"),
-                ClosenessTier::Tentative => format!("match: tentative (closest found, {sigma})"),
-            };
-            match clean_date {
-                Some(d) => format!("[excerpt {hop_one_based}/{total_hops} | {d} | {match_note}]"),
-                None => format!("[excerpt {hop_one_based}/{total_hops} | {match_note}]"),
-            }
-        }
+    format_viewport_header_with_lines(
+        hop_one_based,
+        total_hops,
+        date,
+        None,
+        z_score,
+        tier,
+        style,
+    )
+}
+
+/// Formats a calm lowercase viewport header with optional spatial `lines A-B of N` position.
+/// Preserves the exact `#368`/`#369` header string byte-for-byte when `line_span` is `None`.
+pub fn format_viewport_header_with_lines(
+    hop_one_based: usize,
+    total_hops: usize,
+    date: Option<&str>,
+    line_span: Option<LineSpan>,
+    z_score: f32,
+    tier: ClosenessTier,
+    style: ViewportHeaderStyle,
+) -> String {
+    let mut parts = vec![format!("excerpt {hop_one_based}/{total_hops}")];
+    if let Some(d) = sanitize_header_date(date) {
+        parts.push(d);
     }
+    if let Some(span) = line_span {
+        parts.push(span.format_label());
+    }
+    if matches!(style, ViewportHeaderStyle::CalmCloseness) {
+        let sigma = format_sigma(z_score);
+        let match_note = match tier {
+            ClosenessTier::Strong => format!("match: strong ({sigma})"),
+            ClosenessTier::Moderate => format!("match: moderate ({sigma})"),
+            ClosenessTier::Tentative => format!("match: tentative (closest found, {sigma})"),
+        };
+        parts.push(match_note);
+    }
+    format!("[{}]", parts.join(" | "))
 }
 
 /// Formats a viewport header immediately above its excerpt text.
@@ -961,7 +1066,39 @@ pub fn format_framed_viewport(
     style: ViewportHeaderStyle,
     excerpt: &str,
 ) -> String {
-    let header = format_viewport_header(hop_one_based, total_hops, date, z_score, tier, style);
+    format_framed_viewport_with_lines(
+        hop_one_based,
+        total_hops,
+        date,
+        None,
+        z_score,
+        tier,
+        style,
+        excerpt,
+    )
+}
+
+/// Formats a viewport header (with optional spatial [`LineSpan`]) immediately above its excerpt.
+#[allow(clippy::too_many_arguments)]
+pub fn format_framed_viewport_with_lines(
+    hop_one_based: usize,
+    total_hops: usize,
+    date: Option<&str>,
+    line_span: Option<LineSpan>,
+    z_score: f32,
+    tier: ClosenessTier,
+    style: ViewportHeaderStyle,
+    excerpt: &str,
+) -> String {
+    let header = format_viewport_header_with_lines(
+        hop_one_based,
+        total_hops,
+        date,
+        line_span,
+        z_score,
+        tier,
+        style,
+    );
     format!("{header}\n{}", excerpt.trim_end())
 }
 
@@ -1035,18 +1172,20 @@ where
     for (hop_idx, cand) in selected.iter().enumerate() {
         let is_swap = hop_idx > 0;
         let hop_one_based = hop_idx + 1;
-        let header = format_viewport_header(
+        let header = format_viewport_header_with_lines(
             hop_one_based,
             total_hops,
             cand.date.as_deref(),
+            cand.line_span,
             cand.z_score,
             cand.tier,
             cfg.header_style,
         );
-        let framed = format_framed_viewport(
+        let framed = format_framed_viewport_with_lines(
             hop_one_based,
             total_hops,
             cand.date.as_deref(),
+            cand.line_span,
             cand.z_score,
             cand.tier,
             cfg.header_style,
@@ -1067,6 +1206,7 @@ where
             answer: raw_answer.clone(),
             refused,
             op_us,
+            line_span: cand.line_span,
         });
         if !refused {
             return Ok(DirectPagingOutcome {
@@ -1089,4 +1229,283 @@ where
         winning_hop: None,
         hops,
     })
+}
+
+// ============================================================================
+// Item #372: Tabbed Viewport Bookmarks (ViewportTabSet)
+// ============================================================================
+
+/// Default maximum open tabs retained in [`ViewportTabSet`] before LRU eviction.
+pub const DEFAULT_MAX_VIEWPORT_TABS: usize = 32;
+/// Default maximum entries retained on the back-navigation stack.
+pub const DEFAULT_MAX_TAB_HISTORY: usize = 64;
+
+/// Bookmarked viewport cursor for a single session/document tab.
+/// Maintains `byte_start <= byte_end <= doc_len` and `window_bytes >= 1`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TabCursor {
+    pub session_id: String,
+    pub byte_start: usize,
+    pub byte_end: usize,
+    pub doc_len: usize,
+    pub window_bytes: usize,
+    pub line_span: Option<LineSpan>,
+    pub date: Option<String>,
+    pub label: Option<String>,
+    pub last_z_score: Option<f32>,
+}
+
+impl TabCursor {
+    fn normalized(mut self) -> Self {
+        self.byte_end = self.byte_end.min(self.doc_len);
+        self.byte_start = self.byte_start.min(self.byte_end);
+        self.window_bytes = self.window_bytes.max(1);
+        self
+    }
+}
+
+/// Deterministic, bounded tabbed cursor manager storing per-session viewport bookmarks
+/// with zero VRAM overhead for inactive tabs.
+#[derive(Debug, Clone)]
+pub struct ViewportTabSet {
+    tabs: Vec<TabCursor>,
+    lru: Vec<String>,
+    active: Option<String>,
+    history: Vec<String>,
+    max_tabs: usize,
+    max_history: usize,
+}
+
+impl Default for ViewportTabSet {
+    fn default() -> Self {
+        Self::with_capacity(DEFAULT_MAX_VIEWPORT_TABS, DEFAULT_MAX_TAB_HISTORY)
+    }
+}
+
+impl ViewportTabSet {
+    /// Creates a new tab set with default capacity (`32` tabs, `64` history entries).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a new tab set with bounded tab capacity (`>= 1`) and history depth.
+    pub fn with_capacity(max_tabs: usize, max_history: usize) -> Self {
+        Self {
+            tabs: Vec::new(),
+            lru: Vec::new(),
+            active: None,
+            history: Vec::new(),
+            max_tabs: max_tabs.max(1),
+            max_history,
+        }
+    }
+
+    /// Opens a new tab (or updates an existing tab's cursor) and focuses it.
+    /// Pushes the previous active tab onto the back stack when switching sessions,
+    /// and evicts the least-recently-used inactive tab when exceeding `max_tabs`.
+    pub fn open_or_focus(&mut self, cursor: TabCursor) -> &TabCursor {
+        let cursor = cursor.normalized();
+        let id = cursor.session_id.clone();
+        if let Some(prev) = self.active.clone() {
+            if prev != id {
+                self.push_history(prev);
+            }
+        }
+        if let Some(pos) = self.tabs.iter().position(|t| t.session_id == id) {
+            self.tabs[pos] = cursor;
+        } else {
+            while self.tabs.len() >= self.max_tabs {
+                if !self.evict_one_lru() {
+                    break;
+                }
+            }
+            self.tabs.push(cursor);
+        }
+        self.active = Some(id.clone());
+        self.touch_lru(&id);
+        let idx = self
+            .tabs
+            .iter()
+            .position(|t| t.session_id == id)
+            .unwrap_or(0);
+        &self.tabs[idx]
+    }
+
+    /// Alias for [`Self::open_or_focus`].
+    pub fn focus_tab(&mut self, cursor: TabCursor) -> &TabCursor {
+        self.open_or_focus(cursor)
+    }
+
+    /// Switches focus directly to an existing tab's saved bookmark without resetting its cursor.
+    /// Returns `None` if `session_id` is not currently open.
+    pub fn switch_tab(&mut self, session_id: &str) -> Option<&TabCursor> {
+        let pos = self.tabs.iter().position(|t| t.session_id == session_id)?;
+        let id = self.tabs[pos].session_id.clone();
+        if let Some(prev) = self.active.clone() {
+            if prev != id {
+                self.push_history(prev);
+            }
+        }
+        self.active = Some(id.clone());
+        self.touch_lru(&id);
+        self.tabs.get(pos)
+    }
+
+    /// Alias for [`Self::switch_tab`].
+    pub fn focus_existing(&mut self, session_id: &str) -> Option<&TabCursor> {
+        self.switch_tab(session_id)
+    }
+
+    /// Slides the active tab's viewport upward by `step_bytes.unwrap_or(window_bytes / 2).max(1)`,
+    /// clamping at byte `0` while preserving `window_bytes` width where `doc_len >= window_bytes`.
+    /// Returns `None` when no tab is active or the active tab is already pinned at byte `0`.
+    pub fn pan_up(&mut self, step_bytes: Option<usize>) -> Option<&TabCursor> {
+        let active_id = self.active.as_deref()?;
+        let pos = self.tabs.iter().position(|t| t.session_id == active_id)?;
+        let tab = &mut self.tabs[pos];
+        if tab.byte_start == 0 {
+            return None;
+        }
+        let step = step_bytes.unwrap_or(tab.window_bytes / 2).max(1);
+        let width = tab.window_bytes.min(tab.doc_len);
+        let new_start = tab.byte_start.saturating_sub(step);
+        let new_end = new_start.saturating_add(width).min(tab.doc_len);
+        if new_start == tab.byte_start && new_end == tab.byte_end {
+            return None;
+        }
+        tab.byte_start = new_start;
+        tab.byte_end = new_end;
+        Some(&self.tabs[pos])
+    }
+
+    /// Slides the active tab's viewport downward by `step_bytes.unwrap_or(window_bytes / 2).max(1)`,
+    /// clamping at `doc_len` while preserving `window_bytes` width where `doc_len >= window_bytes`.
+    /// Returns `None` when no tab is active or the active tab is already pinned at `doc_len`.
+    pub fn pan_down(&mut self, step_bytes: Option<usize>) -> Option<&TabCursor> {
+        let active_id = self.active.as_deref()?;
+        let pos = self.tabs.iter().position(|t| t.session_id == active_id)?;
+        let tab = &mut self.tabs[pos];
+        if tab.byte_end >= tab.doc_len {
+            return None;
+        }
+        let step = step_bytes.unwrap_or(tab.window_bytes / 2).max(1);
+        let width = tab.window_bytes.min(tab.doc_len);
+        let new_end = tab.byte_end.saturating_add(step).min(tab.doc_len);
+        let new_start = new_end.saturating_sub(width);
+        if new_start == tab.byte_start && new_end == tab.byte_end {
+            return None;
+        }
+        tab.byte_start = new_start;
+        tab.byte_end = new_end;
+        Some(&self.tabs[pos])
+    }
+
+    /// Updates the active tab's byte span (e.g. after UTF-8 boundary snapping) and optional [`LineSpan`].
+    pub fn update_active_span(
+        &mut self,
+        byte_start: usize,
+        byte_end: usize,
+        line_span: Option<LineSpan>,
+    ) -> Option<&TabCursor> {
+        let active_id = self.active.as_deref()?;
+        let pos = self.tabs.iter().position(|t| t.session_id == active_id)?;
+        let tab = &mut self.tabs[pos];
+        tab.byte_end = byte_end.min(tab.doc_len);
+        tab.byte_start = byte_start.min(tab.byte_end);
+        tab.line_span = line_span;
+        Some(&self.tabs[pos])
+    }
+
+    /// Pops the most recent live prior tab from the back stack and restores its exact bookmark.
+    pub fn back_tab(&mut self) -> Option<&TabCursor> {
+        while let Some(prev_id) = self.history.pop() {
+            if self.active.as_deref() == Some(prev_id.as_str()) {
+                continue;
+            }
+            if let Some(pos) = self.tabs.iter().position(|t| t.session_id == prev_id) {
+                let id = self.tabs[pos].session_id.clone();
+                self.active = Some(id.clone());
+                self.touch_lru(&id);
+                return self.tabs.get(pos);
+            }
+        }
+        None
+    }
+
+    /// Closes `session_id`, removes dangling history references, and falls back to
+    /// [`Self::back_tab`] (or `None`) when closing the active tab.
+    pub fn close_tab(&mut self, session_id: &str) -> bool {
+        let Some(pos) = self.tabs.iter().position(|t| t.session_id == session_id) else {
+            return false;
+        };
+        self.tabs.remove(pos);
+        self.lru.retain(|id| id != session_id);
+        self.history.retain(|id| id != session_id);
+        if self.active.as_deref() == Some(session_id) {
+            self.active = None;
+            let _ = self.back_tab();
+        }
+        true
+    }
+
+    /// Returns the currently active tab cursor, if any.
+    pub fn active(&self) -> Option<&TabCursor> {
+        let active_id = self.active.as_deref()?;
+        self.tabs.iter().find(|t| t.session_id == active_id)
+    }
+
+    /// Returns all open tabs in deterministic order.
+    pub fn tabs(&self) -> Vec<&TabCursor> {
+        self.tabs.iter().collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.tabs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tabs.is_empty()
+    }
+
+    /// Removes all open tabs, LRU entries, and back-navigation history.
+    pub fn clear(&mut self) {
+        self.tabs.clear();
+        self.lru.clear();
+        self.active = None;
+        self.history.clear();
+    }
+
+    fn push_history(&mut self, id: String) {
+        if self.max_history == 0 {
+            return;
+        }
+        if self.history.last().is_some_and(|last| last == &id) {
+            return;
+        }
+        if self.history.len() >= self.max_history {
+            let overflow = self.history.len() - self.max_history + 1;
+            self.history.drain(..overflow);
+        }
+        self.history.push(id);
+    }
+
+    fn touch_lru(&mut self, id: &str) {
+        self.lru.retain(|existing| existing != id);
+        self.lru.push(id.to_owned());
+    }
+
+    fn evict_one_lru(&mut self) -> bool {
+        let victim_idx = self
+            .lru
+            .iter()
+            .position(|id| self.active.as_deref() != Some(id.as_str()))
+            .or_else(|| (self.max_tabs == 1 && !self.lru.is_empty()).then_some(0));
+        let Some(victim_idx) = victim_idx else {
+            return false;
+        };
+        let victim = self.lru.remove(victim_idx);
+        self.tabs.retain(|t| t.session_id != victim);
+        self.history.retain(|id| id != &victim);
+        true
+    }
 }

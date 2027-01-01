@@ -75,6 +75,7 @@ CPU calibration profiles are cached. Set FOVEA_KV_PROFILE to select an explicit 
 const COMMANDS: &str = "◈ anamnesis · commands
   Memory     /ingest <path>   /index <dir>   /packs   /find <query>
   Focus      /mount <file-or-query>   /unmount
+  Tabs       /tabs   /up   /down   /tab <index|session>   /back
   Model      /models   /model <name-or-path>   /setup
   Session    /status   /system [text]   /python [on|off]   /tap [on [socket] | off | <socket>]
   History    /save <path>   /clear   /help   /quit   /exit";
@@ -405,10 +406,110 @@ fn repl(e: &mut Engine, config: &mut config::Config) -> Result<()> {
                     e.kv.stream_reset()?;
                     e.kv.pool_clear()?;
                     e.lib.pin = None;
+                    e.clear_tabs();
                     history.clear();
                     conversation_start = 0;
                     println!("cleared /clear");
                 }
+                "/tabs" => {
+                    let tabs = e.tabs.tabs();
+                    if tabs.is_empty() {
+                        println!("○ no open tabs");
+                    } else {
+                        let active_id = e.tabs.active().map(|t| t.session_id.as_str());
+                        for (idx, t) in tabs.iter().enumerate() {
+                            let mark = if active_id == Some(t.session_id.as_str()) {
+                                "●"
+                            } else {
+                                "○"
+                            };
+                            let span = t
+                                .line_span
+                                .map(|s| s.format_label())
+                                .unwrap_or_else(|| {
+                                    format!("bytes {}-{} of {}", t.byte_start, t.byte_end, t.doc_len)
+                                });
+                            let name = t.label.as_deref().unwrap_or(&t.session_id);
+                            println!(
+                                "  {mark} [{}] {}  ·  {}  ·  [{}..{}/{}]",
+                                idx + 1,
+                                ui::safe(name),
+                                span,
+                                t.byte_start,
+                                t.byte_end,
+                                t.doc_len
+                            );
+                        }
+                    }
+                }
+                "/up" | "/down" => {
+                    let dir = if cmd == "/up" { -1 } else { 1 };
+                    let step = if arg.is_empty() {
+                        None
+                    } else {
+                        Some(arg.parse::<usize>()?)
+                    };
+                    match e.pan_active_tab(dir, step)? {
+                        Some(t) => {
+                            let span = t
+                                .line_span
+                                .map(|s| s.format_label())
+                                .unwrap_or_else(|| {
+                                    format!("bytes {}-{} of {}", t.byte_start, t.byte_end, t.doc_len)
+                                });
+                            let name = t.label.as_deref().unwrap_or(&t.session_id);
+                            println!(
+                                "● SHARP {}  ·  {}  ·  [{}..{}/{}]",
+                                ui::safe(name),
+                                span,
+                                t.byte_start,
+                                t.byte_end,
+                                t.doc_len
+                            );
+                        }
+                        None if e.tabs.active().is_none() => println!("○ no active tab"),
+                        None if cmd == "/up" => println!("○ already at top of document"),
+                        None => println!("○ already at end of document"),
+                    }
+                }
+                "/tab" => {
+                    let t = e.focus_tab_by_selector(arg)?;
+                    let span = t
+                        .line_span
+                        .map(|s| s.format_label())
+                        .unwrap_or_else(|| {
+                            format!("bytes {}-{} of {}", t.byte_start, t.byte_end, t.doc_len)
+                        });
+                    let name = t.label.as_deref().unwrap_or(&t.session_id);
+                    println!(
+                        "● SHARP {}  ·  {}  ·  [{}..{}/{}]",
+                        ui::safe(name),
+                        span,
+                        t.byte_start,
+                        t.byte_end,
+                        t.doc_len
+                    );
+                }
+                "/back" => match e.back_to_previous_tab()? {
+                    Some(t) => {
+                        let span = t
+                            .line_span
+                            .map(|s| s.format_label())
+                            .unwrap_or_else(|| {
+                                format!("bytes {}-{} of {}", t.byte_start, t.byte_end, t.doc_len)
+                            });
+                        let name = t.label.as_deref().unwrap_or(&t.session_id);
+                        println!(
+                            "● SHARP {}  ·  {}  ·  [{}..{}/{}]",
+                            ui::safe(name),
+                            span,
+                            t.byte_start,
+                            t.byte_end,
+                            t.doc_len
+                        );
+                    }
+                    None => println!("○ no previous tab in history"),
+                },
                 "/system" if arg.is_empty() => println!("{}", ui::safe(&e.opts.system)),
                 "/python" if arg.is_empty() => println!("python={}", e.opts.python),
                 "/tap" if arg.is_empty() => println!("tap={}", e.tap.is_some()),

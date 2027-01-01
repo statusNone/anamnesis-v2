@@ -56,13 +56,16 @@ pub use packs::{
     RealizedAliasSidecar,
 };
 pub use paginate::{
-    compute_z_scores, format_framed_viewport, format_viewport_header, is_abstention_response,
-    is_refusal_answer, run_direct_paging, select_direct_candidates, ChunkPosition, ClosenessTier,
-    DirectPagingCandidate, DirectPagingConfig, DirectPagingHop, DirectPagingOutcome,
-    PagedSearchResult, PaginateDecision, PaginatePolicy, PaginateStepKind, PaginateStepOutcome,
-    Paginator, SelectedDirectCandidate, StopReason, ViewportHeaderStyle,
+    compute_line_span, compute_z_scores, format_framed_viewport,
+    format_framed_viewport_with_lines, format_viewport_header, format_viewport_header_with_lines,
+    is_abstention_response, is_refusal_answer, run_direct_paging, select_direct_candidates,
+    snap_span_to_utf8_boundaries, ChunkPosition, ClosenessTier, DirectPagingCandidate,
+    DirectPagingConfig, DirectPagingHop, DirectPagingOutcome, LineSpan, PagedSearchResult,
+    PaginateDecision, PaginatePolicy, PaginateStepKind, PaginateStepOutcome, Paginator,
+    SelectedDirectCandidate, StopReason, TabCursor, ViewportHeaderStyle, ViewportTabSet,
     DEFAULT_COLD_GAZE_THRESHOLD, DEFAULT_DIRECT_MAX_HOPS, DEFAULT_DIRECT_MIN_Z,
-    DEFAULT_MAX_PAGINATE_HOPS, HARD_MAX_PAGINATE_HOPS, MAX_SEARCH_PAGE_SIZE,
+    DEFAULT_MAX_PAGINATE_HOPS, DEFAULT_MAX_TAB_HISTORY, DEFAULT_MAX_VIEWPORT_TABS,
+    HARD_MAX_PAGINATE_HOPS, MAX_SEARCH_PAGE_SIZE,
 };
 pub use pointer::{
     encode_pinned_clipping_blob, format_memory_page, parse_pinned_clipping, resolve_source_live,

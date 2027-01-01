@@ -777,6 +777,7 @@ mod direct_paging_tests {
             score,
             z_score,
             date: date.map(str::to_string),
+            line_span: None,
         }
     }
 
@@ -1358,5 +1359,315 @@ mod direct_paging_tests {
         }
         assert_eq!(res, Err("mid-hop decode failure".into()));
         assert!(backend.pages.is_empty(), "Band-1 must be empty after mid-hop error");
+    }
+}
+
+// ============================================================================
+// Item #372: Spatial LineSpan & Tabbed Viewport Bookmarks (ViewportTabSet)
+// ============================================================================
+
+mod viewport_tabs_tests {
+    use anamnesis_v2::{
+        compute_line_span, format_framed_viewport_with_lines, format_viewport_header,
+        format_viewport_header_with_lines, run_direct_paging, snap_span_to_utf8_boundaries,
+        ClosenessTier, DirectPagingCandidate, DirectPagingConfig, LineSpan, TabCursor,
+        ViewportHeaderStyle, ViewportTabSet,
+    };
+
+    fn make_tab(id: &str, start: usize, end: usize, doc_len: usize, win: usize) -> TabCursor {
+        TabCursor {
+            session_id: id.into(),
+            byte_start: start,
+            byte_end: end,
+            doc_len,
+            window_bytes: win,
+            line_span: None,
+            date: Some("2026-12-30".into()),
+            label: Some(format!("{id}.txt")),
+            last_z_score: Some(2.2),
+        }
+    }
+
+    #[test]
+    fn compute_line_span_covers_all_boundaries() {
+        // Empty and out-of-bounds
+        assert_eq!(compute_line_span(b"", 0, 0), None);
+        assert_eq!(compute_line_span(b"abc", 3, 4), None);
+        assert_eq!(compute_line_span(b"abc", 2, 2), None);
+        assert_eq!(compute_line_span(b"abc", 2, 1), None);
+
+        // Single line without and with trailing newline
+        assert_eq!(
+            compute_line_span(b"hello", 0, 5),
+            Some(LineSpan {
+                start_line: 1,
+                end_line: 1,
+                total_lines: 1
+            })
+        );
+        assert_eq!(
+            compute_line_span(b"hello\n", 0, 6),
+            Some(LineSpan {
+                start_line: 1,
+                end_line: 1,
+                total_lines: 1
+            })
+        );
+        assert_eq!(
+            compute_line_span(b"\n", 0, 1),
+            Some(LineSpan {
+                start_line: 1,
+                end_line: 1,
+                total_lines: 1
+            })
+        );
+
+        // Multi-line: slice ending right at '\n' must NOT over-count into next line
+        let doc = b"line1\nline2\nline3\n";
+        assert_eq!(
+            compute_line_span(doc, 0, 6),
+            Some(LineSpan {
+                start_line: 1,
+                end_line: 1,
+                total_lines: 3
+            })
+        );
+        assert_eq!(
+            compute_line_span(doc, 6, 12),
+            Some(LineSpan {
+                start_line: 2,
+                end_line: 2,
+                total_lines: 3
+            })
+        );
+        assert_eq!(
+            compute_line_span(doc, 0, 12),
+            Some(LineSpan {
+                start_line: 1,
+                end_line: 2,
+                total_lines: 3
+            })
+        );
+        assert_eq!(
+            compute_line_span(doc, 6, 18),
+            Some(LineSpan {
+                start_line: 2,
+                end_line: 3,
+                total_lines: 3
+            })
+        );
+        // EOF clamp when byte_end > doc.len()
+        assert_eq!(
+            compute_line_span(b"a\nb", 0, 99),
+            Some(LineSpan {
+                start_line: 1,
+                end_line: 2,
+                total_lines: 2
+            })
+        );
+        // Single newline byte inside multi-line doc
+        assert_eq!(
+            compute_line_span(doc, 5, 6),
+            Some(LineSpan {
+                start_line: 1,
+                end_line: 1,
+                total_lines: 3
+            })
+        );
+    }
+
+    #[test]
+    fn spatial_viewport_headers_calm_lowercase_and_backcompat() {
+        let range = LineSpan {
+            start_line: 410,
+            end_line: 458,
+            total_lines: 1120,
+        };
+        let single = LineSpan {
+            start_line: 42,
+            end_line: 42,
+            total_lines: 1120,
+        };
+        let dated_range = format_viewport_header_with_lines(
+            1,
+            3,
+            Some("2026-12-30"),
+            Some(range),
+            2.8,
+            ClosenessTier::Strong,
+            ViewportHeaderStyle::CalmCloseness,
+        );
+        assert_eq!(
+            dated_range,
+            "[excerpt 1/3 | 2026-12-30 | lines 410-458 of 1120 | match: strong (+2.8σ)]"
+        );
+        let undated_range = format_viewport_header_with_lines(
+            1,
+            3,
+            None,
+            Some(range),
+            2.8,
+            ClosenessTier::Strong,
+            ViewportHeaderStyle::CalmCloseness,
+        );
+        assert_eq!(
+            undated_range,
+            "[excerpt 1/3 | lines 410-458 of 1120 | match: strong (+2.8σ)]"
+        );
+        let dated_plain = format_viewport_header_with_lines(
+            1,
+            3,
+            Some("2026-12-30"),
+            Some(range),
+            2.8,
+            ClosenessTier::Strong,
+            ViewportHeaderStyle::Plain,
+        );
+        assert_eq!(
+            dated_plain,
+            "[excerpt 1/3 | 2026-12-30 | lines 410-458 of 1120]"
+        );
+        let single_hdr = format_viewport_header_with_lines(
+            2,
+            3,
+            Some("2026-12-30"),
+            Some(single),
+            1.7,
+            ClosenessTier::Moderate,
+            ViewportHeaderStyle::CalmCloseness,
+        );
+        assert_eq!(
+            single_hdr,
+            "[excerpt 2/3 | 2026-12-30 | line 42 of 1120 | match: moderate (+1.7σ)]"
+        );
+        for h in [&dated_range, &undated_range, &dated_plain, &single_hdr] {
+            assert!(!h.chars().any(|c| c.is_ascii_uppercase()), "uppercase in {h}");
+        }
+        // None line_span matches original header byte-for-byte
+        assert_eq!(
+            format_viewport_header_with_lines(
+                1,
+                3,
+                Some("2026-12-30"),
+                None,
+                2.8,
+                ClosenessTier::Strong,
+                ViewportHeaderStyle::CalmCloseness,
+            ),
+            format_viewport_header(
+                1,
+                3,
+                Some("2026-12-30"),
+                2.8,
+                ClosenessTier::Strong,
+                ViewportHeaderStyle::CalmCloseness,
+            )
+        );
+        // run_direct_paging threads line_span into header and hop telemetry
+        let cand = DirectPagingCandidate {
+            session_id: "pack1:notes.md".into(),
+            excerpt: "secret value 42".into(),
+            score: 1.0,
+            z_score: Some(2.6),
+            date: Some("2026-12-30".into()),
+            line_span: None,
+        }
+        .with_line_span(Some(single));
+        let framed = format_framed_viewport_with_lines(
+            1,
+            1,
+            Some("2026-12-30"),
+            Some(single),
+            2.6,
+            ClosenessTier::Strong,
+            ViewportHeaderStyle::CalmCloseness,
+            "secret value 42\n",
+        );
+        let outcome = run_direct_paging(
+            &[cand],
+            None,
+            &DirectPagingConfig::default(),
+            |_, _, got_framed, sel| -> std::result::Result<(String, f64), String> {
+                assert_eq!(sel.line_span, Some(single));
+                assert_eq!(got_framed, framed);
+                Ok(("42".into(), 1.0))
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome.hops[0].line_span, Some(single));
+        assert!(outcome.hops[0].header.contains("line 42 of 1120"));
+    }
+
+    #[test]
+    fn utf8_boundary_snapping_never_splits_code_points() {
+        let s = "h\u{00e9}llo \u{1f600} \u{65e5}\u{672c}\u{8a9e}";
+        let b = s.as_bytes();
+        for start in 0..=b.len() {
+            for end in start..=b.len() {
+                let (ns, ne) = snap_span_to_utf8_boundaries(b, start, end);
+                assert!(ns <= start && ne >= end && ns <= ne && ne <= b.len());
+                assert!(std::str::from_utf8(&b[ns..ne]).is_ok());
+            }
+        }
+        assert_eq!(snap_span_to_utf8_boundaries(b"", 0, 10), (0, 0));
+    }
+
+    #[test]
+    fn viewport_tab_set_bookmarks_pan_back_close_and_lru() {
+        let mut tabs = ViewportTabSet::with_capacity(3, 4);
+        assert!(tabs.is_empty());
+        assert_eq!(tabs.pan_up(None), None);
+        assert_eq!(tabs.pan_down(None), None);
+        assert_eq!(tabs.back_tab(), None);
+
+        // Open A and pan down twice (window 100 -> default half-step 50)
+        tabs.open_or_focus(make_tab("a", 0, 100, 260, 100));
+        assert_eq!(tabs.pan_up(None), None); // pinned at top
+        let p1 = tabs.pan_down(None).unwrap();
+        assert_eq!((p1.byte_start, p1.byte_end), (50, 150));
+        let p2 = tabs.pan_down(None).unwrap();
+        assert_eq!((p2.byte_start, p2.byte_end), (100, 200));
+
+        // Open B and switch back to A -> bookmark [100..200] MUST be preserved!
+        tabs.focus_tab(make_tab("b", 40, 140, 400, 100));
+        assert_eq!(tabs.active().unwrap().session_id, "b");
+        let back_a = tabs.switch_tab("a").unwrap();
+        assert_eq!((back_a.byte_start, back_a.byte_end), (100, 200));
+
+        // Back stack returns to B at [40..140]
+        let back_b = tabs.back_tab().unwrap();
+        assert_eq!(back_b.session_id, "b");
+        assert_eq!((back_b.byte_start, back_b.byte_end), (40, 140));
+
+        // Pan down clamps cleanly at EOF preserving width 100
+        tabs.focus_existing("a").unwrap();
+        let p3 = tabs.pan_down(Some(500)).unwrap();
+        assert_eq!((p3.byte_start, p3.byte_end), (160, 260));
+        assert_eq!(tabs.pan_down(None), None); // pinned at EOF
+        let up = tabs.pan_up(Some(500)).unwrap();
+        assert_eq!((up.byte_start, up.byte_end), (0, 100));
+
+        // LRU eviction never evicts active tab
+        tabs.open_or_focus(make_tab("c", 0, 50, 200, 50));
+        assert_eq!(tabs.len(), 3);
+        // Active is "c", LRU order oldest->newest: "b", "a", "c"
+        tabs.open_or_focus(make_tab("d", 0, 50, 200, 50));
+        assert_eq!(tabs.len(), 3);
+        let ids: Vec<&str> = tabs.tabs().iter().map(|t| t.session_id.as_str()).collect();
+        assert!(!ids.contains(&"b"), "oldest inactive tab should be evicted: {ids:?}");
+        assert!(ids.contains(&"d") && ids.contains(&"a") && ids.contains(&"c"));
+
+        // Closing active tab falls back to back_tab()
+        assert_eq!(tabs.active().unwrap().session_id, "d");
+        assert!(tabs.close_tab("d"));
+        assert_eq!(tabs.active().unwrap().session_id, "c");
+        assert!(!tabs.close_tab("nonexistent"));
+
+        // Capacity 1 never exceeds 1 tab
+        let mut single = ViewportTabSet::with_capacity(1, 2);
+        single.open_or_focus(make_tab("x", 0, 10, 50, 10));
+        single.open_or_focus(make_tab("y", 0, 10, 50, 10));
+        assert_eq!(single.len(), 1);
+        assert_eq!(single.active().unwrap().session_id, "y");
     }
 }

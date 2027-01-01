@@ -158,6 +158,9 @@ impl MountedPack {
     pub fn wpk_card(&self) -> &WpkPackCard {
         &self.card
     }
+    pub fn policy(&self) -> &RootPolicy {
+        &self.policy
+    }
 }
 
 #[derive(Debug, Clone)]

@@ -894,10 +894,12 @@ fn a3_b1_direct_paging_back_to_back_and_warm_band1_isolation() -> Result<()> {
     let so_s = so.to_str().ok_or("so")?;
     let docs = root.0.join("docs");
     fs::create_dir_all(&docs)?;
-    fs::write(docs.join("alpha.txt"), "ALPHA ALPHA ALPHA 11111\n".repeat(4))?;
-    fs::write(docs.join("beta.txt"), "beta beta beta 22222\n".repeat(4))?;
-    fs::write(docs.join("gamma.txt"), "gamma gamma gamma 33333\n".repeat(4))?;
-    fs::write(docs.join("delta.txt"), "delta delta delta 44444\n".repeat(4))?;
+    // Terminate with 'K' so mock_backend.c emits MOCK_EOS during query_wsig and
+    // preserves each document's distinct fill_sig bucket vector (A4-B1).
+    fs::write(docs.join("alpha.txt"), "AAAAAAAAK")?;
+    fs::write(docs.join("beta.txt"), "BBBBBBBBK")?;
+    fs::write(docs.join("gamma.txt"), "DDDDDDDDK")?;
+    fs::write(docs.join("delta.txt"), "GGGGGGGGK")?;
     let cfg = root.0.join("config.toml");
     fs::write(&cfg, "model_dirs = []\n")?;
 
@@ -916,16 +918,24 @@ fn a3_b1_direct_paging_back_to_back_and_warm_band1_isolation() -> Result<()> {
         &[],
     )?;
 
-    // Back-to-back ungated direct-paged chat turns must all return HTTP 200 (never wedge with InvalidArg).
-    for q in ["ALPHA", "beta", "gamma"] {
+    // Back-to-back ungated direct-paged chat turns must all hit 1 real hop and return HTTP 200.
+    for (q, expected_doc) in [
+        ("AAAAAAAAK", "pack1:alpha.txt@SHARP"),
+        ("BBBBBBBBK", "pack1:beta.txt@SHARP"),
+        ("DDDDDDDDK", "pack1:gamma.txt@SHARP"),
+    ] {
         let body = format!(
             r#"{{"model":"mock","messages":[{{"role":"user","content":"{q}"}}],"temperature":0}}"#
         );
         let r = post(&addr, "/v1/chat/completions", &body)?;
         assert!(r.starts_with("HTTP/1.1 200 "), "turn {q} failed: {r}");
+        assert!(r.contains("\"abstained\":false"), "turn {q} abstained: {r}");
+        assert!(r.contains("\"answered\":true"), "turn {q} unanswered: {r}");
+        assert!(r.contains("\"hops_used\":1"), "turn {q} wrong hop count: {r}");
+        assert!(r.contains(expected_doc), "turn {q} expected {expected_doc}: {r}");
     }
 
-    // Pin alpha.txt and run an ungated pinned-tab turn so Band-1 is warm.
+    // Pin alpha.txt and run an ungated pinned-tab turn so Band-1 is warm (3 tabs open).
     let m = post(&addr, "/v1/anamnesis/mount", r#"{"target":"alpha.txt"}"#)?;
     assert!(m.starts_with("HTTP/1.1 200 "), "{m}");
     let t_pin = post(
@@ -936,33 +946,42 @@ fn a3_b1_direct_paging_back_to_back_and_warm_band1_isolation() -> Result<()> {
     assert!(t_pin.starts_with("HTTP/1.1 200 "), "{t_pin}");
     let st_before = get(&addr, "/v1/anamnesis/status")?;
     assert!(st_before.contains("\"active_tab\":\"pack1:alpha.txt\""), "{st_before}");
-    assert!(st_before.contains("\"tab_count\":"), "{st_before}");
+    assert!(st_before.contains("\"tab_count\":3"), "{st_before}");
 
-    // Warm-Band-1 gated /v1/chat/completions must succeed (no InvalidArg) and leave active_tab untouched.
+    // Warm-Band-1 gated /v1/chat/completions must execute 1 real hop (no InvalidArg) and preserve tab state.
     let t_gated = post(
         &addr,
         "/v1/chat/completions",
-        r#"{"model":"mock","messages":[{"role":"user","content":"beta"}],"temperature":0,"anamnesis":{"recall":"auto","allow":["pack1:beta.txt","pack1:gamma.txt","pack1:delta.txt"]}}"#,
+        r#"{"model":"mock","messages":[{"role":"user","content":"BBBBBBBBK"}],"temperature":0,"anamnesis":{"recall":"auto","allow":["pack1:beta.txt","pack1:gamma.txt","pack1:delta.txt"]}}"#,
     )?;
     assert!(t_gated.starts_with("HTTP/1.1 200 "), "gated warm Band-1 failed: {t_gated}");
+    assert!(t_gated.contains("\"abstained\":false"), "{t_gated}");
+    assert!(t_gated.contains("\"answered\":true"), "{t_gated}");
+    assert!(t_gated.contains("\"hops_used\":1"), "{t_gated}");
+    assert!(t_gated.contains("pack1:beta.txt@SHARP"), "{t_gated}");
     let st_after_chat = get(&addr, "/v1/anamnesis/status")?;
     assert!(
         st_after_chat.contains("\"active_tab\":\"pack1:alpha.txt\""),
         "{st_after_chat}"
     );
+    assert!(st_after_chat.contains("\"tab_count\":3"), "{st_after_chat}");
 
-    // Gated /v1/completions (n=1) must also succeed and leave active_tab untouched.
+    // Gated /v1/completions (n=1) must also execute 1 real hop and preserve tab state.
     let t_raw = post(
         &addr,
         "/v1/completions",
-        r#"{"model":"mock","prompt":"gamma","max_tokens":8,"temperature":0,"n":1}"#,
+        r#"{"model":"mock","prompt":"DDDDDDDDK","max_tokens":8,"temperature":0,"n":1}"#,
     )?;
     assert!(t_raw.starts_with("HTTP/1.1 200 "), "raw gated failed: {t_raw}");
+    assert!(t_raw.contains("\"abstained\":false"), "{t_raw}");
+    assert!(t_raw.contains("\"answered\":true"), "{t_raw}");
+    assert!(t_raw.contains("\"hops_used\":1"), "{t_raw}");
     let st_after_raw = get(&addr, "/v1/anamnesis/status")?;
     assert!(
         st_after_raw.contains("\"active_tab\":\"pack1:alpha.txt\""),
         "{st_after_raw}"
     );
+    assert!(st_after_raw.contains("\"tab_count\":3"), "{st_after_raw}");
 
     // Next ungated turn must still serve the A1-B1 pinned alpha.txt tab slice.
     let t_next = post(

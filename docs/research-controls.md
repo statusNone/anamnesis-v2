@@ -51,13 +51,13 @@ See the [contributor guide](../AGENTS.md) for integration and verification comma
 
 ```sh
 git clone https://github.com/statusNone/fovea-kv.git
-git clone https://github.com/statusNone/anamnesis-v2.git
+git clone https://github.com/statusNone/anamnesis.git
 
 # Build libfovea_kv.so first (see fovea-kv README for CMake / llama.cpp prerequisites)
 cmake -S fovea-kv -B fovea-kv/build -DCMAKE_BUILD_TYPE=Release
 cmake --build fovea-kv/build -j2
 
-cd anamnesis-v2
+cd anamnesis
 ```
 
 ### Building and Running Offline Tests

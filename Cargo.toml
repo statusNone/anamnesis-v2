@@ -3,7 +3,8 @@ name = "anamnesis-v2"
 version = "1.11.0"
 edition = "2021"
 license = "MIT"
-description = "Anamnesis v2 Pointer Architecture: zero-duplication content-addressed KV pointer index on standalone fovea-kv"
+description = "Content-addressed KV pointer index and three-tier cache manager on standalone fovea-kv"
+repository = "https://github.com/statusNone/anamnesis"
 
 [dependencies]
 fovea-kv = { version = "~2.3.2", path = "../fovea-kv/rust/fovea-kv" }

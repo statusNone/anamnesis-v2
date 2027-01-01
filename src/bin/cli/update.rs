@@ -81,7 +81,7 @@ fn discover() -> Result<Receipt> {
         return Ok(r);
     }
     load(&config::base("XDG_DATA_HOME", ".local/share")?.join("install.toml"))?.ok_or_else(|| {
-        "no install receipt found; run ./install.sh from your anamnesis-v2 checkout first".into()
+        "no install receipt found; run ./install.sh from your anamnesis checkout first".into()
     })
 }
 

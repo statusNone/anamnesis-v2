@@ -41,7 +41,7 @@ while (($#)); do
 done
 case $download in ''|qwen3-0.6b|qwen3-4b) ;; *) die "unknown model $download" ;; esac
 if [[ $(uname -s) != Linux || $backend == metal ]]; then
-    die "unsupported platform/backend: fovea-kv v2.3.2 and anamnesis-v2 currently require Linux"
+    die "unsupported platform/backend: fovea-kv v2.3.2 and anamnesis currently require Linux"
 fi
 cuda_available() { [[ ${CUDA_VISIBLE_DEVICES-unset} != "" && ${CUDA_VISIBLE_DEVICES-unset} != NoDevFiles && -e /dev/nvidiactl ]] && command -v nvcc >/dev/null; }
 case $backend in

@@ -20,7 +20,7 @@ case $# in
 esac
 [[ $download == true || -f "$model" ]] || usage
 started=$(python3 -c 'import time; print(time.monotonic())')
-cache=${XDG_CACHE_HOME:-"$HOME/.cache"}/anamnesis-v2
+cache=${XDG_CACHE_HOME:-"$HOME/.cache"}/anamnesis
 mkdir -p "$cache"
 scratch=$(mktemp -d)
 partial=

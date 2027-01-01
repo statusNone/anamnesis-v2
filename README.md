@@ -1,9 +1,9 @@
 <p align="center">
-  <img src="docs/social-preview.png" alt="anamnesis-v2 — Content-Addressed KV Pointer Architecture" width="100%">
+  <img src="docs/social-preview.png" alt="anamnesis — Content-Addressed KV Pointer Architecture" width="100%">
 </p>
 
 <p align="center">
-  <a href="https://github.com/statusNone/anamnesis-v2/blob/main/Cargo.toml"><img src="https://img.shields.io/badge/release-v1.11.0-F59E0B?style=flat-square&labelColor=0F172A" alt="Release v1.11.0"></a>
+  <a href="https://github.com/statusNone/anamnesis/blob/main/Cargo.toml"><img src="https://img.shields.io/badge/release-v1.11.0-F59E0B?style=flat-square&labelColor=0F172A" alt="Release v1.11.0"></a>
   <img src="https://img.shields.io/badge/rust-0%20crates.io%20deps-34D399?style=flat-square&labelColor=0F172A" alt="Pure Rust, 0 crates.io dependencies">
   <a href="https://github.com/statusNone/fovea-kv"><img src="https://img.shields.io/badge/driver-fovea--kv%20v2.3.2-38BDF8?style=flat-square&labelColor=0F172A" alt="Requires fovea-kv v2.3.2"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748B?style=flat-square&labelColor=0F172A" alt="MIT License"></a>
@@ -99,8 +99,8 @@ On Linux, start with Rust, Python 3, CMake, a C++20 compiler, pkg-config, SQLite
 
 ```sh
 git clone https://github.com/statusNone/fovea-kv.git
-git clone https://github.com/statusNone/anamnesis-v2.git
-cd anamnesis-v2
+git clone https://github.com/statusNone/anamnesis.git
+cd anamnesis
 export FOVEA_MODEL_PATH=/path/to/Qwen3-0.6B-Q8_0.gguf
 ./scripts/demo_cpu.sh
 ```

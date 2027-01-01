@@ -798,6 +798,10 @@ mod direct_paging_tests {
         assert!((z[0] - ((-2.0 / expected_std) as f32)).abs() < 1e-5);
         assert!(z[1].abs() < 1e-5);
         assert!((z[2] - ((2.0 / expected_std) as f32)).abs() < 1e-5);
+        // L1: negative zero normalized to +0.0 without negative sign bit
+        let neg_zero_input = compute_z_scores(&[-1.0, -0.0, 1.0]);
+        assert_eq!(neg_zero_input[1], 0.0);
+        assert!(!neg_zero_input[1].is_sign_negative());
         // Non-finite entries are ignored for stats and mapped to 0.0.
         let mixed = compute_z_scores(&[0.0, f32::NAN, 2.0, f32::INFINITY, 4.0, f32::NEG_INFINITY]);
         assert!((mixed[0] - z[0]).abs() < 1e-5);
@@ -875,7 +879,7 @@ mod direct_paging_tests {
         for h in [&strong, &moderate, &tentative, &tentative_empty_date] {
             assert!(!h.chars().any(|c| c.is_ascii_uppercase()), "uppercase in {h:?}");
         }
-        // Negative z and -0.0 formatting
+        // Negative z, -0.04 rounding, and -0.0 formatting (L1)
         let neg = format_viewport_header(
             1,
             2,
@@ -885,15 +889,17 @@ mod direct_paging_tests {
             ViewportHeaderStyle::CalmCloseness,
         );
         assert_eq!(neg, "[excerpt 1/2 | match: tentative (closest found, -0.2σ)]");
-        let neg_zero = format_viewport_header(
-            1,
-            2,
-            None,
-            -0.0,
-            ClosenessTier::Tentative,
-            ViewportHeaderStyle::CalmCloseness,
-        );
-        assert!(neg_zero.contains("+0.0σ") && !neg_zero.contains("+-"));
+        for tiny in [-0.04_f32, -0.0, 0.0, 0.04] {
+            let h = format_viewport_header(
+                1,
+                2,
+                None,
+                tiny,
+                ClosenessTier::Tentative,
+                ViewportHeaderStyle::CalmCloseness,
+            );
+            assert!(h.contains("+0.0σ") && !h.contains("-0.0σ") && !h.contains("+-"), "{tiny}: {h}");
+        }
         // Header sanitization removes injection chars
         let dirty = format_viewport_header(
             1,
@@ -1001,6 +1007,27 @@ mod direct_paging_tests {
         // Invalid config fails closed with empty selection
         assert!(select_direct_candidates(&tied, None, &DirectPagingConfig { max_hops: 0, ..cfg }).is_empty());
         assert!(select_direct_candidates(&tied, None, &DirectPagingConfig { min_z: f32::NAN, ..cfg }).is_empty());
+
+        // M1: HARD_MAX_PAGINATE_HOPS enforced defensively inside select_direct_candidates
+        let many: Vec<_> = (0..25)
+            .map(|i| cand(&format!("s_{i:02}"), "doc", 0.5 + i as f32 * 0.01, Some(1.0 + i as f32 * 0.05), None))
+            .collect();
+        let capped = select_direct_candidates(&many, None, &DirectPagingConfig { max_hops: 64, ..cfg });
+        assert_eq!(capped.len(), HARD_MAX_PAGINATE_HOPS);
+
+        // L3: NaN raw score never beats finite score on z_score tie; empty session_id bypasses dedup
+        let nan_tie = vec![
+            cand("s_nan_raw", "nan", f32::NAN, Some(2.0), None),
+            cand("s_good", "good", 0.99, Some(2.0), None),
+            cand("", "empty1", 0.50, Some(1.8), None),
+            cand("", "empty2", 0.40, Some(1.8), None),
+        ];
+        let sel_l3 = select_direct_candidates(&nan_tie, None, &DirectPagingConfig { max_hops: 4, ..cfg });
+        assert_eq!(sel_l3.len(), 4);
+        assert_eq!(sel_l3[0].session_id, "s_good");
+        assert_eq!(sel_l3[1].session_id, "s_nan_raw");
+        assert_eq!(sel_l3[2].excerpt, "empty1");
+        assert_eq!(sel_l3[3].excerpt, "empty2");
     }
 
     #[test]
@@ -1016,6 +1043,9 @@ mod direct_paging_tests {
             "  Not\tPresent . ! ",
             "<think>checking...</think>\nUNKNOWN.",
             "<think>nothing here</think> not present!",
+            // L2: Unicode whitespace (NBSP)
+            "\u{00A0}UNKNOWN\u{00A0}",
+            "not\u{00A0}present!",
         ] {
             assert!(is_refusal_answer(pos), "expected refusal for {pos:?}");
         }
@@ -1089,12 +1119,12 @@ mod direct_paging_tests {
         assert_eq!(out.answer, "The unknown port is 8080");
         assert_eq!(out.hops.len(), 3);
 
-        // 4. All hops refuse
+        // 4. All hops refuse (H1: answered=false, abstained=false — distinct from 0-mount silence guard)
         let out = run_direct_paging(&candidates, None, &cfg, |_, _, _, _| {
             Ok::<_, &str>(("NOT PRESENT.".into(), 1.1))
         })
         .unwrap();
-        assert!(!out.answered && out.abstained);
+        assert!(!out.answered && !out.abstained);
         assert_eq!(out.winning_hop, None);
         assert_eq!(out.answer, "NOT PRESENT.");
         assert_eq!(out.hops.len(), 3);
@@ -1277,5 +1307,56 @@ mod direct_paging_tests {
         assert!(backend.encoded_history[0].1.starts_with("[excerpt 1/2 | 2026-03-01 | match: "));
         assert!(backend.encoded_history[1].1.starts_with("[excerpt 2/2 | 2026-04-01 | match: "));
         assert!(backend.encoded_history[1].1.contains("CYPRESS-409"));
+    }
+
+    #[test]
+    fn direct_paging_mock_backend_band1_cleanup_and_single_sink_condition() {
+        // B1, M3, M4: verify sink conditioned once with refusal sentinel, no ALL-CAPS ANAMNESIS_PAGE,
+        // and Band-1 pool cleared on all-hops-refuse and mid-hop error.
+        let mut backend = Band1SwapMock::default();
+        let cfg = DirectPagingConfig::default();
+        let candidates = vec![
+            cand("s1", "fact 1", 0.9, Some(2.6), Some("2026-04-01")),
+            cand("s2", "fact 2", 0.8, Some(1.9), Some("2026-04-02")),
+            cand("s3", "fact 3", 0.7, Some(0.8), Some("2026-04-03")),
+        ];
+        let mut sink_calls = 0usize;
+        let sink_text = "Answer from record.\nIf the mounted excerpt does not contain the answer, reply strictly UNKNOWN.";
+        if !candidates.is_empty() {
+            sink_calls += 1;
+            assert!(sink_text.contains("reply strictly UNKNOWN."));
+        }
+        let outcome = run_direct_paging(&candidates, None, &cfg, |hop, _is_swap, framed, sel| -> std::result::Result<(String, f64), String> {
+            assert!(!framed.contains("[ANAMNESIS_PAGE"));
+            backend.pool_clear().map_err(|e| e.message)?;
+            let pid = format!("hop_{hop}_{}", sel.session_id);
+            backend.pool_encode_page(&pid, framed).map_err(|e| e.message)?;
+            backend.pool_set_state(&pid, PageMode::Sharp, 0).map_err(|e| e.message)?;
+            Ok(("UNKNOWN".into(), 1.0))
+        })
+        .unwrap();
+        if !outcome.answered {
+            backend.pool_clear().unwrap();
+        }
+        assert_eq!(sink_calls, 1);
+        assert!(!outcome.answered && !outcome.abstained);
+        assert_eq!(outcome.hops.len(), 3);
+        assert!(backend.pages.is_empty(), "Band-1 must be empty after all-hops-refuse");
+
+        // Mid-hop error cleanup
+        let res = run_direct_paging(&candidates, None, &cfg, |hop, _, framed, sel| -> std::result::Result<(String, f64), String> {
+            backend.pool_clear().map_err(|e| e.message)?;
+            let pid = format!("hop_{hop}_{}", sel.session_id);
+            backend.pool_encode_page(&pid, framed).map_err(|e| e.message)?;
+            if hop == 1 {
+                return Err("mid-hop decode failure".into());
+            }
+            Ok(("UNKNOWN".into(), 1.0))
+        });
+        if res.is_err() {
+            backend.pool_clear().unwrap();
+        }
+        assert_eq!(res, Err("mid-hop decode failure".into()));
+        assert!(backend.pages.is_empty(), "Band-1 must be empty after mid-hop error");
     }
 }

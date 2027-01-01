@@ -67,7 +67,7 @@ anamnesis repl|serve [--model <path-or-name>] [options]
   --allow-remote-control  Enable serve controls on a non-loopback listener
   --loom              Enable stateless Loom mode (/v1/completions, gates, aliases)
   --no-loom           Disable Loom mode (overrides loom = true in config.toml)
-  --direct-paging     Enable 3-hop cross-session direct-answer Band-1 pagination
+  --direct-paging     Enable 3-hop cross-session direct-answer Band-1 pagination (chat/REPL & /v1/completions n=1)
   --no-direct-paging  Disable direct-answer pagination (overrides [pagination].enabled)
   --max-hops <n>      Override [pagination].max_hops (1..=16, default 3)
   --help, --version
@@ -453,7 +453,13 @@ fn repl(e: &mut Engine, config: &mut config::Config) -> Result<()> {
                     history.push(("assistant".into(), scratch::strip_think(&a.text)));
                     let focus = if let Some(p) = &a.paging {
                         if p.abstained {
-                            format!("○ abstained ({} hop{})", p.hops.len(), if p.hops.len() == 1 { "" } else { "s" })
+                            "○ abstained (0 hops)".to_owned()
+                        } else if !p.answered {
+                            format!(
+                                "○ refused ({} hop{})",
+                                p.hops.len(),
+                                if p.hops.len() == 1 { "" } else { "s" }
+                            )
                         } else {
                             a.mount
                                 .pages

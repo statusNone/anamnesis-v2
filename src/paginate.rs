@@ -800,10 +800,10 @@ fn z_from_stats(score: f32, stats: Option<(f64, f64)>) -> f32 {
         return 0.0;
     }
     let z = ((f64::from(score) - mean) / std) as f32;
-    if z.is_finite() {
-        z
-    } else {
+    if !z.is_finite() || z == 0.0 {
         0.0
+    } else {
+        z
     }
 }
 
@@ -831,7 +831,8 @@ pub fn select_direct_candidates(
     bank_scores: Option<&[f32]>,
     cfg: &DirectPagingConfig,
 ) -> Vec<SelectedDirectCandidate> {
-    if candidates.is_empty() || cfg.max_hops == 0 || !cfg.min_z.is_finite() {
+    let max_hops = cfg.max_hops.min(HARD_MAX_PAGINATE_HOPS);
+    if candidates.is_empty() || max_hops == 0 || !cfg.min_z.is_finite() {
         return Vec::new();
     }
     let needs_stats = candidates.iter().any(|c| c.z_score.is_none());
@@ -867,25 +868,27 @@ pub fn select_direct_candidates(
         });
     }
 
+    let score_key = |s: f32| if s.is_finite() { s } else { f32::NEG_INFINITY };
     eligible.sort_by(|a, b| {
         b.z_score
             .total_cmp(&a.z_score)
-            .then_with(|| b.score.total_cmp(&a.score))
+            .then_with(|| score_key(b.score).total_cmp(&score_key(a.score)))
             .then_with(|| a.session_id.cmp(&b.session_id))
             .then_with(|| a.source_index.cmp(&b.source_index))
     });
 
     if !cfg.dedupe_by_session {
-        eligible.truncate(cfg.max_hops);
+        eligible.truncate(max_hops);
         return eligible;
     }
 
-    let mut seen = HashSet::with_capacity(cfg.max_hops.min(eligible.len()));
-    let mut selected = Vec::with_capacity(cfg.max_hops.min(eligible.len()));
+    let mut seen = HashSet::with_capacity(max_hops.min(eligible.len()));
+    let mut selected = Vec::with_capacity(max_hops.min(eligible.len()));
     for cand in eligible {
-        if seen.insert(cand.session_id.clone()) {
+        let keep = cand.session_id.trim().is_empty() || seen.insert(cand.session_id.clone());
+        if keep {
             selected.push(cand);
-            if selected.len() >= cfg.max_hops {
+            if selected.len() >= max_hops {
                 break;
             }
         }
@@ -907,16 +910,10 @@ fn sanitize_header_date(date: Option<&str>) -> Option<String> {
 }
 
 fn format_sigma(z_score: f32) -> String {
-    let z = if z_score.is_finite() {
-        if z_score == 0.0 {
-            0.0
-        } else {
-            z_score
-        }
-    } else {
-        0.0
-    };
-    if z >= 0.0 {
+    let z = if z_score.is_finite() { z_score } else { 0.0 };
+    if z.abs() < 0.05 {
+        "+0.0σ".into()
+    } else if z > 0.0 {
         format!("+{z:.1}σ")
     } else {
         format!("{z:.1}σ")
@@ -970,19 +967,19 @@ pub fn format_framed_viewport(
 
 /// Strict refusal detector for direct-answer Band-1 pagination.
 ///
-/// Strips any completed `<think>...</think>` prefix, trims ASCII whitespace and trailing
-/// `.`/`!`, collapses internal ASCII whitespace, lowercases, and matches strictly `"unknown"`
+/// Strips any completed `<think>...</think>` prefix, trims Unicode whitespace and trailing
+/// `.`/`!`, collapses internal Unicode whitespace, lowercases, and matches strictly `"unknown"`
 /// or `"not present"` as the full normalized answer. Sentences such as
 /// `"The unknown port is 8080"` return `false`.
 pub fn is_refusal_answer(text: &str) -> bool {
     let answer = text
         .rsplit_once("</think>")
         .map_or(text, |(_, tail)| tail);
-    let mut trimmed = answer.trim_matches(|c: char| c.is_ascii_whitespace());
+    let mut trimmed = answer.trim_matches(char::is_whitespace);
     loop {
         let next = trimmed
             .trim_end_matches(['.', '!'])
-            .trim_end_matches(|c: char| c.is_ascii_whitespace());
+            .trim_end_matches(char::is_whitespace);
         if next.len() == trimmed.len() {
             break;
         }
@@ -991,7 +988,7 @@ pub fn is_refusal_answer(text: &str) -> bool {
     let mut normalized = String::with_capacity(trimmed.len());
     let mut prev_space = false;
     for ch in trimmed.chars() {
-        if ch.is_ascii_whitespace() {
+        if ch.is_whitespace() {
             if !prev_space && !normalized.is_empty() {
                 normalized.push(' ');
                 prev_space = true;
@@ -1086,7 +1083,9 @@ where
     Ok(DirectPagingOutcome {
         answer: last_answer,
         answered: false,
-        abstained: true,
+        // Distinguish exhausted multi-hop refusal (`abstained: false`, `hops.len() > 0`)
+        // from the 0-mount silence guard (`abstained: true`, `hops.is_empty()`).
+        abstained: false,
         winning_hop: None,
         hops,
     })

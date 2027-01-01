@@ -11,8 +11,7 @@ use super::{
     Options, Result,
 };
 use anamnesis_v2::{
-    format_memory_page, run_direct_paging, DirectPagingCandidate, DirectPagingConfig,
-    DirectPagingOutcome,
+    run_direct_paging, DirectPagingCandidate, DirectPagingConfig, DirectPagingOutcome,
 };
 use fovea_kv::{
     ArchKind, Config, FoveaKv, GenConfig, PageMode, StopReason, FOVEA_KV_CAP_ELASTIC_LOOPS,
@@ -22,6 +21,19 @@ use fovea_kv::{
 /// Minimal shared position-0 sink conditioned identically in Band-1 and Band-2
 /// on sink-sensitive spines so `prefix_len = 0` never turns `[` into a rogue sink.
 const NEUTRAL_RAW_SINK: &str = "\n";
+
+/// Calm Band-0 refusal contract appended only in direct-paging mode so models emit the
+/// strict `UNKNOWN` sentinel when a mounted excerpt lacks the answer (`#368` / `#369`).
+pub(super) const DIRECT_PAGING_REFUSAL_HINT: &str =
+    "\nIf the mounted excerpt does not contain the answer, reply strictly UNKNOWN.";
+
+pub(super) fn direct_paging_system(system: &str) -> String {
+    if system.contains(DIRECT_PAGING_REFUSAL_HINT.trim()) {
+        system.to_owned()
+    } else {
+        format!("{system}{DIRECT_PAGING_REFUSAL_HINT}")
+    }
+}
 
 fn is_sink_sensitive(
     nope_flag: bool,
@@ -194,8 +206,11 @@ pub struct RawCompletion {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub mount: Mounts,
+    pub paging: Option<DirectPagingSummary>,
     pub report: GateReport,
 }
+
+type RawHopMeta = (u32, u64, RawChoice, Vec<(String, Vec<StepLogprob>)>, String);
 
 impl Engine {
     pub fn backend_lib_display(&self) -> Option<&str> {
@@ -409,6 +424,16 @@ impl Engine {
             swa_window,
             self.kv.backend_caps(),
         );
+        if self.opts.direct_paging && req.n == 1 && req.max_tokens > 0 {
+            if let Some(plan) = self.lib.plan_direct_paging(
+                &mut self.kv,
+                &req.prompt,
+                &self.opts.direct_paging_cfg,
+                Some(gate),
+            )? {
+                return self.complete_raw_direct_paged(req, plan, sink_sensitive, emit);
+            }
+        }
         let may_mount = gate.recall != RecallMode::Off
             && (gate.recall == RecallMode::Auto
                 || gate.mounts.iter().any(|m| m.focus != FocusMode::Off));
@@ -431,146 +456,314 @@ impl Engine {
             u64::from(sink_len) + self.kv.tokenize(&req.prompt, false)?.len() as u64;
         let mut choices = Vec::with_capacity(req.n);
         let mut total_gen_tokens = 0u64;
-        let base_offset = if req.echo { req.prompt.len() } else { 0 };
         for choice_idx in 0..req.n {
-            let mut text = if req.echo {
-                req.prompt.clone()
-            } else {
-                String::new()
-            };
-            if req.echo && req.stream {
-                emit(choice_idx, &req.prompt, &[], None)?;
-            }
-            let mut choice_lp = req.logprobs.map(|top_k| ChoiceLogprobs {
-                steps: Vec::new(),
-                top_k,
-            });
-            let mut tokens = 0u64;
-            let mut finish: &'static str = "length";
-            if req.max_tokens > 0 {
-                // Reuse the exact same resolved Band-1 mount state across all sibling continuations.
-                self.kv.stream_begin(&req.prompt)?;
-                let mut pending = Vec::new();
-                let mut pending_lps: Vec<StepLogprob> = Vec::new();
-                let mut holdback = HoldbackBuffer::default();
-                let mut generated = String::new();
-                let seed_base = 1337u64.wrapping_add((choice_idx as u64).wrapping_mul(1_000_003));
-                let mut stopped_by_seq = false;
-                while tokens < u64::from(req.max_tokens) {
-                    let logits = if req.logprobs.is_some() || self.tap.is_some() {
-                        self.kv.get_logits()?
-                    } else {
-                        Vec::new()
-                    };
-                    let cfg = GenConfig {
-                        max_tokens: 1,
-                        temperature: req.temperature,
-                        top_p: req.top_p,
-                        seed: seed_base.wrapping_add(tokens),
-                        capture_gaze: false,
-                        capture_wsig: self.tap.is_some(),
-                        capture_eplh: false,
-                        ..Default::default()
-                    };
-                    let g = self.kv.stream_generate(&cfg)?;
-                    for &id in &g.token_ids {
-                        let step_lp = if let Some(top_k) = req.logprobs {
-                            let lp = compute_step_logprob(
-                                &logits,
-                                id,
-                                top_k,
-                                base_offset + generated.len() + holdback.held.len(),
-                                |tid| Ok(self.kv.detokenize(&[tid])?),
-                            )?;
-                            Some(lp)
-                        } else {
-                            None
-                        };
-                        tokens += 1;
-                        if let Some(tap) = &mut self.tap {
-                            tap.token(id, &g, &logits, req.temperature)?;
-                        }
-                        pending.push(id);
-                        if let Some(lp) = step_lp {
-                            pending_lps.push(lp);
-                        }
-                        let s = self.kv.detokenize(&pending)?;
-                        if !s.ends_with('\u{fffd}') {
-                            pending.clear();
-                            let steps = std::mem::take(&mut pending_lps);
-                            holdback.push(&s, steps);
-                            let (emitted, committed_steps, matched_stop) =
-                                holdback.take_safe(&req.stop);
-                            if !emitted.is_empty() || !committed_steps.is_empty() {
-                                generated.push_str(&emitted);
-                                text.push_str(&emitted);
-                                if req.stream {
-                                    emit(choice_idx, &emitted, &committed_steps, None)?;
-                                }
-                                if let Some(clp) = &mut choice_lp {
-                                    clp.steps.extend(committed_steps);
-                                }
-                            }
-                            if matched_stop {
-                                finish = "stop";
-                                stopped_by_seq = true;
-                                break;
-                            }
-                        }
-                    }
-                    if stopped_by_seq {
-                        break;
-                    }
-                    if g.stop_reason != StopReason::MaxTokens || g.token_ids.is_empty() {
-                        if g.stop_reason == StopReason::Eog {
-                            finish = "stop";
-                        } else if g.stop_reason == StopReason::StopSeq {
-                            finish = "stop";
-                            stopped_by_seq = true;
-                        }
-                        break;
-                    }
-                }
-                if should_flush_pending(!pending.is_empty(), stopped_by_seq) {
-                    let s = self.kv.detokenize(&pending)?;
-                    let steps = std::mem::take(&mut pending_lps);
-                    holdback.push(&s, steps);
-                }
-                if !holdback.is_empty() {
-                    let (emitted, committed_steps, matched_stop) = holdback.flush_all(&req.stop);
-                    if matched_stop {
-                        finish = "stop";
-                    }
-                    if !emitted.is_empty() || !committed_steps.is_empty() {
-                        generated.push_str(&emitted);
-                        text.push_str(&emitted);
-                        if req.stream {
-                            emit(choice_idx, &emitted, &committed_steps, None)?;
-                        }
-                        if let Some(clp) = &mut choice_lp {
-                            clp.steps.extend(committed_steps);
-                        }
-                    }
-                }
-                self.kv.stream_reset()?;
-            }
-            if req.stream {
-                emit(choice_idx, "", &[], Some(finish))?;
-            }
+            let (choice, tokens, _) = self.decode_raw_choice(req, choice_idx, emit)?;
             total_gen_tokens += tokens;
-            choices.push(RawChoice {
-                index: choice_idx,
-                text,
-                finish,
-                logprobs: choice_lp,
-            });
+            choices.push(choice);
         }
         Ok(RawCompletion {
             choices,
             prompt_tokens,
             completion_tokens: total_gen_tokens,
             mount: gated.mount,
+            paging: None,
             report: gated.report,
+        })
+    }
+    fn decode_raw_choice(
+        &mut self,
+        req: &CompletionRequest,
+        choice_idx: usize,
+        emit: &mut impl FnMut(usize, &str, &[StepLogprob], Option<&'static str>) -> Result<()>,
+    ) -> Result<(RawChoice, u64, String)> {
+        let base_offset = if req.echo { req.prompt.len() } else { 0 };
+        let mut text = if req.echo {
+            req.prompt.clone()
+        } else {
+            String::new()
+        };
+        if req.echo && req.stream {
+            emit(choice_idx, &req.prompt, &[], None)?;
+        }
+        let mut choice_lp = req.logprobs.map(|top_k| ChoiceLogprobs {
+            steps: Vec::new(),
+            top_k,
+        });
+        let mut tokens = 0u64;
+        let mut finish: &'static str = "length";
+        let mut generated = String::new();
+        if req.max_tokens > 0 {
+            // Reuse the exact same resolved Band-1 mount state across all sibling continuations.
+            self.kv.stream_begin(&req.prompt)?;
+            let mut pending = Vec::new();
+            let mut pending_lps: Vec<StepLogprob> = Vec::new();
+            let mut holdback = HoldbackBuffer::default();
+            let seed_base = 1337u64.wrapping_add((choice_idx as u64).wrapping_mul(1_000_003));
+            let mut stopped_by_seq = false;
+            while tokens < u64::from(req.max_tokens) {
+                let logits = if req.logprobs.is_some() || self.tap.is_some() {
+                    self.kv.get_logits()?
+                } else {
+                    Vec::new()
+                };
+                let cfg = GenConfig {
+                    max_tokens: 1,
+                    temperature: req.temperature,
+                    top_p: req.top_p,
+                    seed: seed_base.wrapping_add(tokens),
+                    capture_gaze: false,
+                    capture_wsig: self.tap.is_some(),
+                    capture_eplh: false,
+                    ..Default::default()
+                };
+                let g = self.kv.stream_generate(&cfg)?;
+                for &id in &g.token_ids {
+                    let step_lp = if let Some(top_k) = req.logprobs {
+                        let lp = compute_step_logprob(
+                            &logits,
+                            id,
+                            top_k,
+                            base_offset + generated.len() + holdback.held.len(),
+                            |tid| Ok(self.kv.detokenize(&[tid])?),
+                        )?;
+                        Some(lp)
+                    } else {
+                        None
+                    };
+                    tokens += 1;
+                    if let Some(tap) = &mut self.tap {
+                        tap.token(id, &g, &logits, req.temperature)?;
+                    }
+                    pending.push(id);
+                    if let Some(lp) = step_lp {
+                        pending_lps.push(lp);
+                    }
+                    let s = self.kv.detokenize(&pending)?;
+                    if !s.ends_with('\u{fffd}') {
+                        pending.clear();
+                        let steps = std::mem::take(&mut pending_lps);
+                        holdback.push(&s, steps);
+                        let (emitted, committed_steps, matched_stop) =
+                            holdback.take_safe(&req.stop);
+                        if !emitted.is_empty() || !committed_steps.is_empty() {
+                            generated.push_str(&emitted);
+                            text.push_str(&emitted);
+                            if req.stream {
+                                emit(choice_idx, &emitted, &committed_steps, None)?;
+                            }
+                            if let Some(clp) = &mut choice_lp {
+                                clp.steps.extend(committed_steps);
+                            }
+                        }
+                        if matched_stop {
+                            finish = "stop";
+                            stopped_by_seq = true;
+                            break;
+                        }
+                    }
+                }
+                if stopped_by_seq {
+                    break;
+                }
+                if g.stop_reason != StopReason::MaxTokens || g.token_ids.is_empty() {
+                    if g.stop_reason == StopReason::Eog {
+                        finish = "stop";
+                    } else if g.stop_reason == StopReason::StopSeq {
+                        finish = "stop";
+                        stopped_by_seq = true;
+                    }
+                    break;
+                }
+            }
+            if should_flush_pending(!pending.is_empty(), stopped_by_seq) {
+                let s = self.kv.detokenize(&pending)?;
+                let steps = std::mem::take(&mut pending_lps);
+                holdback.push(&s, steps);
+            }
+            if !holdback.is_empty() {
+                let (emitted, committed_steps, matched_stop) = holdback.flush_all(&req.stop);
+                if matched_stop {
+                    finish = "stop";
+                }
+                if !emitted.is_empty() || !committed_steps.is_empty() {
+                    generated.push_str(&emitted);
+                    text.push_str(&emitted);
+                    if req.stream {
+                        emit(choice_idx, &emitted, &committed_steps, None)?;
+                    }
+                    if let Some(clp) = &mut choice_lp {
+                        clp.steps.extend(committed_steps);
+                    }
+                }
+            }
+            self.kv.stream_reset()?;
+        }
+        if req.stream {
+            emit(choice_idx, "", &[], Some(finish))?;
+        }
+        Ok((
+            RawChoice {
+                index: choice_idx,
+                text,
+                finish,
+                logprobs: choice_lp,
+            },
+            tokens,
+            generated,
+        ))
+    }
+    fn complete_raw_direct_paged(
+        &mut self,
+        req: &CompletionRequest,
+        plan: super::catalog::DirectPagingPlan,
+        sink_sensitive: bool,
+        emit: &mut impl FnMut(usize, &str, &[StepLogprob], Option<&'static str>) -> Result<()>,
+    ) -> Result<RawCompletion> {
+        let cfg = self.opts.direct_paging_cfg;
+        let report = plan
+            .report
+            .ok_or("missing gate report for direct-paged completion")?;
+        if plan.hops.is_empty() {
+            // 0-mount silence guard: keep raw completion unwrapped and run 1 closed-book pass.
+            let sink_len = self.kv.set_sinks_text("")?;
+            let prompt_tokens =
+                u64::from(sink_len) + self.kv.tokenize(&req.prompt, false)?.len() as u64;
+            let (choice, tokens, _) = self.decode_raw_choice(req, 0, emit)?;
+            return Ok(RawCompletion {
+                choices: vec![choice],
+                prompt_tokens,
+                completion_tokens: tokens,
+                mount: Mounts {
+                    void: plan.void_score,
+                    skipped: true,
+                    ..Default::default()
+                },
+                paging: Some(DirectPagingSummary {
+                    enabled: true,
+                    abstained: true,
+                    answered: false,
+                    max_hops: cfg.max_hops,
+                    header_style: cfg.header_style.as_str(),
+                    min_z: cfg.min_z,
+                    winning_hop: None,
+                    hops: Vec::new(),
+                }),
+                report,
+            });
+        }
+        let sink_text = if sink_sensitive {
+            direct_paging_system(NEUTRAL_RAW_SINK)
+        } else {
+            DIRECT_PAGING_REFUSAL_HINT.trim_start().to_owned()
+        };
+        let sink_len = self.kv.set_sinks_text(&sink_text)?;
+        let hop_prompt_tokens =
+            u64::from(sink_len) + self.kv.tokenize(&req.prompt, false)?.len() as u64;
+        let mut hop_meta: Vec<RawHopMeta> = Vec::new();
+        let res = execute_direct_paging_hops(
+            &plan.hops,
+            &cfg,
+            |hop_plan, _hop_idx, _is_swap, framed| {
+                self.kv.stream_reset()?;
+                let swap_start = Instant::now();
+                self.kv.pool_clear()?;
+                let meta = self.kv.pool_encode_page(&hop_plan.page_id, framed)?;
+                self.kv
+                    .pool_set_state(&hop_plan.page_id, PageMode::Sharp, 0)?;
+                let op_us = swap_start.elapsed().as_secs_f64() * 1_000_000.0;
+                let mut buffered: Vec<(String, Vec<StepLogprob>)> = Vec::new();
+                let mut collect =
+                    |_idx: usize, piece: &str, lps: &[StepLogprob], finish: Option<&'static str>| {
+                        if super::http::is_stopping() {
+                            return Err("server stopping".into());
+                        }
+                        if finish.is_none() && (!piece.is_empty() || !lps.is_empty()) {
+                            buffered.push((piece.to_owned(), lps.to_vec()));
+                        }
+                        Ok(())
+                    };
+                let (choice, tokens, generated) =
+                    self.decode_raw_choice(req, 0, &mut collect)?;
+                let page_label = format!("{}:{}@SHARP", hop_plan.id.pack_id, hop_plan.rel_path);
+                hop_meta.push((meta.n_tokens, tokens, choice, buffered, page_label));
+                Ok((generated, op_us))
+            },
+        );
+        let (outcome, hop_plans) = match res {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = self.kv.pool_clear();
+                return Err(err);
+            }
+        };
+        if !outcome.answered {
+            let _ = self.kv.pool_clear();
+        }
+        let chosen_idx = outcome
+            .winning_hop
+            .unwrap_or_else(|| outcome.hops.len().saturating_sub(1));
+        let total_gen_tokens: u64 = hop_meta.iter().map(|m| m.1).sum();
+        let total_prompt_tokens = hop_prompt_tokens.saturating_mul(outcome.hops.len() as u64);
+        let total_op_us: f64 = outcome.hops.iter().map(|h| h.op_us).sum();
+        let hops_summary = outcome
+            .hops
+            .iter()
+            .zip(hop_meta.iter())
+            .map(|(h, (saved, _, _, _, label))| DirectPagingHopSummary {
+                hop: h.hop_one_based,
+                total_hops: h.total_hops,
+                session_id: h.session_id.clone(),
+                page: label.clone(),
+                z_score: h.z_score,
+                tier: h.tier.as_str(),
+                header: h.header.clone(),
+                is_swap: h.is_swap,
+                refused: h.refused,
+                op_us: h.op_us,
+                tokens_saved: *saved,
+            })
+            .collect();
+        let (win_saved, _, win_choice, win_buffered, win_label) = hop_meta.swap_remove(chosen_idx);
+        if req.stream {
+            for (piece, lps) in &win_buffered {
+                emit(0, piece, lps, None)?;
+            }
+            emit(0, "", &[], Some(win_choice.finish))?;
+        }
+        let win_plan = &hop_plans[outcome.hops[chosen_idx].source_index];
+        let summary = DirectPagingSummary {
+            enabled: true,
+            abstained: outcome.abstained,
+            answered: outcome.answered,
+            max_hops: cfg.max_hops,
+            header_style: cfg.header_style.as_str(),
+            min_z: cfg.min_z,
+            winning_hop: outcome.winning_hop,
+            hops: hops_summary,
+        };
+        let mount = Mounts {
+            pages: if outcome.answered {
+                vec![win_label]
+            } else {
+                Vec::new()
+            },
+            ids: if outcome.answered {
+                vec![win_plan.page_id.clone()]
+            } else {
+                Vec::new()
+            },
+            saved: if outcome.answered { win_saved } else { 0 },
+            us: total_op_us.round().max(0.0) as u128,
+            void: plan.void_score,
+            skipped: false,
+        };
+        Ok(RawCompletion {
+            choices: vec![win_choice],
+            prompt_tokens: total_prompt_tokens,
+            completion_tokens: total_gen_tokens,
+            mount,
+            paging: Some(summary),
+            report,
         })
     }
     fn generate(
@@ -759,42 +952,12 @@ impl Engine {
         emit: &mut impl FnMut(&str) -> Result<()>,
     ) -> Result<(Answer, Option<GateReport>)> {
         let cfg = self.opts.direct_paging_cfg;
-        let sink_text = sink(system, local_python);
-        let mut hop_meta: Vec<(u32, u64, u64, Duration, &'static str, String)> = Vec::new();
-        let (outcome, hop_plans) = execute_direct_paging_hops(
-            &plan.hops,
-            &cfg,
-            |hop_plan, _hop_idx, _is_swap, framed| {
-                self.kv.stream_reset()?;
-                let swap_start = Instant::now();
-                self.kv.pool_clear()?;
-                let sink_len = self.kv.set_sinks_text(&sink_text)?;
-                let formatted = format_memory_page(
-                    hop_plan.birth_role,
-                    &hop_plan.source,
-                    framed.as_bytes(),
-                );
-                let meta = self.kv.pool_encode_page(&hop_plan.page_id, &formatted)?;
-                self.kv
-                    .pool_set_state(&hop_plan.page_id, PageMode::Sharp, 0)?;
-                let op_us = swap_start.elapsed().as_secs_f64() * 1_000_000.0;
-                let mut hop_buf = String::new();
-                let mut collect = |s: &str| {
-                    hop_buf.push_str(s);
-                    Ok(())
-                };
-                let (text, prompt_tokens, tokens, elapsed, finish) =
-                    self.decode_loop(prompt, budget, local_python, sink_len, &mut collect)?;
-                let page_label = format!("{}:{}@SHARP", hop_plan.id.pack_id, hop_plan.rel_path);
-                hop_meta.push((meta.n_tokens, prompt_tokens, tokens, elapsed, finish, page_label));
-                Ok((text, op_us))
-            },
-        )?;
-        if outcome.hops.is_empty() {
+        let base_sink_text = sink(system, local_python);
+        if plan.hops.is_empty() {
             // Natural z > min_z silence guard abstained with 0 mounts: run one clean closed-book pass.
             self.kv.stream_reset()?;
             self.kv.pool_clear()?;
-            let sink_len = self.kv.set_sinks_text(&sink_text)?;
+            let sink_len = self.kv.set_sinks_text(&base_sink_text)?;
             let (final_text, prompt_tokens, tokens, elapsed, finish) =
                 self.decode_loop(prompt, budget, local_python, sink_len, emit)?;
             let summary = DirectPagingSummary {
@@ -824,16 +987,58 @@ impl Engine {
                 plan.report,
             ));
         }
+        // Condition Band-0 ONCE with the calm refusal contract BEFORE the timed per-hop loop.
+        let paged_sink_text = sink(&direct_paging_system(system), local_python);
+        let sink_len = self.kv.set_sinks_text(&paged_sink_text)?;
+        let mut hop_meta: Vec<(u32, u64, u64, Duration, &'static str, String)> = Vec::new();
+        let res = execute_direct_paging_hops(
+            &plan.hops,
+            &cfg,
+            |hop_plan, _hop_idx, _is_swap, framed| {
+                self.kv.stream_reset()?;
+                let swap_start = Instant::now();
+                self.kv.pool_clear()?;
+                // Mount #368's calm lowercase framed viewport directly (no ALL-CAPS ANAMNESIS_PAGE).
+                let meta = self.kv.pool_encode_page(&hop_plan.page_id, framed)?;
+                self.kv
+                    .pool_set_state(&hop_plan.page_id, PageMode::Sharp, 0)?;
+                let op_us = swap_start.elapsed().as_secs_f64() * 1_000_000.0;
+                let mut cancel_check = |_: &str| {
+                    if super::http::is_stopping() {
+                        Err("server stopping".into())
+                    } else {
+                        Ok(())
+                    }
+                };
+                let (text, prompt_tokens, tokens, elapsed, finish) =
+                    self.decode_loop(prompt, budget, local_python, sink_len, &mut cancel_check)?;
+                let page_label = format!("{}:{}@SHARP", hop_plan.id.pack_id, hop_plan.rel_path);
+                hop_meta.push((meta.n_tokens, prompt_tokens, tokens, elapsed, finish, page_label));
+                Ok((text, op_us))
+            },
+        );
+        let (outcome, hop_plans) = match res {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = self.kv.pool_clear();
+                return Err(err);
+            }
+        };
+        if !outcome.answered {
+            let _ = self.kv.pool_clear();
+        }
         if !outcome.answer.is_empty() {
             emit(&outcome.answer)?;
         }
         let chosen_idx = outcome
             .winning_hop
             .unwrap_or_else(|| outcome.hops.len().saturating_sub(1));
-        let (win_saved, win_prompt, win_tokens, win_elapsed, win_finish, win_label) =
-            &hop_meta[chosen_idx];
+        let (win_saved, _, _, _, win_finish, win_label) = &hop_meta[chosen_idx];
         let win_plan = &hop_plans[outcome.hops[chosen_idx].source_index];
         let total_op_us: f64 = outcome.hops.iter().map(|h| h.op_us).sum();
+        let total_prompt_tokens: u64 = hop_meta.iter().map(|m| m.1).sum();
+        let total_completion_tokens: u64 = hop_meta.iter().map(|m| m.2).sum();
+        let total_elapsed: Duration = hop_meta.iter().map(|m| m.3).sum();
         let hops_summary = outcome
             .hops
             .iter()
@@ -883,9 +1088,9 @@ impl Engine {
                 text: outcome.answer,
                 mount,
                 paging: Some(summary),
-                prompt: *win_prompt,
-                tokens: *win_tokens,
-                speed: *win_tokens as f64 / win_elapsed.as_secs_f64().max(f64::EPSILON),
+                prompt: total_prompt_tokens,
+                tokens: total_completion_tokens,
+                speed: total_completion_tokens as f64 / total_elapsed.as_secs_f64().max(f64::EPSILON),
                 finish: win_finish,
             },
             plan.report,
@@ -1159,8 +1364,11 @@ mod tests {
 
     #[test]
     fn direct_paging_hops_helper_swaps_and_abstain() {
-        use super::{execute_direct_paging_hops, DirectPagingHopPlan, DirectPagingHopSummary, DirectPagingSummary};
-        use anamnesis_v2::{BirthRole, DirectPagingConfig, PackPointerId, PointerId, SourceRef, ViewportHeaderStyle};
+        use super::{
+            direct_paging_system, execute_direct_paging_hops, DirectPagingHopPlan,
+            DirectPagingHopSummary, DirectPagingSummary, DIRECT_PAGING_REFUSAL_HINT,
+        };
+        use anamnesis_v2::{DirectPagingConfig, PackPointerId, PointerId, ViewportHeaderStyle};
 
         let make_plan = |session: &str, rel: &str, excerpt: &str, z: f32| DirectPagingHopPlan {
             id: PackPointerId {
@@ -1170,20 +1378,16 @@ mod tests {
             session_id: session.into(),
             page_id: format!("pack1_{session}"),
             rel_path: rel.into(),
-            birth_role: BirthRole::External,
-            source: SourceRef::LocalFile {
-                whole_file: true,
-                root_id: "ws".into(),
-                rel_path: rel.into(),
-                byte_start: 0,
-                byte_end: excerpt.len() as u64,
-                expected_sha256: [0; 32],
-            },
             excerpt: excerpt.into(),
             score: z,
             z_score: z,
             date: Some("2026-04-12".into()),
         };
+
+        // B1: Band-0 refusal contract appended idempotently
+        let sys = direct_paging_system("Answer from the current record when available.");
+        assert!(sys.contains(DIRECT_PAGING_REFUSAL_HINT.trim()));
+        assert_eq!(direct_paging_system(&sys), sys);
 
         let cfg = DirectPagingConfig::default();
         let plans = vec![
@@ -1192,6 +1396,8 @@ mod tests {
         ];
         let mut seen = Vec::new();
         let (outcome, _) = execute_direct_paging_hops(&plans, &cfg, |p, idx, is_swap, framed| {
+            // M4: mounted payload uses calm lowercase header with ZERO [ANAMNESIS_PAGE wrapper
+            assert!(!framed.contains("[ANAMNESIS_PAGE"));
             seen.push((p.session_id.clone(), idx, is_swap, framed.to_string()));
             if idx == 0 {
                 Ok(("UNKNOWN.".into(), 2.1))
@@ -1207,6 +1413,14 @@ mod tests {
         assert!(seen[1].2);
         assert!(seen[0].3.starts_with("[excerpt 1/2 | 2026-04-12 | match: strong (+2.6σ)]\n"));
         assert!(seen[1].3.starts_with("[excerpt 2/2 | 2026-04-12 | match: moderate (+1.8σ)]\n"));
+
+        // H1: Exhausted refusal reports answered=false, abstained=false
+        let (refused_out, _) = execute_direct_paging_hops(&plans, &cfg, |_, _, _, _| {
+            Ok(("UNKNOWN".into(), 1.0))
+        })
+        .unwrap();
+        assert!(!refused_out.answered && !refused_out.abstained);
+        assert_eq!(refused_out.hops.len(), 2);
 
         // Silence guard abstains with 0 calls
         let low = vec![make_plan("pack1:low.txt", "low.txt", "noise", 0.0)];

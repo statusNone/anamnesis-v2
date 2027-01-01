@@ -228,9 +228,9 @@ For precomputed signatures, pass `&[(&str, Option<&[f32]>)]` to `engine.search_h
 - **3-Hop Cross-Session Direct-Answer Band-1 Pagination (`#368` / `#369`):**
   - `DirectPagingConfig` defaults to `max_hops = 3`, `min_z = 0.0`, `header_style = ViewportHeaderStyle::CalmCloseness`, and `dedupe_by_session = true` (CLI `[pagination].enabled` defaults to `false` for backwards compatibility).
   - `compute_z_scores` computes corpus-relative population z-scores using `f64` accumulators (returning `0.0` on non-finite, constant, or empty banks).
-  - `select_direct_candidates` filters out `!z.is_finite() || z <= min_z`, sorts deterministically by descending `(z_score, score)`, deduplicates by `session_id`, and caps at `max_hops`.
-  - `format_viewport_header` / `format_framed_viewport` emit calm lowercase headers (`[excerpt {k}/{total} | {date} | match: strong|moderate|tentative (+{z:.1}σ)]` or `[excerpt {k}/{total} | {date}]`), omitting ` | {date}` when absent.
-  - `run_direct_paging` mounts Hop `1` fresh and Hops `2..K` as swaps, stops on the first non-refusal answer, advances only on strict full-answer `"unknown"` / `"not present"` refusals (`is_refusal_answer`), abstains with `0` mounts when `0` candidates pass the silence guard, and propagates backend errors fail-closed.
+  - `select_direct_candidates` filters out `!z.is_finite() || z <= min_z`, sorts deterministically by descending `(z_score, score)` (sanitizing non-finite `score` to `NEG_INFINITY`), deduplicates by non-empty `session_id`, and clamps/caps at `max_hops.min(HARD_MAX_PAGINATE_HOPS)`.
+  - `format_viewport_header` / `format_framed_viewport` emit calm lowercase headers (`[excerpt {k}/{total} | {date} | match: strong|moderate|tentative (+{z:.1}σ)]` or `[excerpt {k}/{total} | {date}]`), omitting ` | {date}` when absent and normalizing `|z| < 0.05` to `+0.0σ`.
+  - `run_direct_paging` mounts Hop `1` fresh and Hops `2..K` as swaps, stops on the first non-refusal answer, advances only on strict full-answer `"unknown"` / `"not present"` refusals (`is_refusal_answer`, Unicode whitespace-safe), reports `abstained: true` strictly for the `0`-mount silence guard (`abstained: false, answered: false` when all `K` hops ran and refused), and propagates backend errors fail-closed. In the CLI (`repl`, `/v1/chat/completions`, and `/v1/completions` when `n == 1`), direct-paging mounts the calm framed viewport directly without an `[ANAMNESIS_PAGE` wrapper and conditions Band-0 once with the concise refusal sentinel instruction.
 
 ## Backend integration
 

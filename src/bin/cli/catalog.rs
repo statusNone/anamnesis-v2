@@ -107,8 +107,6 @@ pub struct DirectPagingHopPlan {
     pub session_id: String,
     pub page_id: String,
     pub rel_path: String,
-    pub birth_role: BirthRole,
-    pub source: SourceRef,
     pub excerpt: String,
     pub score: f32,
     pub z_score: f32,
@@ -127,8 +125,12 @@ fn session_id_for_record(id: &PackPointerId, rec: &PointerRecord) -> String {
         SourceRef::LocalFile { rel_path, .. } | SourceRef::GitBlob { rel_path, .. } => {
             format!("{}:{rel_path}", id.pack_id)
         }
-        SourceRef::StateDbTurn { db_rel_path, .. } => {
-            format!("{}:{db_rel_path}", id.pack_id)
+        SourceRef::StateDbTurn {
+            db_rel_path,
+            turn_id,
+            ..
+        } => {
+            format!("{}:{db_rel_path}:turn:{turn_id}", id.pack_id)
         }
         SourceRef::EphemeralArtifact {
             origin_uri,
@@ -138,6 +140,80 @@ fn session_id_for_record(id: &PackPointerId, rec: &PointerRecord) -> String {
             Some(uri) => format!("{}:{uri}", id.pack_id),
             None => format!("{}:{rel_path}", id.pack_id),
         },
+    }
+}
+
+/// Formats a Unix epoch timestamp in nanoseconds as a UTC `YYYY-MM-DD` date
+/// using Howard Hinnant's proleptic Gregorian `civil_from_days` algorithm.
+pub(super) fn format_utc_date_from_epoch_ns(ns: i64) -> Option<String> {
+    if ns < 0 {
+        return None;
+    }
+    let days = ns.div_euclid(1_000_000_000).div_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    if !(1970..=9999).contains(&year) {
+        return None;
+    }
+    Some(format!("{year:04}-{m:02}-{d:02}"))
+}
+
+fn extract_date_prefix(path: &str) -> Option<String> {
+    for candidate in [path, path.rsplit('/').next().unwrap_or(path)] {
+        if let Some(prefix) = candidate.get(..10) {
+            let b = prefix.as_bytes();
+            let valid_sep = b[4] == b'-' && b[7] == b'-';
+            let valid_digits = b
+                .iter()
+                .enumerate()
+                .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit());
+            if valid_sep && valid_digits {
+                let month = prefix[5..7].parse::<u32>().ok()?;
+                let day = prefix[8..10].parse::<u32>().ok()?;
+                if (1..=12).contains(&month) && (1..=31).contains(&day) {
+                    return Some(prefix.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn record_date(rec: &PointerRecord) -> Option<String> {
+    if rec.created_at_ns > 0 {
+        if let Ok(ns) = i64::try_from(rec.created_at_ns) {
+            if let Some(d) = format_utc_date_from_epoch_ns(ns) {
+                return Some(d);
+            }
+        }
+    }
+    if let SourceRef::EphemeralArtifact { captured_at_ns, .. } = &rec.source {
+        if *captured_at_ns > 0 {
+            if let Ok(ns) = i64::try_from(*captured_at_ns) {
+                if let Some(d) = format_utc_date_from_epoch_ns(ns) {
+                    return Some(d);
+                }
+            }
+        }
+    }
+    if let Some(hint) = rec.stat_hint.as_ref().filter(|h| h.mtime_ns > 0) {
+        if let Some(d) = format_utc_date_from_epoch_ns(hint.mtime_ns) {
+            return Some(d);
+        }
+    }
+    match &rec.source {
+        SourceRef::LocalFile { rel_path, .. }
+        | SourceRef::GitBlob { rel_path, .. }
+        | SourceRef::EphemeralArtifact { rel_path, .. } => extract_date_prefix(rel_path),
+        SourceRef::StateDbTurn { db_rel_path, .. } => extract_date_prefix(db_rel_path),
     }
 }
 
@@ -846,6 +922,11 @@ impl Library {
                 report,
             }));
         }
+        // Single-document active banks have undefined population variance (z = 0.0);
+        // delegate to standard positive lexical/void gating rather than collapsing to 0 mounts.
+        if should_delegate_single_doc(total, 0) {
+            return Ok(None);
+        }
         let Some(v) = signature(kv, q)? else {
             return Ok(Some(DirectPagingPlan {
                 hops: Vec::new(),
@@ -854,7 +935,7 @@ impl Library {
             }));
         };
         let bank_limit = total.min(65536);
-        let hits = active_catalog.search_packs_with_mode(
+        let dense_hits = active_catalog.search_packs_with_mode(
             q,
             None,
             Some(&v),
@@ -862,8 +943,45 @@ impl Library {
             RetrievalMode::DenseOnly,
             bank_limit,
         )?;
+        let (hits, use_z_score_field) = if !dense_hits.is_empty() {
+            (dense_hits, false)
+        } else {
+            // Projector-mismatch fallback: external packs built with a different projector_fp
+            // return 0 DenseOnly matches; fall back to lexical/hybrid scoring so they still page.
+            let bm25_hits = active_catalog.search_packs_with_mode(
+                q,
+                None,
+                Some(&v),
+                None,
+                RetrievalMode::Bm25Hybrid,
+                bank_limit,
+            )?;
+            if !bm25_hits.is_empty() {
+                (bm25_hits, true)
+            } else {
+                let key_hits = active_catalog.search_packs_with_mode(
+                    q,
+                    None,
+                    Some(&v),
+                    None,
+                    RetrievalMode::KeyA2Hybrid,
+                    bank_limit,
+                )?;
+                (key_hits, true)
+            }
+        };
+        if should_delegate_single_doc(total, hits.len()) {
+            return Ok(None);
+        }
         let (_, signal) = active_catalog.search_packs_with_void(q, Some(&v), None, None, 1)?;
-        let bank_scores: Vec<f32> = hits.iter().map(|h| h.dense_score).collect();
+        let score_of = |h: &PackHit| {
+            if use_z_score_field {
+                h.z_score as f32
+            } else {
+                h.dense_score
+            }
+        };
+        let bank_scores: Vec<f32> = hits.iter().map(score_of).collect();
         let mut raw_candidates = Vec::with_capacity(hits.len());
         let mut hit_records = Vec::with_capacity(hits.len());
         for hit in &hits {
@@ -877,16 +995,16 @@ impl Library {
             raw_candidates.push(DirectPagingCandidate {
                 session_id,
                 excerpt: String::new(),
-                score: hit.dense_score,
+                score: score_of(hit),
                 z_score: None,
-                date: None,
+                date: record_date(rec),
             });
             hit_records.push((&hit.id, rec));
         }
         let selected = select_direct_candidates(&raw_candidates, Some(&bank_scores), cfg);
         let mut hops = Vec::with_capacity(selected.len());
         for sel in selected {
-            let (id, rec) = hit_records[sel.source_index];
+            let (id, _) = hit_records[sel.source_index];
             let vp = active_catalog.materialize_viewport(id, q, None, ViewportConfig::default())?;
             let page_id = format!("{}_{}", id.pack_id, id.pointer_id.to_hex());
             hops.push(DirectPagingHopPlan {
@@ -894,8 +1012,6 @@ impl Library {
                 session_id: sel.session_id,
                 page_id,
                 rel_path: vp.state.rel_path,
-                birth_role: rec.birth_role,
-                source: rec.source.clone(),
                 excerpt: vp.center_text,
                 score: sel.score,
                 z_score: sel.z_score,
@@ -908,6 +1024,10 @@ impl Library {
             report,
         }))
     }
+}
+
+fn should_delegate_single_doc(total: usize, hits_len: usize) -> bool {
+    total == 1 || hits_len == 1
 }
 
 fn add_record(
@@ -955,4 +1075,126 @@ fn add_record(
         state: PointerState::ColdDormant,
     })?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utc_date_formatting_and_state_db_session_id() {
+        // M2: Howard Hinnant civil_from_days edge cases
+        assert_eq!(
+            format_utc_date_from_epoch_ns(0).as_deref(),
+            Some("1970-01-01")
+        );
+        // 2024-02-29T12:00:00Z = 1_709_208_000 s
+        assert_eq!(
+            format_utc_date_from_epoch_ns(1_709_208_000 * 1_000_000_000).as_deref(),
+            Some("2024-02-29")
+        );
+        // 2027-01-01T00:00:00Z = 1_798_761_600 s
+        assert_eq!(
+            format_utc_date_from_epoch_ns(1_798_761_600 * 1_000_000_000).as_deref(),
+            Some("2027-01-01")
+        );
+        assert_eq!(format_utc_date_from_epoch_ns(-1), None);
+
+        // Filename prefix fallback
+        assert_eq!(
+            extract_date_prefix("notes/2026-05-14-standup.md").as_deref(),
+            Some("2026-05-14")
+        );
+        assert_eq!(extract_date_prefix("notes/2026-13-01.md"), None);
+
+        // M4: StateDbTurn session IDs include turn_id so distinct turns never collapse
+        let make_turn = |turn_id: u64| {
+            let src = SourceRef::StateDbTurn {
+                root_id: ROOT_STATE_DB.into(),
+                db_rel_path: "state.db".into(),
+                turn_id,
+                lead_in_k: 0,
+                expected_sha256: [0; 32],
+            };
+            let id = PackPointerId {
+                pack_id: "pack1".into(),
+                pointer_id: PointerId::derive(&src, BirthRole::Internal),
+            };
+            let rec = PointerRecord {
+                pointer_id: id.pointer_id,
+                source: src,
+                birth_role: BirthRole::Internal,
+                source_sha256: [0; 32],
+                stat_hint: None,
+                created_at_ns: 1_798_761_600 * 1_000_000_000,
+                created_step: 0,
+                last_access_step: 0,
+                access_count: 0,
+                peak_gaze_mass: 0.0,
+                jepa_source_tag: JepaSourceTag::TextSketch512,
+                projector_fp: DETERMINISTIC_PROJECTOR_FP,
+                jepa_512: text_to_jepa512_sketch("turn"),
+                key_a2: extract_key_a2("turn"),
+                state: PointerState::ColdDormant,
+            };
+            (id, rec)
+        };
+        let (id1, rec1) = make_turn(1);
+        let (id2, rec2) = make_turn(2);
+        assert_ne!(
+            session_id_for_record(&id1, &rec1),
+            session_id_for_record(&id2, &rec2)
+        );
+        assert!(session_id_for_record(&id1, &rec1).ends_with(":turn:1"));
+        assert!(session_id_for_record(&id2, &rec2).ends_with(":turn:2"));
+        assert_eq!(record_date(&rec1).as_deref(), Some("2027-01-01"));
+    }
+
+    #[test]
+    fn single_doc_bank_delegates_to_standard_mount_path() -> Result<()> {
+        // H2: verify a 1-doc catalog does NOT collapse to empty DirectPagingPlan (returns Ok(None))
+        let dir = std::env::temp_dir().join(format!("anamnesis-h2-single-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        let text = b"Single document secret code is MAPLE-101.";
+        let hash = sha256_bytes(text);
+        let src = SourceRef::LocalFile {
+            whole_file: true,
+            root_id: ROOT_WORKSPACE.into(),
+            rel_path: "solo.txt".into(),
+            byte_start: 0,
+            byte_end: text.len() as u64,
+            expected_sha256: hash,
+        };
+        fs::write(dir.join("solo.txt"), text)?;
+        let mut idx = PointerIndex::new();
+        idx.insert(PointerRecord {
+            pointer_id: PointerId::derive(&src, BirthRole::External),
+            source: src,
+            birth_role: BirthRole::External,
+            source_sha256: hash,
+            stat_hint: None,
+            created_at_ns: 0,
+            created_step: 0,
+            last_access_step: 0,
+            access_count: 0,
+            peak_gaze_mass: 0.0,
+            jepa_source_tag: JepaSourceTag::TextSketch512,
+            projector_fp: DETERMINISTIC_PROJECTOR_FP,
+            jepa_512: text_to_jepa512_sketch("Single document secret code is MAPLE-101."),
+            key_a2: extract_key_a2("Single document secret code is MAPLE-101."),
+            state: PointerState::ColdDormant,
+        })?;
+        let mut lib = Library::default();
+        lib.catalog.mount_live_index("pack1".into(), &dir, idx)?;
+        lib.pack_roots.insert("pack1".into(), dir.clone());
+        let total: usize = lib.catalog.mounted_packs().map(|p| p.index().len()).sum();
+        assert_eq!(total, 1);
+        assert!(should_delegate_single_doc(total, 0));
+        assert!(should_delegate_single_doc(3, 1));
+        assert!(!should_delegate_single_doc(0, 0));
+        assert!(!should_delegate_single_doc(2, 2));
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

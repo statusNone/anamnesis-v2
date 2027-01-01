@@ -17,6 +17,9 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 static STOP: AtomicBool = AtomicBool::new(false);
+pub(super) fn is_stopping() -> bool {
+    STOP.load(Ordering::Relaxed)
+}
 extern "C" fn stop(_: i32) {
     STOP.store(true, Ordering::Relaxed);
 }
@@ -616,11 +619,16 @@ fn handle_completions(
             ("model".into(), model),
             ("choices".into(), J::arr(final_choices)),
         ];
-        if gate.trace {
-            payload.push((
-                "anamnesis".into(),
-                loom_trace_json(&gate, &out.report, &out.mount.pages, out.mount.saved),
-            ));
+        if gate.trace || out.paging.is_some() {
+            let mut t = if gate.trace {
+                loom_trace_json(&gate, &out.report, &out.mount.pages, out.mount.saved)
+            } else {
+                obj([])
+            };
+            if let (Some(p), J::Object(ref mut fields)) = (&out.paging, &mut t) {
+                fields.push(("pagination".into(), p.to_json()));
+            }
+            payload.push(("anamnesis".into(), t));
         }
         write!(s, "data: {}\n\ndata: [DONE]\n\n", J::obj(payload).to_json_string())?;
         s.flush()?;
@@ -660,11 +668,16 @@ fn handle_completions(
         ("choices".into(), J::arr(choices)),
         ("usage".into(), usage),
     ];
-    if gate.trace {
-        fields.push((
-            "anamnesis".into(),
-            loom_trace_json(&gate, &out.report, &out.mount.pages, out.mount.saved),
-        ));
+    if gate.trace || out.paging.is_some() {
+        let mut t = if gate.trace {
+            loom_trace_json(&gate, &out.report, &out.mount.pages, out.mount.saved)
+        } else {
+            obj([])
+        };
+        if let (Some(p), J::Object(ref mut fields)) = (&out.paging, &mut t) {
+            fields.push(("pagination".into(), p.to_json()));
+        }
+        fields.push(("anamnesis".into(), t));
     }
     response(s, 200, J::obj(fields))
 }
@@ -1137,5 +1150,55 @@ mod tests {
             assert_eq!(read_request(&mut peer).err().unwrap_or(200), wanted);
         }
         Ok(())
+    }
+
+    #[test]
+    fn completions_pagination_metadata_and_streaming_shape() {
+        use super::super::engine::{DirectPagingHopSummary, DirectPagingSummary};
+        let summary = DirectPagingSummary {
+            enabled: true,
+            abstained: false,
+            answered: true,
+            max_hops: 3,
+            header_style: "calm_closeness",
+            min_z: 0.0,
+            winning_hop: Some(1),
+            hops: vec![
+                DirectPagingHopSummary {
+                    hop: 1,
+                    total_hops: 2,
+                    session_id: "pack1:s1.txt".into(),
+                    page: "pack1:s1.txt@SHARP".into(),
+                    z_score: 2.5,
+                    tier: "strong",
+                    header: "[excerpt 1/2 | 2027-01-01 | match: strong (+2.5σ)]".into(),
+                    is_swap: false,
+                    refused: true,
+                    op_us: 1.3,
+                    tokens_saved: 30,
+                },
+                DirectPagingHopSummary {
+                    hop: 2,
+                    total_hops: 2,
+                    session_id: "pack1:s2.txt".into(),
+                    page: "pack1:s2.txt@SHARP".into(),
+                    z_score: 1.6,
+                    tier: "moderate",
+                    header: "[excerpt 2/2 | 2027-01-01 | match: moderate (+1.6σ)]".into(),
+                    is_swap: true,
+                    refused: false,
+                    op_us: 1.4,
+                    tokens_saved: 35,
+                },
+            ],
+        };
+        let payload = obj([("pagination", summary.to_json())]).to_json_string();
+        assert!(payload.contains("\"pagination\""));
+        assert!(payload.contains("\"abstained\":false"));
+        assert!(payload.contains("\"answered\":true"));
+        assert!(payload.contains("\"winning_hop\":1"));
+        assert!(payload.contains("2027-01-01"));
+        assert!(payload.contains("\"refused\":true"));
+        assert!(payload.contains("\"is_swap\":true"));
     }
 }

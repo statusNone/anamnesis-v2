@@ -291,9 +291,7 @@ impl GateOptions {
             // Strong distributed lexical evidence contributes to full-bank fusion.
             // Only a corroborated or well-covered leader may narrow the pool.
             (RetrievalRegime::Sharp, self.fusion.sharp_w_bm25)
-        } else if !reliable || (leader_coverage.is_some() && peak < self.fusion.tau_low) {
-            (RetrievalRegime::Blind, self.fusion.blind_w_bm25)
-        } else if peak < self.fusion.tau_low {
+        } else if !reliable || peak < self.fusion.tau_low {
             (RetrievalRegime::Blind, self.fusion.blind_w_bm25)
         } else if pool
             .get(2)

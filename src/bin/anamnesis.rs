@@ -39,6 +39,7 @@ const HELP: &str = "anamnesis setup [--config <path>] [--no-color]  Guide config
 anamnesis ctl [--url http://host:port] [--json] [--no-color] <command> [--] [arguments]
   status | packs | models | find <query> | ingest <path> | index <dir>
   mount <target> | unmount | tap on|off [socket] | python on|off | system <prompt> | model <name>
+  gate [--model <m>] [--recall <mode>] [--allow <p>] [--deny <p>] [--mount <s>]
 anamnesis models [--config <path>] [--no-color] [--paths]
 anamnesis update [--check] [--pull] [--force] [--backend auto|cuda|cpu]
 anamnesis repl|serve [--model <path-or-name>] [options]
@@ -141,7 +142,7 @@ fn run() -> Result<()> {
                 .ok_or_else(|| format!("missing value for {arg}"))
         };
         match arg.as_str() {
-            "--help" => {
+            "--help" | "-h" => {
                 println!("{HELP}");
                 return Ok(());
             }
@@ -193,7 +194,7 @@ fn run() -> Result<()> {
         .into_string()
         .map_err(|_| "model path requires UTF-8")?;
     o.profiles_dir = config.profiles_dir.clone();
-    o.loom = loom_override.unwrap_or(config.loom);
+    o.loom = cmd == "serve" && loom_override.unwrap_or(config.loom);
     if o.index.is_empty() {
         o.index = config.default_index_dirs.clone();
     }
@@ -240,7 +241,11 @@ fn repl(e: &mut Engine, config: &mut config::Config) -> Result<()> {
         let version = env!("CARGO_PKG_VERSION");
         let build = env!("ANAMNESIS_BUILD_SHA");
         let model = ui::safe(&stem);
-        println!("{name} {version} ({build}) · {model}");
+        if build.is_empty() {
+            println!("{name} {version} · {model}");
+        } else {
+            println!("{name} {version} ({build}) · {model}");
+        }
         println!(
             "  band-1 ready · {} docs ({} packs) · ctx {} · python {} · tap {}",
             e.lib.count(),

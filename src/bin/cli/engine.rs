@@ -2,14 +2,38 @@ use super::{
     catalog::{GateReport, Library, Mounts},
     json::JsonValue as J,
     loom::{
-        compute_step_logprob, ChoiceLogprobs, CompletionRequest, HoldbackBuffer, MemoryGate,
-        StepLogprob,
+        compute_step_logprob, ChoiceLogprobs, CompletionRequest, FocusMode, HoldbackBuffer,
+        MemoryGate, RecallMode, StepLogprob,
     },
     scratch,
     tap::Tap,
     Options, Result,
 };
-use fovea_kv::{Config, FoveaKv, GenConfig, StopReason, FOVEA_KV_CAP_NOPE_DIMMER};
+use fovea_kv::{ArchKind, Config, FoveaKv, GenConfig, StopReason, FOVEA_KV_CAP_NOPE_DIMMER};
+
+/// Minimal shared position-0 sink conditioned identically in Band-1 and Band-2
+/// on sink-sensitive spines so `prefix_len = 0` never turns `[` into a rogue sink.
+const NEUTRAL_RAW_SINK: &str = "\n";
+
+fn is_sink_sensitive(
+    nope_flag: bool,
+    is_nope: bool,
+    is_hybrid: bool,
+    arch_kind: ArchKind,
+    swa_window: u32,
+    backend_caps: u64,
+) -> bool {
+    nope_flag
+        || is_nope
+        || is_hybrid
+        || swa_window > 0
+        || !matches!(arch_kind, ArchKind::PureGqa)
+        || (backend_caps & FOVEA_KV_CAP_NOPE_DIMMER != 0)
+}
+
+fn should_flush_pending(has_pending: bool, stopped_by_seq: bool) -> bool {
+    has_pending && !stopped_by_seq
+}
 use std::{
     path::Path,
     time::{Duration, Instant},
@@ -176,12 +200,36 @@ impl Engine {
     ) -> Result<RawCompletion> {
         self.kv.stream_reset()?;
         self.kv.pool_clear()?;
-        // Raw base-model completions must have zero chat-template/system-sink wrapper.
-        self.kv.set_sinks_text("")?;
+        let arch = self.kv.arch_info()?;
+        let swa_window = self.kv.swa_info().unwrap_or(0);
+        let sink_sensitive = is_sink_sensitive(
+            self.nope,
+            arch.is_nope,
+            arch.is_hybrid,
+            arch.kind(),
+            swa_window,
+            self.kv.backend_caps(),
+        );
+        let may_mount = gate.recall != RecallMode::Off
+            && (gate.recall == RecallMode::Auto
+                || gate.mounts.iter().any(|m| m.focus != FocusMode::Off));
+        // Keep raw completions 100% unwrapped when no Band-1 pages will be mounted
+        // or on pure-GQA RoPE spines. On sink-sensitive spines (NoPE/dimmer/hybrid/SWA),
+        // share a minimal neutral sink between Band-1 encoding and Band-2 so
+        // prefix_len=0 never promotes `[` to a colliding position-0 attention sink.
+        let mut sink_len = if sink_sensitive && may_mount {
+            self.kv.set_sinks_text(NEUTRAL_RAW_SINK)?
+        } else {
+            self.kv.set_sinks_text("")?
+        };
         let gated = self
             .lib
             .mount_gated(&mut self.kv, &req.prompt, self.delta, self.nope, gate)?;
-        let prompt_tokens = self.kv.tokenize(&req.prompt, false)?.len() as u64;
+        if sink_len > 0 && gated.mount.skipped {
+            sink_len = self.kv.set_sinks_text("")?;
+        }
+        let prompt_tokens =
+            u64::from(sink_len) + self.kv.tokenize(&req.prompt, false)?.len() as u64;
         let mut choices = Vec::with_capacity(req.n);
         let mut total_gen_tokens = 0u64;
         let base_offset = if req.echo { req.prompt.len() } else { 0 };
@@ -208,6 +256,7 @@ impl Engine {
                 let mut holdback = HoldbackBuffer::default();
                 let mut generated = String::new();
                 let seed_base = 1337u64.wrapping_add((choice_idx as u64).wrapping_mul(1_000_003));
+                let mut stopped_by_seq = false;
                 while tokens < u64::from(req.max_tokens) {
                     let logits = if req.logprobs.is_some() || self.tap.is_some() {
                         self.kv.get_logits()?
@@ -225,7 +274,6 @@ impl Engine {
                         ..Default::default()
                     };
                     let g = self.kv.stream_generate(&cfg)?;
-                    let mut stopped_by_seq = false;
                     for &id in &g.token_ids {
                         let step_lp = if let Some(top_k) = req.logprobs {
                             let lp = compute_step_logprob(
@@ -275,14 +323,16 @@ impl Engine {
                         break;
                     }
                     if g.stop_reason != StopReason::MaxTokens || g.token_ids.is_empty() {
-                        if g.stop_reason == StopReason::Eog || g.stop_reason == StopReason::StopSeq
-                        {
+                        if g.stop_reason == StopReason::Eog {
                             finish = "stop";
+                        } else if g.stop_reason == StopReason::StopSeq {
+                            finish = "stop";
+                            stopped_by_seq = true;
                         }
                         break;
                     }
                 }
-                if !pending.is_empty() && finish != "stop" {
+                if should_flush_pending(!pending.is_empty(), stopped_by_seq) {
                     let s = self.kv.detokenize(&pending)?;
                     let steps = std::mem::take(&mut pending_lps);
                     holdback.push(&s, steps);
@@ -580,7 +630,81 @@ fn calibrate(cfg: &mut Config) -> Result<(i32, String)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{assistant_prefix_from_template, PLAIN};
+    use super::{
+        assistant_prefix_from_template, is_sink_sensitive, should_flush_pending, ArchKind, PLAIN,
+    };
+    use fovea_kv::FOVEA_KV_CAP_NOPE_DIMMER;
+
+    #[test]
+    fn sink_sensitivity_and_eog_flush() {
+        assert!(!is_sink_sensitive(
+            false,
+            false,
+            false,
+            ArchKind::PureGqa,
+            0,
+            0
+        ));
+        assert!(is_sink_sensitive(
+            true,
+            false,
+            false,
+            ArchKind::PureGqa,
+            0,
+            0
+        ));
+        assert!(is_sink_sensitive(
+            false,
+            true,
+            false,
+            ArchKind::PureGqa,
+            0,
+            0
+        ));
+        assert!(is_sink_sensitive(
+            false,
+            false,
+            true,
+            ArchKind::PureGqa,
+            0,
+            0
+        ));
+        assert!(is_sink_sensitive(
+            false,
+            false,
+            false,
+            ArchKind::PureGqa,
+            256,
+            0
+        ));
+        assert!(is_sink_sensitive(
+            false,
+            false,
+            false,
+            ArchKind::HybridRecurrentRope,
+            0,
+            0
+        ));
+        assert!(is_sink_sensitive(
+            false,
+            false,
+            false,
+            ArchKind::SwaGlobal,
+            0,
+            0
+        ));
+        assert!(is_sink_sensitive(
+            false,
+            false,
+            false,
+            ArchKind::PureGqa,
+            0,
+            FOVEA_KV_CAP_NOPE_DIMMER
+        ));
+        assert!(should_flush_pending(true, false));
+        assert!(!should_flush_pending(true, true));
+        assert!(!should_flush_pending(false, false));
+    }
 
     #[test]
     fn qwen35_4b_hybrid_defaults_to_thinking_off() {

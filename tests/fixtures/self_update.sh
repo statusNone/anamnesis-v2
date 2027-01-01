@@ -26,10 +26,12 @@ receipt="$prefix/share/anamnesis/install.toml"
 "$t/work/install.sh" --prefix "$prefix" --backend cpu --fovea-kv "$kv"
 export LD_LIBRARY_PATH="$prefix/lib:${LD_LIBRARY_PATH:-}"
 verify() {
-    local sha=$1 version
+    local sha=$1 version expected_version
+    expected_version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$root/Cargo.toml" | head -n 1)
+    [[ -n $expected_version ]]
     version=$("$bin" --version)
     echo "$version"
-    [[ $version == "anamnesis 1.11.0 ($sha)" ]]
+    [[ $version == "anamnesis $expected_version ($sha)" ]]
     echo "receipt mode=$(stat -c %a "$receipt")"
     [[ $(stat -c %a "$receipt") == 644 ]]
     cat "$receipt"

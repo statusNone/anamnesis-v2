@@ -224,7 +224,7 @@ fn chat(body: &[u8], max: u32, base_model: &str, loom_enabled: bool) -> std::res
                 .to_owned(),
         ),
     };
-    let has_anamnesis = req.get("anamnesis").is_some();
+    let has_anamnesis = req.get("anamnesis").is_some_and(|v| !matches!(v, J::Null));
     let has_gate_alias = model
         .as_deref()
         .and_then(|m| loom::split_model_gate(m, base_model))
@@ -436,7 +436,7 @@ fn handle_gate_preview(
     if !e.opts.loom {
         return response(s, 403, loom::loom_disabled_json());
     }
-    if req.control_headers.json != Some(true) {
+    if !req.body.is_empty() && req.control_headers.json != Some(true) {
         return error(s, 415, "application/json required for control requests");
     }
     let result = (|| -> Result<J> {
@@ -1054,6 +1054,27 @@ mod tests {
             Some(405)
         );
         assert!(control_gate("[::1]:0".parse()?, false, "status", "GET", &headers, false).is_ok());
+        // Empty POST /v1/anamnesis/gate passes control_gate without Content-Type.
+        assert!(control_gate(
+            "127.0.0.1:8080".parse()?,
+            false,
+            "gate",
+            "POST",
+            &headers,
+            false
+        )
+        .is_ok());
+        Ok(())
+    }
+    #[test]
+    fn chat_treats_null_anamnesis_as_absent() -> Result<()> {
+        let body = br#"{"messages":[{"role":"user","content":"hi"}],"anamnesis":null}"#;
+        let c_off = chat(body, 64, "m.gguf", false).map_err(|(_, e)| e)?;
+        assert!(!c_off.has_anamnesis);
+        assert!(c_off.gate_patch.is_none());
+        let c_on = chat(body, 64, "m.gguf", true).map_err(|(_, e)| e)?;
+        assert!(!c_on.has_anamnesis);
+        assert!(c_on.gate_patch.is_none());
         Ok(())
     }
     #[test]

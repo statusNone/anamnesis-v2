@@ -203,6 +203,14 @@ fn loom_disabled_and_enabled_http_contract() -> Result<()> {
         "",
     )?;
     assert!(normal_chat.starts_with("HTTP/1.1 200 "), "{normal_chat}");
+    // P2-4: "anamnesis": null behaves identically to omitting "anamnesis".
+    let null_gate_chat = post(
+        &addr,
+        "/v1/chat/completions",
+        r#"{"messages":[{"role":"user","content":"Say ok."}],"max_tokens":4,"anamnesis":null}"#,
+        "",
+    )?;
+    assert!(null_gate_chat.starts_with("HTTP/1.1 200 "), "{null_gate_chat}");
     stop_server(srv)?;
 
     // 2. Loom enabled (--loom) with [gates.alpha_only]
@@ -517,6 +525,103 @@ fn loom_disabled_and_enabled_http_contract() -> Result<()> {
     let m3_b = post(&addr2, "/v1/anamnesis/gate", r#"{"allow":["work/"]}"#, "")?;
     assert!(m3_b.starts_with("HTTP/1.1 200 "), "{m3_b}");
     assert!(m3_b.contains("\"available_count\":0"), "{m3_b}");
+
+    // P1-2 live (Audit #1 Blocker #1): strict pack-scoped "alpha/" / "Alpha/" matching
+    // MUST exclude pack3:alpha/secret.txt on allow AND keep it permitted on standalone deny.
+    for pat in ["alpha/", "Alpha/"] {
+        let allow_slash = post(
+            &addr2,
+            "/v1/anamnesis/gate",
+            &format!(r#"{{"allow":["{pat}"]}}"#),
+            "",
+        )?;
+        assert!(allow_slash.starts_with("HTTP/1.1 200 "), "{pat}: {allow_slash}");
+        assert!(allow_slash.contains("\"available_count\":1"), "{pat}: {allow_slash}");
+        assert!(allow_slash.contains("public.txt"), "{pat}: {allow_slash}");
+        assert!(!allow_slash.contains("secret.txt"), "{pat}: {allow_slash}");
+
+        let deny_slash = post(
+            &addr2,
+            "/v1/anamnesis/gate",
+            &format!(r#"{{"deny":["{pat}"]}}"#),
+            "",
+        )?;
+        assert!(deny_slash.starts_with("HTTP/1.1 200 "), "{pat}: {deny_slash}");
+        assert!(deny_slash.contains("\"available_count\":17"), "{pat}: {deny_slash}");
+        assert!(deny_slash.contains("\"blocked_count\":1"), "{pat}: {deny_slash}");
+        assert!(deny_slash.contains("secret.txt"), "{pat}: {deny_slash}");
+        assert!(!deny_slash.contains("public.txt"), "{pat}: {deny_slash}");
+    }
+    // Live exfiltration check: chat completion with allow:["alpha/"] must NOT mount secret.txt
+    let no_leak_chat = post(
+        &addr2,
+        "/v1/chat/completions",
+        r#"{"messages":[{"role":"user","content":"What is the Beta nested secret key?"}],"max_tokens":16,"anamnesis":{"allow":["alpha/"],"trace":true}}"#,
+        "",
+    )?;
+    assert!(no_leak_chat.starts_with("HTTP/1.1 200 "), "{no_leak_chat}");
+    assert!(!no_leak_chat.contains("TITAN-9901"), "{no_leak_chat}");
+    assert!(!no_leak_chat.contains("secret.txt"), "{no_leak_chat}");
+
+    // Explicit pack qualification `beta/alpha/` and `beta:alpha/` selects beta's subdir cleanly.
+    for pat in ["beta/alpha/", "beta:alpha/"] {
+        let beta_sub = post(
+            &addr2,
+            "/v1/anamnesis/gate",
+            &format!(r#"{{"allow":["{pat}"]}}"#),
+            "",
+        )?;
+        assert!(beta_sub.starts_with("HTTP/1.1 200 "), "{pat}: {beta_sub}");
+        assert!(beta_sub.contains("\"available_count\":1"), "{pat}: {beta_sub}");
+        assert!(beta_sub.contains("secret.txt"), "{pat}: {beta_sub}");
+        assert!(!beta_sub.contains("public.txt"), "{pat}: {beta_sub}");
+    }
+
+    let p1_2_ci_slash = post(&addr2, "/v1/anamnesis/gate", r#"{"allow":["Alpha/public.txt"]}"#, "")?;
+    assert!(p1_2_ci_slash.starts_with("HTTP/1.1 200 "), "{p1_2_ci_slash}");
+    assert!(p1_2_ci_slash.contains("\"available_count\":1"), "{p1_2_ci_slash}");
+    assert!(p1_2_ci_slash.contains("public.txt"), "{p1_2_ci_slash}");
+
+    let p1_2_ci_colon = post(&addr2, "/v1/anamnesis/gate", r#"{"allow":["Alpha:public.txt"]}"#, "")?;
+    assert!(p1_2_ci_colon.starts_with("HTTP/1.1 200 "), "{p1_2_ci_colon}");
+    assert!(p1_2_ci_colon.contains("\"available_count\":1"), "{p1_2_ci_colon}");
+    assert!(p1_2_ci_colon.contains("public.txt"), "{p1_2_ci_colon}");
+
+    // P2-5 live: empty-body POST /v1/anamnesis/gate without Content-Type parses as {}.
+    let empty_gate = http_call(
+        &addr2,
+        format!("POST /v1/anamnesis/gate HTTP/1.1\r\nHost: {addr2}\r\nContent-Length: 0\r\n\r\n")
+            .as_bytes(),
+    )?;
+    assert!(empty_gate.starts_with("HTTP/1.1 200 "), "{empty_gate}");
+    assert!(empty_gate.contains("\"recall\":\"auto\""), "{empty_gate}");
+
+    // P2-5 live: `anamnesis ctl gate` hits POST /v1/anamnesis/gate.
+    let ctl_gate = Command::new(env!("CARGO_BIN_EXE_anamnesis"))
+        .args([
+            "ctl",
+            "--url",
+            &format!("http://{addr2}"),
+            "--json",
+            "gate",
+            "--recall",
+            "manual",
+            "--allow",
+            "alpha/",
+            "--deny",
+            "secret.txt",
+            "--mount",
+            "alpha:public.txt:sharp",
+        ])
+        .output()?;
+    let ctl_stdout = String::from_utf8_lossy(&ctl_gate.stdout);
+    assert!(
+        ctl_gate.status.success(),
+        "ctl gate failed: {}",
+        String::from_utf8_lossy(&ctl_gate.stderr)
+    );
+    assert!(ctl_stdout.contains("\"recall\":\"manual\""), "{ctl_stdout}");
+    assert!(ctl_stdout.contains("alpha:public.txt:sharp"), "{ctl_stdout}");
 
     stop_server(srv2)?;
     Ok(())

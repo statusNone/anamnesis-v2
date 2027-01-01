@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/hero.svg" alt="anamnesis-v2 — Content-Addressed KV Pointer Architecture" width="100%">
+  <img src="docs/social-preview.png" alt="anamnesis-v2 — Content-Addressed KV Pointer Architecture" width="100%">
 </p>
 
 <p align="center">
@@ -37,11 +37,12 @@ Setup saves your choices in `~/.config/anamnesis/config.toml` by default. Use `a
 
 | In the REPL | Action |
 | --- | --- |
-| `/ingest <path>`, `/find <query>` | Index a file or directory, then inspect matching viewports. |
+| `/ingest <path>`, `/index <dir>`, `/packs`, `/find <query>` | Index a file or directory, list mounted packs, then inspect matching viewports. |
 | `/mount <file-or-query>`, `/unmount` | Pin a page for subsequent turns or release it. |
-| `/status`, `/models`, `/model <name-or-path>` | Inspect session state, list available models or switch models. |
-| `/system [text]`, `/save <path>`, `/setup` | Read or set the system prompt, save the transcript as Markdown or reopen setup. |
-| `/python`, `/tap` | Show scratchpad or telemetry state. Use `/python on` or `/tap on` to enable, and `/python off` or `/tap off` to disable. |
+| `/status`, `/models`, `/model <name-or-path>`, `/setup` | Inspect session state, list available models, switch models or reopen setup. |
+| `/system [text]`, `/save <path>`, `/clear` | Read or set the system prompt, save the transcript as Markdown or clear conversation history. |
+| `/python [on\|off]`, `/tap [on [socket] \| off \| <socket>]` | Show or toggle the offline Python scratchpad or Autobrane telemetry tap. |
+| `/help`, `/quit`, `/exit` | Print the command summary or exit the REPL. |
 
 Start with `anamnesis repl --python` to enable the offline Python scratchpad. Execution requires the bubblewrap (`bwrap`) sandbox and fails closed if it cannot start.
 
@@ -49,7 +50,19 @@ Start with `anamnesis repl --python` to enable the offline Python scratchpad. Ex
 
 Run `anamnesis serve` and point an OpenAI-compatible chat client at `http://127.0.0.1:8080/v1`. Use `GET /health` for readiness and `GET /v1/models` for the loaded model. `POST /v1/chat/completions` returns JSON or streams SSE with `"stream": true`. With caller-supplied tools, recognized `<tool_call>` output is returned as OpenAI-style `tool_calls` for the client to execute.
 
-With the server running from the checkout, use the zero-dependency client from a second shell, for example `anamnesis ctl ingest README.md` followed by `anamnesis ctl --json status`. The Option A REST controls share the prefix `/v1/anamnesis/`. Use GET for `status`, `packs` and `models`. Use POST for `ingest`, `index`, `find`, `mount`, `unmount`, `model`, `system`, `python` and `tap`. Send nonempty POST bodies as JSON. Control routes require a loopback listener and loopback Host by default to guard against DNS rebinding. A non-loopback bind returns 403 on control routes unless started with `--allow-remote-control`. Requests carrying an Origin header or a Sec-Fetch-Site value other than `none` are rejected to guard against CSRF.
+With the server running from the checkout, use the zero-dependency client from a second shell, for example `anamnesis ctl ingest README.md` followed by `anamnesis ctl --json status`. The Option A REST controls share the prefix `/v1/anamnesis/`. Use GET for `status`, `packs` and `models`. Use POST for `ingest`, `index`, `find`, `mount`, `unmount`, `model`, `system`, `python`, `tap` and (when Loom is enabled) `gate`. Send nonempty POST bodies as JSON. Control routes require a loopback listener and loopback Host by default to guard against DNS rebinding. A non-loopback bind returns 403 on control routes unless started with `--allow-remote-control`. Requests carrying an Origin header or a Sec-Fetch-Site value other than `none` are rejected to guard against CSRF.
+
+### Opt-in Loom mode
+
+Loom mode defaults to `loom = false`, keeping v1.11.0 behavior unchanged unless you explicitly opt in with `anamnesis serve --loom` or `loom = true` in `config.toml` (override with `--no-loom`). In Loom mode:
+
+- **Named gate aliases:** define `[gates.<name>]` tables in `config.toml` with optional `recall` (`"auto"`, `"manual"`, or `"off"`), `allow`, `deny`, `mounts`, and `trace`. `GET /v1/models` advertises the built-in `<model>@off` alias alongside each `<model>@<gate>`.
+- **Raw completions:** `POST /v1/completions` serves unwrapped prompt completions supporting `logprobs`, `stop`, `n`, `echo`, `stream`, and per-request `anamnesis` gating/tracing (`trace: true`). On sink-sensitive spines (NoPE, dimmer-capable backends, hybrid, or SWA), mounting Band-1 pages shares a minimal neutral position-0 sink between Band-1 and Band-2 to prevent `prefix_len = 0` sink collisions; zero-mount completions remain completely unwrapped.
+- **Gate dry-run:** `POST /v1/anamnesis/gate` (accepts `{}` or an empty POST body) previews permitted pages, blocked counts, and valid/blocked manual mounts without modifying pool state. From the CLI, run:
+
+```sh
+anamnesis ctl gate --model Qwen3-0.6B-Q8_0@alpha_only --recall manual --allow alpha/ --deny secret.txt --mount alpha:doc.txt:sharp
+```
 
 ## Autobrane telemetry
 

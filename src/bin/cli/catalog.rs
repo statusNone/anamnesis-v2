@@ -54,7 +54,7 @@ fn signature(kv: &mut FoveaKv, text: &str) -> Result<Option<Vec<f32>>> {
 fn readable<T>(path: &Path, result: std::io::Result<T>) -> std::io::Result<Option<T>> {
     match result {
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            eprintln!("warning: skipping {}: {e}", super::ui::path(path.as_ref()));
+            eprintln!("warning: skipping {}: {e}", super::ui::path(path));
             Ok(None)
         }
         other => other.map(Some),
@@ -142,7 +142,7 @@ impl Library {
                         {
                             eprintln!(
                                 "warning: skipping {}: {detail}",
-                                super::ui::path(path.as_ref())
+                                super::ui::path(&path)
                             );
                             continue;
                         }
@@ -277,17 +277,34 @@ impl Library {
             },
         ))
     }
+    pub fn pack_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        for p in self.catalog.mounted_packs() {
+            names.push(p.id().to_owned());
+            if let Some(slug) = self
+                .pack_roots
+                .get(p.id())
+                .and_then(|r| r.file_name())
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+            {
+                names.push(slug.to_owned());
+            }
+        }
+        names
+    }
     pub fn validate_gate(&self, backend_caps: u64, gate: &MemoryGate) -> Result<()> {
         let has_beta = gate.mounts.iter().any(|m| m.beta.is_some());
         if has_beta && backend_caps & FOVEA_KV_CAP_NOPE_DIMMER == 0 {
             return Err(NOPE_BETA_ERR.into());
         }
+        let pack_names = self.pack_names();
         for spec in &gate.mounts {
             let (entry, _) = self.resolve_mount_entry(&spec.page)?;
             if gate.recall == RecallMode::Off {
                 return Err("page blocked by memory gate: recall is off".into());
             }
-            if !gate.permits(&entry) {
+            if !gate.permits_in(&entry, &pack_names) {
                 return Err("page blocked by memory gate".into());
             }
         }
@@ -295,10 +312,11 @@ impl Library {
     }
     pub fn preview_gate(&self, backend_caps: u64, gate: &MemoryGate) -> GateReport {
         let entries = self.entries();
+        let pack_names = self.pack_names();
         let mut available_pages = Vec::new();
         let mut blocked_count = 0usize;
         for e in &entries {
-            if gate.permits(e) {
+            if gate.permits_in(e, &pack_names) {
                 available_pages.push(e.canonical_label.clone());
             } else {
                 blocked_count += 1;
@@ -316,7 +334,7 @@ impl Library {
                             m.label(),
                             "page blocked by memory gate: recall is off".into(),
                         ));
-                    } else if !gate.permits(&entry) {
+                    } else if !gate.permits_in(&entry, &pack_names) {
                         blocked_mounts.push((m.label(), "page blocked by memory gate".into()));
                     } else if m.beta.is_some() && !supports_beta {
                         blocked_mounts.push((m.label(), NOPE_BETA_ERR.into()));
@@ -496,11 +514,12 @@ impl Library {
         gate: &MemoryGate,
     ) -> Result<GatedMounts> {
         let entries = self.entries();
+        let pack_names = self.pack_names();
         let mut available_pages = Vec::new();
         let mut permitted_ids = BTreeSet::new();
         let mut blocked_count = 0usize;
         for e in &entries {
-            if gate.permits(e) {
+            if gate.permits_in(e, &pack_names) {
                 if let Some(pack) = self.catalog.pack(&e.pack_id) {
                     if let Some(rec) = pack
                         .index()

@@ -53,12 +53,14 @@ pub fn atomic_write(path: &Path, data: &str) -> Result<()> {
     res
 }
 fn quoted(s: &str) -> Result<String> {
-    if s.chars().any(char::is_control) {
+    if s.chars().any(|c| c.is_control() && c != '\t') {
         return Err("control character in configuration".into());
     }
     Ok(format!(
         "\"{}\"",
-        s.replace('\\', "\\\\").replace('"', "\\\"")
+        s.replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\t', "\\t")
     ))
 }
 fn path_str(p: &Path) -> Result<&str> {
@@ -260,4 +262,19 @@ default_index_dirs = {indexes}
     atomic_write(&c.path, &data)?;
     println!("✓ saved {}", ui::path(&c.path));
     Ok(Some(Config::load(Some(path_str(&c.path)?))?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quoted_escapes_tab_and_rejects_other_controls() -> Result<()> {
+        assert_eq!(quoted("a\tb\\c\"d")?, "\"a\\tb\\\\c\\\"d\"");
+        let parsed = super::super::toml::parse(&format!("default_model = {}\n", quoted("a\tb")?))?;
+        assert_eq!(parsed.default_model.as_deref(), Some("a\tb"));
+        assert!(quoted("a\nb").is_err());
+        assert!(quoted("a\0b").is_err());
+        Ok(())
+    }
 }

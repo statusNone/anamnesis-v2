@@ -6,12 +6,15 @@ This Rust library searches content-addressed pointers and mounts verified eviden
 
 | Area | Files under `src/` |
 | --- | --- |
-| Public API, configuration and model lifetime | `lib.rs`, `research.rs`, `engine.rs` |
-| Pointer records, source resolution and index serialization | `pointer.rs`, `index.rs` |
-| Lexical statistics, dense sidecars, fusion and projection | `bm25.rs`, `dense.rs`, `saturation.rs`, `jepa.rs` |
-| Pack routing, dynamic viewports and revision lineage | `packs.rs`, `viewport.rs`, `temporal.rs` |
+| Public API, errors, hashing and model lifetime | `lib.rs`, `error.rs`, `hash.rs`, `research.rs`, `engine.rs`, `backend.rs`, `query.rs` |
+| Pointer records, source resolution and index serialization | `pointer.rs`, `index.rs`, `wpk.rs`, `sqlite_store.rs` |
+| Lexical statistics, dense sidecars, fusion, void and projection | `bm25.rs`, `bm25/sidecar.rs`, `dense.rs`, `semantic.rs`, `saturation.rs`, `jepa.rs`, `void.rs` |
+| Pack routing, dynamic viewports, mount policy and revision lineage | `packs.rs`, `viewport.rs`, `temporal.rs`, `mount_policy.rs`, `optical_diff.rs` |
 | Verified reads, tier transitions and collection | `posix_io.rs`, `coherency.rs`, `tiers.rs`, `gc.rs` |
 | Pagination decisions and budgets | `paginate.rs` |
+| Autobrane telemetry tap | `autobrane_tap.rs`, `autobrane_tap/socket.rs` |
+| CLI binaries and demo | `bin/anamnesis.rs`, `bin/anamnesis_v2_demo.rs` |
+| CLI modules (`src/bin/cli/`) | `catalog.rs`, `config.rs`, `control.rs`, `ctl.rs`, `engine.rs`, `http.rs`, `json.rs`, `loom.rs`, `profile.rs`, `scratch.rs`, `setup.rs`, `tap.rs`, `toml.rs`, `ui.rs`, `update.rs` |
 
 The only Rust dependency is the sibling path crate at `../fovea-kv/rust/fovea-kv` (from `https://github.com/statusNone/fovea-kv`). Keep crates.io dependencies at zero and Cargo.lock out of the tree. Preserve exhaustive public configuration literals. Return typed errors from production code. Keep `unwrap()`, `expect()` and `panic!()` out of production paths. Resolve untrusted paths through `RootPolicy` and dir-FD operations with `O_NOFOLLOW`. Verify source hashes before materializing changed spans.
 

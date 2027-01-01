@@ -55,22 +55,25 @@ pub fn payload(cmd: &str, args: &[String]) -> Result<J> {
             if cmd == "system" { "prompt" } else { "query" },
             &args.join(" "),
         ),
-        ("mount" | "model" | "index" | "ingest", [v]) => val(
+        ("mount", [_, ..]) => val("target", &args.join(" ")),
+        ("model" | "index" | "ingest", [v]) => val(
             match cmd {
-                "mount" => "target",
                 "model" => "model",
                 "index" => "dir",
                 _ => "path",
             },
             v,
         ),
-        ("python" | "tap", [state]) | ("tap", [state, _]) => {
+        ("python", [state]) | ("tap", [state]) | ("tap", [state, _]) => {
             let on = match state.as_str() {
                 "on" => true,
                 "off" => false,
                 _ => return Err("expected on or off".into()),
             };
             if let Some(s) = args.get(1) {
+                if !on {
+                    return Err("usage: ctl tap on|off [socket] (off takes no socket)".into());
+                }
                 obj([("enabled", J::Bool(on)), ("socket", J::str(s))])
             } else {
                 obj([("enabled", J::Bool(on))])
@@ -78,6 +81,66 @@ pub fn payload(cmd: &str, args: &[String]) -> Result<J> {
         }
         _ => return Err(format!("invalid command or arguments: {cmd} (see --help)").into()),
     })
+}
+fn gate_payload(mut args: impl Iterator<Item = String>) -> Result<J> {
+    let mut model: Option<String> = None;
+    let mut recall: Option<String> = None;
+    let mut allow: Vec<String> = Vec::new();
+    let mut deny: Vec<String> = Vec::new();
+    let mut mounts: Vec<String> = Vec::new();
+    while let Some(arg) = args.next() {
+        let mut value = || {
+            args.next()
+                .ok_or_else(|| format!("missing value for {arg}"))
+        };
+        match arg.as_str() {
+            "--model" => {
+                if model.replace(value()?).is_some() {
+                    return Err("duplicate --model".into());
+                }
+            }
+            "--recall" => {
+                if recall.replace(value()?).is_some() {
+                    return Err("duplicate --recall".into());
+                }
+            }
+            "--allow" => allow.push(value()?),
+            "--deny" => deny.push(value()?),
+            "--mount" => mounts.push(value()?),
+            _ => {
+                return Err(format!(
+                    "unknown ctl gate option {arg} (expected --model, --recall, --allow, --deny, or --mount)"
+                )
+                .into())
+            }
+        }
+    }
+    let mut fields = Vec::new();
+    if let Some(m) = model {
+        fields.push(("model".into(), J::str(m)));
+    }
+    if let Some(r) = recall {
+        fields.push(("recall".into(), J::str(r)));
+    }
+    if !allow.is_empty() {
+        fields.push((
+            "allow".into(),
+            J::arr(allow.into_iter().map(J::str).collect()),
+        ));
+    }
+    if !deny.is_empty() {
+        fields.push((
+            "deny".into(),
+            J::arr(deny.into_iter().map(J::str).collect()),
+        ));
+    }
+    if !mounts.is_empty() {
+        fields.push((
+            "mounts".into(),
+            J::arr(mounts.into_iter().map(J::str).collect()),
+        ));
+    }
+    Ok(J::obj(fields))
 }
 pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     let mut url = env::var("ANAMNESIS_URL").unwrap_or_else(|_| "http://127.0.0.1:8080".into());
@@ -88,7 +151,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             Some("--json") => json = true,
             Some("--no-color") => no_color = true,
             Some("--url") => url = args.next().ok_or("--url needs a value")?,
-            Some("--help") => {
+            Some("--help" | "-h") => {
                 println!("{}", super::HELP);
                 return Ok(());
             }
@@ -96,21 +159,26 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             None => return Err("ctl needs a command".into()),
         }
     };
-    let mut operands = Vec::new();
-    for arg in args.by_ref() {
-        if arg == "--" {
-            break;
+    let (method, value) = if cmd == "gate" {
+        ("POST", gate_payload(args)?)
+    } else {
+        let mut operands = Vec::new();
+        for arg in args.by_ref() {
+            if arg == "--" {
+                break;
+            }
+            if arg.starts_with("--") {
+                return Err(
+                    "unexpected option after ctl command (use -- before literal arguments)".into(),
+                );
+            }
+            operands.push(arg);
         }
-        if arg.starts_with("--") {
-            return Err(
-                "unexpected option after ctl command (use -- before literal arguments)".into(),
-            );
-        }
-        operands.push(arg);
-    }
-    operands.extend(args);
-    let method = method(&cmd).ok_or("unknown ctl command")?;
-    let value = payload(&cmd, &operands)?;
+        operands.extend(args);
+        let method = method(&cmd).ok_or("unknown ctl command")?;
+        let value = payload(&cmd, &operands)?;
+        (method, value)
+    };
     let body = if method == "GET" {
         String::new()
     } else {
@@ -193,4 +261,45 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         ui::display(&cmd, &v, ui::color(no_color));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ctl_payload_and_gate_args() -> Result<()> {
+        assert_eq!(
+            payload("mount", &["my".into(), "doc.txt".into()])?.get("target").and_then(J::as_str),
+            Some("my doc.txt")
+        );
+        assert!(payload("tap", &["off".into(), "/tmp/t.sock".into()]).is_err());
+        assert_eq!(
+            payload("tap", &["on".into(), "/tmp/t.sock".into()])?.get("socket").and_then(J::as_str),
+            Some("/tmp/t.sock")
+        );
+        let g = gate_payload(
+            [
+                "--model",
+                "m@alpha",
+                "--recall",
+                "manual",
+                "--allow",
+                "alpha/",
+                "--deny",
+                "secret.txt",
+                "--mount",
+                "alpha:a.txt:sharp",
+            ]
+            .into_iter()
+            .map(String::from),
+        )?;
+        assert_eq!(g.get("model").and_then(J::as_str), Some("m@alpha"));
+        assert_eq!(g.get("recall").and_then(J::as_str), Some("manual"));
+        assert_eq!(g.get("allow").and_then(J::as_array).map(|a| a.len()), Some(1));
+        assert_eq!(g.get("deny").and_then(J::as_array).map(|a| a.len()), Some(1));
+        assert_eq!(g.get("mounts").and_then(J::as_array).map(|a| a.len()), Some(1));
+        assert!(gate_payload(["--bogus".into()].into_iter()).is_err());
+        Ok(())
+    }
 }

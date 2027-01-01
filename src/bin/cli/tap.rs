@@ -22,7 +22,10 @@ fn string(r: &mut impl Read) -> Result<String> {
     r.read_exact(&mut b)?;
     Ok(String::from_utf8(b)?)
 }
-fn skip(r: &mut (impl Read + Seek), kind: u32, count: u64) -> Result<()> {
+fn skip(r: &mut (impl Read + Seek), kind: u32, count: u64, depth: u8) -> Result<()> {
+    if depth > 8 {
+        return Err("GGUF metadata array nesting too deep".into());
+    }
     let size = match kind {
         0 | 1 | 7 => 1,
         2 | 3 => 2,
@@ -32,6 +35,14 @@ fn skip(r: &mut (impl Read + Seek), kind: u32, count: u64) -> Result<()> {
             for _ in 0..count {
                 let n = i64::try_from(u64::from_le_bytes(word(r)?))?;
                 r.seek_relative(n)?;
+            }
+            return Ok(());
+        }
+        9 => {
+            for _ in 0..count {
+                let item = u32::from_le_bytes(word(r)?);
+                let inner = u64::from_le_bytes(word(r)?);
+                skip(r, item, inner, depth + 1)?;
             }
             return Ok(());
         }
@@ -58,9 +69,9 @@ pub fn metadata_string(path: &str, wanted: &str) -> Result<Option<String>> {
         if kind == 9 {
             let item = u32::from_le_bytes(word(&mut r)?);
             let count = u64::from_le_bytes(word(&mut r)?);
-            skip(&mut r, item, count)?;
+            skip(&mut r, item, count, 1)?;
         } else {
-            skip(&mut r, kind, 1)?;
+            skip(&mut r, kind, 1, 0)?;
         }
     }
     Ok(None)
@@ -68,6 +79,12 @@ pub fn metadata_string(path: &str, wanted: &str) -> Result<Option<String>> {
 fn timestamp_us() -> u64 {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_micros() as u64
+}
+
+fn next_stream_epoch() -> u32 {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static STREAM_EPOCH: AtomicU32 = AtomicU32::new(1);
+    STREAM_EPOCH.fetch_add(1, Ordering::Relaxed)
 }
 
 pub struct Tap {
@@ -79,6 +96,7 @@ pub struct Tap {
 }
 impl Tap {
     pub fn new(path: &str, model: &str, info: ModelInfo) -> Result<Self> {
+        let stream_epoch = next_stream_epoch();
         let mut t = Self {
             publisher: AutobraneTapPublisher::new(path)?,
 
@@ -88,7 +106,7 @@ impl Tap {
         };
         t.send(TapFrame::Meta(TapMetaFrame {
             flags: TapMetaFlags(TapMetaFlags::LOADED | TapMetaFlags::HAS_LOGITS),
-            stream_epoch: std::process::id(),
+            stream_epoch,
             num_layers: info.n_layer,
             hidden_dim: info.n_embd,
             vocab_size: info.vocab_size,
@@ -172,5 +190,36 @@ impl Tap {
             }))?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn nested_gguf_array_skip_and_depth_limit() -> Result<()> {
+        // Array of 1 nested array of 2 u32s (8 bytes).
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&4u32.to_le_bytes()); // inner item type = UINT32
+        buf.extend_from_slice(&2u64.to_le_bytes()); // inner count = 2
+        buf.extend_from_slice(&42u32.to_le_bytes());
+        buf.extend_from_slice(&99u32.to_le_bytes());
+        let mut cur = Cursor::new(buf);
+        skip(&mut cur, 9, 1, 1)?;
+        assert_eq!(cur.position(), cur.get_ref().len() as u64);
+
+        // Depth > 8 rejected cleanly.
+        let mut deep = Cursor::new(vec![0u8; 16]);
+        assert!(skip(&mut deep, 9, 1, 9).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn stream_epoch_monotonic() {
+        let e1 = next_stream_epoch();
+        let e2 = next_stream_epoch();
+        assert!(e1 >= 1 && e2 == e1 + 1);
     }
 }

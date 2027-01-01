@@ -49,7 +49,7 @@ fn real_http() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let private = docs.0.join("private.txt");
     fs::write(&private, "")?;
-    fs::set_permissions(&private, fs::Permissions::from_mode(0))?;
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o000))?;
     let enforce_permissions = fs::File::open(&private).is_err();
     let mut warned = false;
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_anamnesis"));

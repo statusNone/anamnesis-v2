@@ -209,10 +209,10 @@ pub fn parse_json(input: &str) -> Result<JsonValue> {
 /// Read one JSON value and trailing JSON whitespace.
 pub fn parse_json_prefix(input: &str) -> Result<(JsonValue, usize)> {
     if input.len() > MAX_JSON_BYTES {
-        return Err(String::from(format!(
+        return Err(format!(
             "JSON input exceeds limit ({} > {MAX_JSON_BYTES})",
             input.len()
-        )));
+        ));
     }
     let mut parser = Parser {
         bytes: input.as_bytes(),
@@ -269,10 +269,10 @@ impl<'a> Parser<'a> {
             b'[' => self.parse_array(),
             b'{' => self.parse_object(),
             b'-' | b'0'..=b'9' => self.parse_number(),
-            other => Err(String::from(format!(
+            other => Err(format!(
                 "unexpected byte 0x{other:02x} at offset {}",
                 self.pos
-            ))),
+            )),
         }
     }
 
@@ -285,10 +285,7 @@ impl<'a> Parser<'a> {
             self.pos = end;
             Ok(val)
         } else {
-            Err(String::from(format!(
-                "invalid literal at offset {}",
-                self.pos
-            )))
+            Err(format!("invalid literal at offset {}", self.pos))
         }
     }
 
@@ -313,10 +310,10 @@ impl<'a> Parser<'a> {
                 b']' => break,
                 _ => {
                     self.depth -= 1;
-                    return Err(String::from(format!(
+                    return Err(format!(
                         "expected ',' or ']' in array at offset {}",
                         self.pos
-                    )));
+                    ));
                 }
             }
         }
@@ -341,19 +338,16 @@ impl<'a> Parser<'a> {
             self.skip_ws();
             if self.peek() != Some(b'"') {
                 self.depth -= 1;
-                return Err(String::from(format!(
+                return Err(format!(
                     "expected string key in object at offset {}",
                     self.pos
-                )));
+                ));
             }
             let key = self.parse_string()?;
             self.skip_ws();
             if self.next_byte()? != b':' {
                 self.depth -= 1;
-                return Err(String::from(format!(
-                    "expected ':' after key at offset {}",
-                    self.pos
-                )));
+                return Err(format!("expected ':' after key at offset {}", self.pos));
             }
             let val = self.parse_value()?;
             entries.push((key, val));
@@ -363,10 +357,10 @@ impl<'a> Parser<'a> {
                 b'}' => break,
                 _ => {
                     self.depth -= 1;
-                    return Err(String::from(format!(
+                    return Err(format!(
                         "expected ',' or '}}' in object at offset {}",
                         self.pos
-                    )));
+                    ));
                 }
             }
         }
@@ -435,17 +429,15 @@ impl<'a> Parser<'a> {
                         }
                     }
                     _ => {
-                        return Err(String::from(format!(
+                        return Err(format!(
                             "invalid escape '\\{}' at offset {}",
                             esc as char, self.pos
-                        )));
+                        ));
                     }
                 }
                 chunk_start = self.pos;
             } else if b < 0x20 {
-                return Err(String::from(format!(
-                    "unescaped control byte 0x{b:02x} in JSON string"
-                )));
+                return Err(format!("unescaped control byte 0x{b:02x} in JSON string"));
             } else {
                 self.pos += 1;
             }
@@ -484,16 +476,16 @@ impl<'a> Parser<'a> {
                 }
             }
             _ => {
-                return Err(String::from(format!("invalid number at offset {start}")));
+                return Err(format!("invalid number at offset {start}"));
             }
         }
         if self.peek() == Some(b'.') {
             self.pos += 1;
             if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err(String::from(format!(
+                return Err(format!(
                     "expected digit after decimal point at offset {}",
                     self.pos
-                )));
+                ));
             }
             while matches!(self.peek(), Some(b'0'..=b'9')) {
                 self.pos += 1;
@@ -505,10 +497,10 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
             }
             if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err(String::from(format!(
+                return Err(format!(
                     "expected digit in exponent at offset {}",
                     self.pos
-                )));
+                ));
             }
             while matches!(self.peek(), Some(b'0'..=b'9')) {
                 self.pos += 1;
@@ -521,9 +513,9 @@ impl<'a> Parser<'a> {
         let s = std::str::from_utf8(slice).map_err(|_| String::from("non-UTF-8 number"))?;
         let v: f64 = s
             .parse()
-            .map_err(|_| String::from(format!("cannot parse number '{s}'")))?;
+            .map_err(|_| format!("cannot parse number '{s}'"))?;
         if !v.is_finite() {
-            return Err(String::from(format!("non-finite JSON number '{s}'")));
+            return Err(format!("non-finite JSON number '{s}'"));
         }
         Ok(JsonValue::Number(v))
     }

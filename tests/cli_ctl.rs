@@ -142,3 +142,23 @@ fn literal_query_and_json_media_type() -> Result<()> {
     assert_eq!(out.stdout, b"{}\n");
     Ok(())
 }
+
+#[test]
+fn short_help_and_tap_off_validation() -> Result<()> {
+    for sub in ["setup", "models", "repl", "serve", "ctl"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_anamnesis"))
+            .args([sub, "-h"])
+            .output()?;
+        assert!(out.status.success(), "{sub} -h failed");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("anamnesis setup"),
+            "{sub} -h missing help text"
+        );
+    }
+    let bad_tap = Command::new(env!("CARGO_BIN_EXE_anamnesis"))
+        .args(["ctl", "tap", "off", "/tmp/x.sock"])
+        .output()?;
+    assert!(!bad_tap.status.success());
+    assert!(String::from_utf8_lossy(&bad_tap.stderr).contains("off takes no socket"));
+    Ok(())
+}

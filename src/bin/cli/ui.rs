@@ -21,6 +21,7 @@ pub fn accent(s: &str, color: bool) -> String {
 pub use super::config::table_text as safe;
 pub fn path(p: &Path) -> String {
     let shortened = env::var_os("HOME")
+        .filter(|h| !h.is_empty())
         .and_then(|h| p.strip_prefix(h).ok())
         .map(|tail| Path::new("~").join(tail));
     safe(&shortened.as_deref().unwrap_or(p).to_string_lossy())
@@ -161,5 +162,26 @@ pub fn display(cmd: &str, v: &J, color: bool) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_home_does_not_prefix_relative_path() {
+        fn format_with_home(p: &Path, home: Option<&std::ffi::OsStr>) -> String {
+            let shortened = home
+                .filter(|h| !h.is_empty())
+                .and_then(|h| p.strip_prefix(h).ok())
+                .map(|tail| Path::new("~").join(tail));
+            safe(&shortened.as_deref().unwrap_or(p).to_string_lossy())
+        }
+        assert_eq!(format_with_home(Path::new("foo"), Some("".as_ref())), "foo");
+        assert_eq!(
+            format_with_home(Path::new("/home/u/foo"), Some("/home/u".as_ref())),
+            "~/foo"
+        );
     }
 }

@@ -39,11 +39,11 @@ const LINUX_O_NONBLOCK: c_int = 0o4000;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const LINUX_O_DIRECTORY: c_int = 0o200000;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-const LINUX_O_NOFOLLOW: c_int = 0o400000;
+pub(crate) const LINUX_O_NOFOLLOW: c_int = 0o400000;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 const LINUX_O_DIRECTORY: c_int = 0o40000;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-const LINUX_O_NOFOLLOW: c_int = 0o100000;
+pub(crate) const LINUX_O_NOFOLLOW: c_int = 0o100000;
 const LINUX_O_CLOEXEC: c_int = 0o2000000;
 
 const ERRNO_ENOENT: i32 = 2;

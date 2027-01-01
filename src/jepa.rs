@@ -15,7 +15,7 @@
 
 use crate::error::{Error, Result};
 use crate::hash::{crc32_ieee_parts, f32_to_f16, Sha256};
-use crate::posix_io::path_to_strict_utf8;
+use crate::posix_io::{path_to_strict_utf8, LINUX_O_NOFOLLOW};
 use crate::semantic::JEPA_DIM;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
@@ -48,7 +48,6 @@ pub const LEX_GATED_TAU: f32 = 0.18;
 pub const LEX_GATED_ALPHA: f32 = 0.80;
 
 const LINUX_O_RDONLY: c_int = 0;
-const LINUX_O_NOFOLLOW: c_int = 0o400000;
 const LINUX_O_NONBLOCK: c_int = 0o4000;
 const LINUX_O_CLOEXEC: c_int = 0o2000000;
 const ERRNO_ENOENT: i32 = 2;
@@ -75,8 +74,7 @@ fn f32_to_bf16(v: f32) -> u16 {
 
 #[inline]
 fn gelu_exact(x: f32) -> f32 {
-    const INV_SQRT2: f32 = 0.707_106_78;
-    0.5 * x * (1.0 + unsafe { erff(x * INV_SQRT2) })
+    0.5 * x * (1.0 + unsafe { erff(x * std::f32::consts::FRAC_1_SQRT_2) })
 }
 
 #[inline]

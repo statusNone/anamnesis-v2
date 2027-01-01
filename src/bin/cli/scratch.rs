@@ -3,7 +3,7 @@ use super::Result;
 use std::{
     io::{ErrorKind, Read},
     os::fd::OwnedFd,
-    os::unix::{net::UnixStream, process::CommandExt},
+    os::unix::net::UnixStream,
     path::Path,
     process::{Command, Stdio},
     thread,
@@ -103,11 +103,22 @@ pub fn pending_calls(text: &str, remaining: u64) -> Result<Vec<(String, J)>> {
 }
 
 pub fn python(code: &str) -> Result<String> {
-    run(Path::new("/usr/bin/bwrap"), code, Duration::from_secs(5))
+    run(Path::new("/usr/bin/bwrap"), code, Duration::from_secs(5), 6)
 }
 
-fn run(wrapper: &Path, code: &str, timeout: Duration) -> Result<String> {
+fn run(wrapper: &Path, code: &str, timeout: Duration, cpu_secs: u64) -> Result<String> {
     const LIMIT: usize = 8192;
+    let bootstrap = format!(
+        concat!(
+            "import os,resource,sys\n",
+            "resource.setrlimit(resource.RLIMIT_AS,(512<<20,512<<20))\n",
+            "resource.setrlimit(resource.RLIMIT_FSIZE,(16<<20,16<<20))\n",
+            "resource.setrlimit(resource.RLIMIT_CPU,({cpu},{cpu}))\n",
+            "resource.setrlimit(resource.RLIMIT_NPROC,(1,1))\n",
+            "os.execv(sys.executable,[sys.executable,'-I','-u','-c',sys.argv[1]])"
+        ),
+        cpu = cpu_secs
+    );
     let mut cmd = Command::new(wrapper);
     cmd.env_clear()
         .args(["--unshare-all", "--die-with-parent", "--new-session"]);
@@ -138,16 +149,13 @@ fn run(wrapper: &Path, code: &str, timeout: Duration) -> Result<String> {
         "PYTHONDONTWRITEBYTECODE",
         "1",
         "--",
-        // Limit processes after bwrap has created its namespace and helper.
+        // Apply all rlimits after bwrap creates its namespace so spawn stays
+        // posix_spawn-safe inside CUDA-initialized processes (no pre_exec fork).
         "/usr/bin/python3",
         "-I",
         "-u",
         "-c",
-        concat!(
-            "import os,resource,sys\n",
-            "resource.setrlimit(resource.RLIMIT_NPROC,(1,1))\n",
-            "os.execv(sys.executable,[sys.executable,'-I','-u','-c',sys.argv[1]])"
-        ),
+        &bootstrap,
         code,
     ]);
     let (mut reader, writer) = UnixStream::pair()?;
@@ -155,31 +163,6 @@ fn run(wrapper: &Path, code: &str, timeout: Duration) -> Result<String> {
     cmd.stdin(Stdio::null())
         .stdout(OwnedFd::from(writer.try_clone()?))
         .stderr(OwnedFd::from(writer));
-    // Linux x86_64 and aarch64 use the asm-generic resource IDs and two
-    // unsigned long values for struct rlimit. Only setrlimit runs after fork.
-    unsafe extern "C" {
-        fn setrlimit(
-            resource: std::ffi::c_int,
-            limit: *const [std::ffi::c_ulong; 2],
-        ) -> std::ffi::c_int;
-    }
-    const RLIMIT_CPU: i32 = 0;
-    const RLIMIT_FSIZE: i32 = 1;
-    const RLIMIT_AS: i32 = 9;
-    unsafe {
-        cmd.pre_exec(|| {
-            for (resource, cap) in [
-                (RLIMIT_AS, 512 << 20),
-                (RLIMIT_FSIZE, 16 << 20),
-                (RLIMIT_CPU, 6),
-            ] {
-                if setrlimit(resource, &[cap, cap]) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-            }
-            Ok(())
-        });
-    }
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("sandbox unavailable ({}): {e}", wrapper.display()))?;
@@ -340,6 +323,7 @@ else:
             Path::new("/usr/bin/bwrap"),
             "while True: pass",
             Duration::from_millis(150),
+            6,
         );
         assert!(timeout
             .err()
@@ -347,9 +331,22 @@ else:
         assert!(run(
             Path::new("/nonexistent/bwrap"),
             "print(4)",
-            Duration::from_secs(1)
+            Duration::from_secs(1),
+            6,
         )
         .is_err());
+        // Verify RLIMIT_CPU kills a busy loop cleanly before the wall-clock timeout.
+        let cpu_limit = run(
+            Path::new("/usr/bin/bwrap"),
+            "while True: pass",
+            Duration::from_secs(5),
+            1,
+        );
+        let cpu_err = cpu_limit.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(
+            cpu_err.contains("sandbox failed") && !cpu_err.contains("timeout"),
+            "expected RLIMIT_CPU kill, got: {cpu_err}"
+        );
         Ok(())
     }
 }

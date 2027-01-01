@@ -231,8 +231,22 @@ pub struct PageEntry {
     pub canonical_label: String,
 }
 
+fn strip_ascii_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &s[prefix.len()..])
+}
+
 impl PageEntry {
+    #[cfg(test)]
     pub fn matches_pattern(&self, raw_pattern: &str) -> bool {
+        self.matches_pattern_in(raw_pattern, &[])
+    }
+
+    /// Evaluate `raw_pattern` against `self`, treating any leading `<seg>/` that
+    /// matches any mounted pack's `pack_id` or `pack_slug` (ASCII case-insensitively)
+    /// strictly as a pack-scoped selector (never falling back to `self.rel_path`).
+    pub fn matches_pattern_in(&self, raw_pattern: &str, pack_names: &[String]) -> bool {
         let pat = raw_pattern.trim();
         if pat.is_empty() {
             return false;
@@ -250,44 +264,59 @@ impl PageEntry {
         if pat == self.canonical_label
             || pat == self.pool_id
             || pat.eq_ignore_ascii_case(&self.pointer_hex)
-            || pat == self.rel_path
             || pat == self.full_path
         {
             return true;
         }
         if let Some(slug) = self.pack_slug.as_deref() {
-            if pat == format!("{slug}:{}", self.rel_path) {
-                return true;
-            }
-            if let Some(sub) = pat.strip_prefix(&format!("{slug}:")) {
-                if sub.ends_with('/') {
-                    return self.rel_path.starts_with(sub);
+            if let Some(rest) = strip_ascii_prefix_ci(pat, slug) {
+                if let Some(sub) = rest.strip_prefix(':') {
+                    if sub.is_empty()
+                        || self.rel_path == sub
+                        || (sub.ends_with('/') && self.rel_path.starts_with(sub))
+                    {
+                        return true;
+                    }
+                }
+                if let Some(sub) = rest.strip_prefix('/') {
+                    if sub.is_empty()
+                        || self.rel_path == sub
+                        || (sub.ends_with('/') && self.rel_path.starts_with(sub))
+                    {
+                        return true;
+                    }
                 }
             }
-            if let Some(sub) = pat.strip_prefix(&format!("{slug}/")) {
-                return self.rel_path == sub
-                    || (sub.ends_with('/') && self.rel_path.starts_with(sub));
+        }
+        if let Some(rest) = strip_ascii_prefix_ci(pat, &self.pack_id) {
+            if let Some(sub) = rest.strip_prefix(':') {
+                if sub.is_empty()
+                    || self.rel_path == sub
+                    || (sub.ends_with('/') && self.rel_path.starts_with(sub))
+                {
+                    return true;
+                }
             }
         }
-        if let Some(sub) = pat.strip_prefix(&format!("{}:", self.pack_id)) {
-            if sub.ends_with('/') {
-                return self.rel_path.starts_with(sub);
-            }
-        }
-        if let Some(prefix) = pat.strip_suffix(':') {
-            return prefix.eq_ignore_ascii_case(&self.pack_id)
+        if let Some((head, _)) = pat.split_once('/') {
+            let head_is_mounted_pack = pack_names
+                .iter()
+                .any(|name| head.eq_ignore_ascii_case(name))
+                || head.eq_ignore_ascii_case(&self.pack_id)
                 || self
                     .pack_slug
                     .as_deref()
-                    .is_some_and(|slug| prefix.eq_ignore_ascii_case(slug));
+                    .is_some_and(|slug| head.eq_ignore_ascii_case(slug));
+            if head_is_mounted_pack {
+                return false;
+            }
+        }
+        if pat == self.rel_path {
+            return true;
         }
         if pat.ends_with('/') {
             // Restrict directory prefix matching strictly inside the pack root (never ancestor dirs).
-            return self.rel_path.starts_with(pat)
-                || self
-                    .pack_slug
-                    .as_deref()
-                    .is_some_and(|slug| pat.strip_suffix('/') == Some(slug));
+            return self.rel_path.starts_with(pat);
         }
         // Bare pattern matches an exact filename only (never directory segments inside unrelated packs).
         if !pat.contains('/') && !pat.contains(':') {
@@ -346,13 +375,24 @@ impl MemoryGate {
         })
     }
 
+    #[cfg(test)]
     pub fn permits(&self, entry: &PageEntry) -> bool {
-        if self.deny.iter().any(|p| entry.matches_pattern(p)) {
+        self.permits_in(entry, &[])
+    }
+
+    pub fn permits_in(&self, entry: &PageEntry, pack_names: &[String]) -> bool {
+        if self
+            .deny
+            .iter()
+            .any(|p| entry.matches_pattern_in(p, pack_names))
+        {
             return false;
         }
-        self.allow_layers
-            .iter()
-            .all(|layer| layer.iter().any(|p| entry.matches_pattern(p)))
+        self.allow_layers.iter().all(|layer| {
+            layer
+                .iter()
+                .any(|p| entry.matches_pattern_in(p, pack_names))
+        })
     }
 
     pub fn compose(alias: Option<MemoryGate>, patch: Option<GatePatch>) -> Result<Self> {
@@ -1140,6 +1180,102 @@ mod tests {
         };
         assert!(allow_beta_sub.permits(&beta_alpha_sub));
         assert!(!allow_beta_sub.permits(&alpha));
+
+        // P1-2: "alpha/" matches all pages in alpha (both allow and deny), and slug matching is ASCII CI.
+        let allow_alpha_slash = MemoryGate {
+            allow_layers: vec![vec!["alpha/".into()]],
+            ..Default::default()
+        };
+        assert!(allow_alpha_slash.permits(&alpha));
+        assert!(!allow_alpha_slash.permits(&beta));
+
+        let deny_alpha_slash = MemoryGate {
+            deny: vec!["alpha/".into()],
+            ..Default::default()
+        };
+        assert!(!deny_alpha_slash.permits(&alpha));
+        assert!(deny_alpha_slash.permits(&beta));
+
+        let alpha_doc = entry("pack1", "alpha", "doc.txt", "dddd");
+        for pat in [
+            "Alpha",
+            "Alpha:",
+            "Alpha/",
+            "Alpha:doc.txt",
+            "Alpha/doc.txt",
+            "PACK1:",
+            "PACK1:doc.txt",
+        ] {
+            assert!(
+                alpha_doc.matches_pattern(pat),
+                "expected {pat:?} to match alpha:doc.txt"
+            );
+            assert!(
+                !beta.matches_pattern(pat),
+                "expected {pat:?} NOT to match beta:notes/other.txt"
+            );
+        }
+        assert!(alpha.matches_pattern("Alpha:docs/"));
+        assert!(alpha.matches_pattern("Alpha/docs/"));
+        assert!(alpha.matches_pattern("PACK1:docs/"));
+        assert!(!alpha_doc.matches_pattern("Alpha/other.txt"));
+        assert!(!alpha_doc.matches_pattern("Alpha:other.txt"));
+
+        // Audit #1 Blocker #1: when `alpha` is mounted in the catalog, `alpha/`, `Alpha/`,
+        // and `alpha/secret.txt` MUST be strictly pack-scoped and NEVER match `beta:alpha/secret.txt`.
+        let pack_names: Vec<String> = ["pack1", "alpha", "pack2", "beta"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        for pat in ["alpha/", "Alpha/", "alpha/secret.txt", "Alpha/secret.txt"] {
+            let allow_pat = MemoryGate {
+                allow_layers: vec![vec![pat.into()]],
+                ..Default::default()
+            };
+            assert!(
+                !allow_pat.permits_in(&beta_alpha_sub, &pack_names),
+                "cross-pack leak for allow={pat:?}"
+            );
+            let deny_pat = MemoryGate {
+                deny: vec![pat.into()],
+                ..Default::default()
+            };
+            assert!(
+                deny_pat.permits_in(&beta_alpha_sub, &pack_names),
+                "collateral deny for deny={pat:?}"
+            );
+        }
+        for pat in ["alpha/", "Alpha/"] {
+            let allow_pat = MemoryGate {
+                allow_layers: vec![vec![pat.into()]],
+                ..Default::default()
+            };
+            assert!(allow_pat.permits_in(&alpha, &pack_names));
+            assert!(!allow_pat.permits_in(&beta, &pack_names));
+            let deny_pat = MemoryGate {
+                deny: vec![pat.into()],
+                ..Default::default()
+            };
+            assert!(!deny_pat.permits_in(&alpha, &pack_names));
+            assert!(deny_pat.permits_in(&beta, &pack_names));
+        }
+        // Explicit pack qualification `beta/alpha/` and `beta:alpha/` still selects beta's subdir.
+        for pat in ["beta/alpha/", "beta:alpha/", "Beta/alpha/"] {
+            let allow_pat = MemoryGate {
+                allow_layers: vec![vec![pat.into()]],
+                ..Default::default()
+            };
+            assert!(allow_pat.permits_in(&beta_alpha_sub, &pack_names));
+            assert!(!allow_pat.permits_in(&alpha, &pack_names));
+            assert!(!allow_pat.permits_in(&beta, &pack_names));
+        }
+        // Non-pack directory prefix `docs/` still matches subdirectories inside packs.
+        let allow_docs = MemoryGate {
+            allow_layers: vec![vec!["docs/".into()]],
+            ..Default::default()
+        };
+        assert!(allow_docs.permits_in(&alpha, &pack_names));
+        assert!(!allow_docs.permits_in(&beta, &pack_names));
     }
 
     #[test]

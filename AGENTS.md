@@ -14,7 +14,7 @@ This Rust library searches content-addressed pointers and mounts verified eviden
 | Pagination decisions and budgets | `paginate.rs` |
 | Autobrane telemetry tap | `autobrane_tap.rs`, `autobrane_tap/socket.rs` |
 | CLI binaries and demo | `bin/anamnesis.rs`, `bin/anamnesis_v2_demo.rs` |
-| CLI modules (`src/bin/cli/`) | `catalog.rs`, `config.rs`, `control.rs`, `ctl.rs`, `engine.rs`, `http.rs`, `json.rs`, `loom.rs`, `profile.rs`, `scratch.rs`, `setup.rs`, `tap.rs`, `toml.rs`, `ui.rs`, `update.rs` |
+| CLI modules (`src/bin/cli/`) | `backend_lib.rs`, `catalog.rs`, `config.rs`, `control.rs`, `ctl.rs`, `engine.rs`, `http.rs`, `json.rs`, `loom.rs`, `profile.rs`, `scratch.rs`, `setup.rs`, `tap.rs`, `toml.rs`, `ui.rs`, `update.rs` |
 
 The only Rust dependency is the sibling path crate at `../fovea-kv/rust/fovea-kv` (from `https://github.com/statusNone/fovea-kv`). Keep crates.io dependencies at zero and Cargo.lock out of the tree. Preserve exhaustive public configuration literals. Return typed errors from production code. Keep `unwrap()`, `expect()` and `panic!()` out of production paths. Resolve untrusted paths through `RootPolicy` and dir-FD operations with `O_NOFOLLOW`. Verify source hashes before materializing changed spans.
 

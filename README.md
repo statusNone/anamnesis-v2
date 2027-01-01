@@ -64,6 +64,26 @@ Loom mode defaults to `loom = false`, keeping v1.11.0 behavior unchanged unless 
 anamnesis ctl gate --model Qwen3-0.6B-Q8_0@alpha_only --recall manual --allow alpha/ --deny secret.txt --mount alpha:doc.txt:sharp
 ```
 
+### Dynamic bare-metal backend plugins (`--backend-lib`)
+
+To run a custom bare-metal `fovea_kv_backend_v1_t` `.so` engine without modifying `anamnesis`, pass local-only flags to `repl` or `serve` (or configure the matching top-level keys in `config.toml`; remote HTTP APIs never accept `backend_lib`):
+
+- CLI flags: `--backend-lib <path.so>`, `--backend-symbol <sym>` (default `anamnesis_backend_open_v1`), `--loops <1..=64>` (requires `FOVEA_KV_CAP_ELASTIC_LOOPS`).
+- `config.toml` keys: `backend_lib`, `backend_symbol`, `backend_loops` (all preserved across `anamnesis setup`; active path shown in `anamnesis models` footer, REPL banner, `GET /health`, and `GET /v1/anamnesis/status`).
+- Plugin ABI (C11, opened with `O_NOFOLLOW | O_CLOEXEC` and mapped via `/proc/self/fd/<fd>` with `RTLD_NOW | RTLD_LOCAL` after rejecting non-regular files, world-writable `.so` files, control characters, and non-identifier symbols; plugin dependencies should use absolute `RPATH` or standard loader paths rather than `$ORIGIN`):
+
+```c
+typedef int32_t (*anamnesis_backend_open_v1_fn)(
+    const char *model_path,
+    const fovea_kv_config_t *cfg,
+    fovea_kv_backend_v1_t *out_vtable,
+    void **out_ctx,
+    char *err_buf,
+    size_t err_cap);
+```
+
+Return `0` (`FOVEA_KV_OK`) with a populated `fovea_kv_backend_v1_t` (`struct_size`, `abi_version = FOVEA_KV_BACKEND_ABI_V1`, `capabilities` including `FOVEA_KV_CAP_PAGE_TABLE`, non-empty `name`, mandatory callbacks `describe`, `tokenize`, `detokenize`, `encode`, `release_page`, `page_bytes`, `mount`, `unmount`, `clear`, `reset`, `forward`, `sample`, and capability-matched optional callbacks for `FOVEA_KV_CAP_GAZE`, `FOVEA_KV_CAP_WSIG_TAP`, `FOVEA_KV_CAP_EARLY_ABORT`, `FOVEA_KV_CAP_CKVP_WARM`). Capability flags such as `FOVEA_KV_CAP_NOPE_DIMMER`, `FOVEA_KV_CAP_ROPE_BOKEH`, and `FOVEA_KV_CAP_ELASTIC_LOOPS` automatically govern `--nope`, Loom `:bokeh`/`beta` mounts, and `--loops`. `fovea-kv` callback backends currently require greedy sampling (`--temp 0` / `"temperature": 0`); non-greedy `temperature > 1e-6` is rejected fail-closed at startup and pre-flight (`HTTP 400`). `Engine` drops `FoveaKv` (`vtable.destroy`) before `dlclose`.
+
 ## Autobrane telemetry
 
 The Linux Unified Binary Telemetry Tap v1 subscriber reads one frame per `AF_UNIX SOCK_SEQPACKET` packet. The router can use live `IXPK` frames containing `W_PK` vectors to rank mounted packs. In the other direction, `AutobraneTapPublisher` sends non-blocking `AF_UNIX SOCK_DGRAM` telemetry to MLTQ/Autobrane Studio. Both paths use zero crates.io dependencies. Run the example from the checkout with the native library on the build and runtime search paths. [Tap implementation](src/autobrane_tap.rs) · [Runnable example](examples/autobrane_tap_demo.rs)

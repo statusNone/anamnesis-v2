@@ -95,7 +95,12 @@ pub struct Tap {
     seq: u32,
 }
 impl Tap {
-    pub fn new(path: &str, model: &str, info: ModelInfo) -> Result<Self> {
+    pub fn new(
+        path: &str,
+        model: &str,
+        info: ModelInfo,
+        fallback_family: Option<&str>,
+    ) -> Result<Self> {
         let stream_epoch = next_stream_epoch();
         let mut t = Self {
             publisher: AutobraneTapPublisher::new(path)?,
@@ -103,6 +108,14 @@ impl Tap {
             dropped: 0,
             sent: 0,
             seq: 0,
+        };
+        let family = match fallback_family {
+            Some(fb) => metadata_string(model, "general.architecture")
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| fb.to_owned()),
+            None => metadata_string(model, "general.architecture")?
+                .ok_or("missing GGUF architecture")?,
         };
         t.send(TapFrame::Meta(TapMetaFrame {
             flags: TapMetaFlags(TapMetaFlags::LOADED | TapMetaFlags::HAS_LOGITS),
@@ -115,8 +128,7 @@ impl Tap {
             timestamp_us: timestamp_us(),
             tap_layers: vec![info.resolved_wsig_layer as i32],
             model_id: model.into(),
-            family: metadata_string(model, "general.architecture")?
-                .ok_or("missing GGUF architecture")?,
+            family,
             tap_labels: vec!["W_sig".into()],
         }))?;
         Ok(t)

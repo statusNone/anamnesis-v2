@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-use super::{loom, toml, Result};
+use super::{backend_lib, loom, toml, Result};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env,
@@ -16,6 +16,9 @@ pub struct Config {
     pub profiles_dir: PathBuf,
     pub default_index_dirs: Vec<PathBuf>,
     pub loom: bool,
+    pub backend_lib: Option<String>,
+    pub backend_symbol: Option<String>,
+    pub backend_loops: Option<u32>,
     pub gates: BTreeMap<String, toml::GateSettings>,
 }
 
@@ -105,6 +108,29 @@ impl Config {
             Some(s) => expand(&s)?,
             None => base("XDG_CACHE_HOME", ".cache")?.join("profiles"),
         };
+        if let Some(lib) = settings.backend_lib.as_deref() {
+            backend_lib::validate_lib_path_syntax(lib)
+                .map_err(|e| format!("{}: backend_lib: {e}", path.display()))?;
+        }
+        if let Some(sym) = settings.backend_symbol.as_deref() {
+            backend_lib::validate_symbol(sym)
+                .map_err(|e| format!("{}: backend_symbol: {e}", path.display()))?;
+        }
+        let backend_loops = settings
+            .backend_loops
+            .map(|n| {
+                let k = u32::try_from(n).map_err(|_| {
+                    format!(
+                        "{}: backend_loops must be in {}..={}",
+                        path.display(),
+                        backend_lib::MIN_LOOPS,
+                        backend_lib::MAX_LOOPS
+                    )
+                })?;
+                backend_lib::validate_loops(k)
+                    .map_err(|e| format!("{}: {e}", path.display()))
+            })
+            .transpose()?;
         for (name, gate) in &settings.gates {
             loom::validate_gate_name(name)
                 .and_then(|()| loom::MemoryGate::from_settings(gate).map(|_| ()).map_err(|e| e.to_string()))
@@ -117,6 +143,9 @@ impl Config {
             default_model: settings.default_model,
             default_index_dirs: dirs(settings.default_index_dirs.unwrap_or_default())?,
             loom: settings.loom.unwrap_or(false),
+            backend_lib: settings.backend_lib,
+            backend_symbol: settings.backend_symbol,
+            backend_loops,
             gates: settings.gates,
         })
     }
@@ -219,6 +248,17 @@ impl Config {
                 self.searched(),
                 table_text(&self.path.to_string_lossy())
             )?;
+            if let Some(lib) = self.backend_lib.as_deref() {
+                writeln!(
+                    out,
+                    "{}",
+                    backend_lib::format_configured_line(
+                        lib,
+                        self.backend_symbol.as_deref(),
+                        self.backend_loops
+                    )
+                )?;
+            }
             return Ok(());
         }
         let default = self.default_model.as_deref().and_then(|name| {
@@ -233,6 +273,17 @@ impl Config {
             env_path("HOME").as_deref(),
             color,
         )?;
+        if let Some(lib) = self.backend_lib.as_deref() {
+            writeln!(
+                out,
+                "\n{}",
+                backend_lib::format_configured_line(
+                    lib,
+                    self.backend_symbol.as_deref(),
+                    self.backend_loops
+                )
+            )?;
+        }
         Ok(())
     }
 }

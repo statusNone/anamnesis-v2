@@ -49,9 +49,21 @@ pub fn display(cmd: &str, v: &J, color: bool) {
     let f = |k| field(v, k);
     match cmd {
         "status" => {
-            for (label, value) in [
+            let caps = f("backend_caps");
+            let backend_line = if caps.is_empty() {
+                f("backend")
+            } else {
+                format!("{} · {caps}", f("backend"))
+            };
+            let mut rows = vec![
                 ("model", f("model_stem")),
                 ("path", path(Path::new(&f("model")))),
+                ("backend", backend_line),
+            ];
+            if let Some(J::Str(lib)) = v.get("backend_lib") {
+                rows.push(("backend lib", path(Path::new(lib))));
+            }
+            rows.extend([
                 ("context", f("ctx")),
                 (
                     "memory",
@@ -82,7 +94,8 @@ pub fn display(cmd: &str, v: &J, color: bool) {
                 ),
                 ("tap", format!("{} · {}", f("tap_enabled"), f("tap_socket"))),
                 ("system", f("system_prompt")),
-            ] {
+            ]);
+            for (label, value) in rows {
                 println!("  {label:<14}  {value}");
             }
         }

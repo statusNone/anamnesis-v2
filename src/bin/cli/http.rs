@@ -1,4 +1,5 @@
 use super::{
+    backend_lib,
     catalog::GateReport,
     config::Config,
     control::{self, obj},
@@ -503,6 +504,12 @@ fn handle_completions(
     let parsed = (|| -> Result<(loom::CompletionRequest, loom::MemoryGate, String)> {
         let body = parse_json(std::str::from_utf8(&req.body)?)?;
         let c = loom::parse_completion_request(&body, e.opts.max_tokens)?;
+        if e.backend_lib_display().is_some() && c.temperature > 1e-6 {
+            return Err(
+                "callback backends currently support greedy sampling only (pass temperature: 0)"
+                    .into(),
+            );
+        }
         let alias_name = c
             .model
             .as_deref()
@@ -709,6 +716,20 @@ fn handle(
                 obj([
                     ("status", J::str("ok")),
                     ("model", model),
+                    ("backend", J::str(e.kv.backend_name())),
+                    (
+                        "backend_caps",
+                        J::arr(
+                            backend_lib::caps_labels(e.kv.backend_caps())
+                                .into_iter()
+                                .map(J::str)
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "backend_lib",
+                        e.backend_lib_display().map(J::str).unwrap_or(J::Null),
+                    ),
                     ("indexed_docs", J::uint(e.lib.count() as u64)),
                     ("band1_enabled", J::Bool(true)),
                     ("tap_enabled", J::Bool(e.tap.is_some())),

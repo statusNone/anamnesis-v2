@@ -199,6 +199,18 @@ pub fn walk(
     } else {
         extra.push_str("\n# Stateless Loom mode (/v1/completions, gates, aliases)\n# loom = false\n");
     }
+    if c.backend_lib.is_some() || c.backend_symbol.is_some() || c.backend_loops.is_some() {
+        extra.push_str("\n# Dynamic bare-metal backend plugin (local-only)\n");
+        if let Some(lib) = c.backend_lib.as_deref() {
+            extra.push_str(&format!("backend_lib = {}\n", quoted(lib)?));
+        }
+        if let Some(sym) = c.backend_symbol.as_deref() {
+            extra.push_str(&format!("backend_symbol = {}\n", quoted(sym)?));
+        }
+        if let Some(k) = c.backend_loops {
+            extra.push_str(&format!("backend_loops = {k}\n"));
+        }
+    }
     for (name, gate) in &c.gates {
         extra.push_str(&format!("\n[gates.{name}]\n"));
         if let Some(recall) = &gate.recall {

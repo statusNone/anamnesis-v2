@@ -19,6 +19,9 @@ pub struct Settings {
     pub profiles_dir: Option<String>,
     pub default_index_dirs: Option<Vec<String>>,
     pub loom: Option<bool>,
+    pub backend_lib: Option<String>,
+    pub backend_symbol: Option<String>,
+    pub backend_loops: Option<u64>,
     pub gates: BTreeMap<String, GateSettings>,
 }
 
@@ -191,6 +194,22 @@ impl Parser<'_> {
         }
     }
 
+    fn uint(&mut self) -> Result<u64> {
+        let end = self
+            .rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(self.rest.len());
+        if end == 0 {
+            return Err("expected unsigned integer".into());
+        }
+        let (digits, rest) = self.rest.split_at(end);
+        let value = digits
+            .parse::<u64>()
+            .map_err(|_| "unsigned integer out of range")?;
+        self.rest = rest;
+        Ok(value)
+    }
+
     fn table_header(&mut self) -> Result<String> {
         if !self.take('[') {
             return Err("expected '['".into());
@@ -301,11 +320,23 @@ impl Parser<'_> {
                         s.profiles_dir = Some(self.string()?)
                     }
                     "loom" if s.loom.is_none() => s.loom = Some(self.boolean()?),
+                    "backend_lib" if s.backend_lib.is_none() => {
+                        s.backend_lib = Some(self.string()?)
+                    }
+                    "backend_symbol" if s.backend_symbol.is_none() => {
+                        s.backend_symbol = Some(self.string()?)
+                    }
+                    "backend_loops" if s.backend_loops.is_none() => {
+                        s.backend_loops = Some(self.uint()?)
+                    }
                     "model_dirs"
                     | "default_index_dirs"
                     | "default_model"
                     | "profiles_dir"
-                    | "loom" => return Err(format!("duplicate key {key}")),
+                    | "loom"
+                    | "backend_lib"
+                    | "backend_symbol"
+                    | "backend_loops" => return Err(format!("duplicate key {key}")),
                     _ => return Err(format!("unknown key {key}")),
                 }
             }

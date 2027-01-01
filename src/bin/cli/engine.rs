@@ -1,4 +1,5 @@
 use super::{
+    backend_lib,
     catalog::{GateReport, Library, Mounts},
     json::JsonValue as J,
     loom::{
@@ -9,7 +10,10 @@ use super::{
     tap::Tap,
     Options, Result,
 };
-use fovea_kv::{ArchKind, Config, FoveaKv, GenConfig, StopReason, FOVEA_KV_CAP_NOPE_DIMMER};
+use fovea_kv::{
+    ArchKind, Config, FoveaKv, GenConfig, StopReason, FOVEA_KV_CAP_ELASTIC_LOOPS,
+    FOVEA_KV_CAP_NOPE_DIMMER,
+};
 
 /// Minimal shared position-0 sink conditioned identically in Band-1 and Band-2
 /// on sink-sensitive spines so `prefix_len = 0` never turns `[` into a rogue sink.
@@ -41,12 +45,54 @@ use std::{
 #[path = "profile.rs"]
 mod profile;
 pub type Messages = Vec<(String, String)>;
+/// Keeps `kv` before `_lib` on both stock and plugin paths so drop order is
+/// structurally unbreakable across `Engine::open` (including early `?` returns).
+enum BackendSlot {
+    Stock(FoveaKv),
+    Plugin(backend_lib::LoadedBackend),
+}
+
+impl BackendSlot {
+    fn kv(&self) -> &FoveaKv {
+        match self {
+            Self::Stock(kv) => kv,
+            Self::Plugin(b) => &b.kv,
+        }
+    }
+    fn kv_mut(&mut self) -> &mut FoveaKv {
+        match self {
+            Self::Stock(kv) => kv,
+            Self::Plugin(b) => &mut b.kv,
+        }
+    }
+    fn plugin_path(&self) -> Option<&Path> {
+        match self {
+            Self::Stock(_) => None,
+            Self::Plugin(b) => Some(&b.path),
+        }
+    }
+    /// Deconstruct immediately inside `Engine::open`'s final `Ok(Self { ... })`
+    /// literal with no fallible operations in between.
+    fn into_parts(self) -> (FoveaKv, Option<backend_lib::LoadedBackendLib>) {
+        match self {
+            Self::Stock(kv) => (kv, None),
+            Self::Plugin(b) => {
+                let (kv, lib, _) = b.into_parts();
+                (kv, Some(lib))
+            }
+        }
+    }
+}
+
 pub struct Engine {
     pub turns: u64,
     pub saved: u64,
     pub last_pages: Vec<String>,
     pub sources: Vec<(std::path::PathBuf, bool)>,
     pub kv: FoveaKv,
+    // Field order invariant: `kv` MUST precede `_backend_lib` so `FoveaKv::drop`
+    // (`vtable.destroy`) always runs before `LoadedBackendLib::drop` (`dlclose`).
+    _backend_lib: Option<backend_lib::LoadedBackendLib>,
     pub lib: Library,
     pub opts: Options,
     pub tap: Option<Tap>,
@@ -79,8 +125,41 @@ pub struct RawCompletion {
 }
 
 impl Engine {
+    pub fn backend_lib_display(&self) -> Option<&str> {
+        self._backend_lib
+            .as_ref()
+            .and_then(|l| l.path.to_str())
+            .or(self.opts.backend_lib.as_deref())
+    }
     pub fn open(opts: Options) -> Result<Self> {
-        let template = super::tap::metadata_string(&opts.model, "tokenizer.chat_template")?;
+        let using_backend_lib = opts.backend_lib.is_some();
+        if !using_backend_lib {
+            if opts.backend_symbol.is_some() {
+                return Err(
+                    "--backend-symbol requires --backend-lib or backend_lib in config.toml".into(),
+                );
+            }
+            if opts.loops.is_some() {
+                return Err(
+                    "--loops / backend_loops requires a backend advertising FOVEA_KV_CAP_ELASTIC_LOOPS; stock llama.cpp lacks it"
+                        .into(),
+                );
+            }
+        } else if opts.temp > 1e-6 {
+            return Err(
+                "callback backends currently support greedy sampling only (pass --temp 0)".into(),
+            );
+        }
+        if let Some(k) = opts.loops {
+            backend_lib::validate_loops(k)?;
+        }
+        let template = if using_backend_lib {
+            super::tap::metadata_string(&opts.model, "tokenizer.chat_template")
+                .ok()
+                .flatten()
+        } else {
+            super::tap::metadata_string(&opts.model, "tokenizer.chat_template")?
+        };
         let assistant_prefix =
             assistant_prefix_from_template(template.as_deref().unwrap_or_default());
         let mut cfg = Config::new(&opts.model);
@@ -98,24 +177,63 @@ impl Engine {
         cfg.band0_sink_cap = opts.ctx;
         cfg.threads = opts.threads;
         cfg.band1_max_slots = if opts.loom { 16 } else { 3 };
-        let delta = profile::apply(&mut cfg, &opts.profiles_dir)?;
-        let mut kv = FoveaKv::open(&cfg)?;
-        let nope = opts.nope || kv.arch_info()?.is_nope;
-        if nope && kv.backend_caps() & FOVEA_KV_CAP_NOPE_DIMMER == 0 {
-            return Err("NoPE -beta dimming requires a dimmer-capable backend such as dory2; the loaded GGUF backend lacks FOVEA_KV_CAP_NOPE_DIMMER".into());
+        let delta = if using_backend_lib {
+            0
+        } else {
+            profile::apply(&mut cfg, &opts.profiles_dir)?
+        };
+        let mut slot = if let Some(lib_path) = opts.backend_lib.as_deref() {
+            let sym = opts
+                .backend_symbol
+                .as_deref()
+                .unwrap_or(backend_lib::DEFAULT_BACKEND_SYMBOL);
+            BackendSlot::Plugin(backend_lib::open_backend(lib_path, sym, &cfg)?)
+        } else {
+            BackendSlot::Stock(FoveaKv::open(&cfg)?)
+        };
+        if using_backend_lib && (cfg.gaze_layer >= 0 || cfg.wsig_layer >= 0) {
+            slot.kv_mut()
+                .set_backend_layers(cfg.gaze_layer, cfg.wsig_layer)?;
+        }
+        let backend_name = slot.kv().backend_name();
+        let backend_caps = slot.kv().backend_caps();
+        if let Some(k) = opts.loops {
+            if backend_caps & FOVEA_KV_CAP_ELASTIC_LOOPS == 0 {
+                return Err(format!(
+                    "--loops {k} requires FOVEA_KV_CAP_ELASTIC_LOOPS; backend {backend_name:?} does not advertise it"
+                )
+                .into());
+            }
+            slot.kv_mut().set_backend_loops(k)?;
+        }
+        let nope = opts.nope || slot.kv().arch_info()?.is_nope;
+        if nope && backend_caps & FOVEA_KV_CAP_NOPE_DIMMER == 0 {
+            return Err(format!(
+                "NoPE -beta dimming requires a dimmer-capable backend such as dory2; backend {backend_name:?} lacks FOVEA_KV_CAP_NOPE_DIMMER"
+            )
+            .into());
         }
         let fds = anamnesis_v2::count_open_nvidia_fds();
-        if cfg.ngl == 0 && (fds != 0 || kv.model_info()?.open_nvidia_fds != 0) {
+        if cfg.ngl == 0 && (fds != 0 || slot.kv().model_info()?.open_nvidia_fds != 0) {
             return Err("CPU mode found open NVIDIA descriptors".into());
         }
-        eprintln!(
-            "[model] {} open_nvidia_fds={fds}",
-            super::ui::safe(&opts.model)
-        );
-        kv.set_sinks_text(&sink(&opts.system, opts.python))?;
+        if let Some(lib_path) = slot.plugin_path() {
+            eprintln!(
+                "[model] {} backend={} backend_lib={} open_nvidia_fds={fds}",
+                super::ui::safe(&opts.model),
+                super::ui::safe(&backend_name),
+                super::ui::path(lib_path)
+            );
+        } else {
+            eprintln!(
+                "[model] {} open_nvidia_fds={fds}",
+                super::ui::safe(&opts.model)
+            );
+        }
+        slot.kv_mut().set_sinks_text(&sink(&opts.system, opts.python))?;
         let mut lib = Library::default();
         for dir in &opts.index {
-            lib.index(&mut kv, Path::new(dir))?;
+            lib.index(slot.kv_mut(), Path::new(dir))?;
         }
         for pack in &opts.packs {
             lib.pack(Path::new(pack))?;
@@ -123,8 +241,12 @@ impl Engine {
         let tap = opts
             .tap
             .as_ref()
-            .map(|p| Tap::new(p, &opts.model, kv.model_info()?))
+            .map(|p| {
+                let fallback = using_backend_lib.then_some(backend_name.as_str());
+                Tap::new(p, &opts.model, slot.kv().model_info()?, fallback)
+            })
             .transpose()?;
+        let (kv, _backend_lib) = slot.into_parts();
         Ok(Self {
             turns: 0,
             saved: 0,
@@ -132,6 +254,7 @@ impl Engine {
             sources: Vec::new(),
             assistant_prefix,
             kv,
+            _backend_lib,
             lib,
             opts,
             tap,

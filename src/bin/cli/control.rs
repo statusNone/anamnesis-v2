@@ -1,4 +1,5 @@
 use super::{
+    backend_lib,
     config::{expand, Config},
     engine::Engine,
     json::JsonValue as J,
@@ -81,6 +82,20 @@ pub fn execute(e: &mut Engine, c: &Config, cmd: &str, body: &J) -> Result<J> {
                         .unwrap_or_default()
                         .to_string_lossy(),
                 ),
+            ),
+            ("backend", J::str(e.kv.backend_name())),
+            (
+                "backend_caps",
+                J::arr(
+                    backend_lib::caps_labels(e.kv.backend_caps())
+                        .into_iter()
+                        .map(J::str)
+                        .collect(),
+                ),
+            ),
+            (
+                "backend_lib",
+                e.backend_lib_display().map(J::str).unwrap_or(J::Null),
             ),
             ("ctx", J::uint(e.opts.ctx.into())),
             (
@@ -209,9 +224,14 @@ pub fn execute(e: &mut Engine, c: &Config, cmd: &str, body: &J) -> Result<J> {
             ])
         }
         "model" => {
-            let path = c.resolve(Some(string("model")?))?;
+            let requested = string("model")?;
+            let model_str =
+                super::resolve_model_for_backend(c, Some(requested), e.opts.backend_lib.is_some())?;
             let mut opts = e.opts.clone();
-            opts.model = path.to_str().ok_or("expected UTF-8 model path")?.into();
+            if let Some(canon) = e.backend_lib_display() {
+                opts.backend_lib = Some(canon.to_owned());
+            }
+            opts.model = model_str;
             opts.profiles_dir = c.profiles_dir.clone();
             let mut next = Engine::open(opts)?;
             for (p, dir) in &e.sources {
@@ -248,7 +268,16 @@ pub fn execute(e: &mut Engine, c: &Config, cmd: &str, body: &J) -> Result<J> {
             let expanded = expand(path)?;
             let path = expanded.to_str().ok_or("socket path requires UTF-8")?;
             e.tap = if on {
-                Some(tap::Tap::new(path, &e.opts.model, e.kv.model_info()?)?)
+                let backend_name = e.kv.backend_name();
+                let fallback = e
+                    .backend_lib_display()
+                    .map(|_| backend_name.as_str());
+                Some(tap::Tap::new(
+                    path,
+                    &e.opts.model,
+                    e.kv.model_info()?,
+                    fallback,
+                )?)
             } else {
                 None
             };

@@ -3,7 +3,9 @@ use super::{
     Result,
 };
 use anamnesis_v2::*;
-use fovea_kv::{FoveaKv, PageMode, FOVEA_KV_CAP_NOPE_DIMMER};
+use fovea_kv::{
+    FoveaKv, PageMode, FOVEA_KV_CAP_NOPE_DIMMER, FOVEA_KV_CAP_ROPE_BOKEH, FOVEA_KV_CAP_WSIG_TAP,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -11,7 +13,62 @@ use std::{
     time::Instant,
 };
 const FILE_CAP: u64 = 1 << 20;
-const NOPE_BETA_ERR: &str = "NoPE -beta dimming requires a dimmer-capable backend such as dory2; the loaded GGUF backend lacks FOVEA_KV_CAP_NOPE_DIMMER";
+const NOPE_BETA_ERR: &str = "NoPE -beta dimming requires a dimmer-capable backend such as dory2; the loaded backend lacks FOVEA_KV_CAP_NOPE_DIMMER";
+const BOKEH_CAP_ERR: &str =
+    "BOKEH focus requires FOVEA_KV_CAP_ROPE_BOKEH or FOVEA_KV_CAP_NOPE_DIMMER";
+const WSIG_INDEX_ERR: &str =
+    "indexing requires a backend advertising FOVEA_KV_CAP_WSIG_TAP";
+
+fn require_wsig(kv: &FoveaKv) -> Result<()> {
+    if kv.backend_caps() & FOVEA_KV_CAP_WSIG_TAP == 0 {
+        return Err(WSIG_INDEX_ERR.into());
+    }
+    Ok(())
+}
+
+fn apply_explicit_bokeh(
+    kv: &mut FoveaKv,
+    page: &str,
+    delta: i32,
+    nope: bool,
+    caps: u64,
+) -> Result<String> {
+    let has_dimmer = caps & FOVEA_KV_CAP_NOPE_DIMMER != 0;
+    let has_rope_bokeh = caps & FOVEA_KV_CAP_ROPE_BOKEH != 0;
+    if nope || (has_dimmer && !has_rope_bokeh) {
+        kv.pool_set_beta(page, 1.0)?;
+        Ok("NoPE-1".into())
+    } else if has_rope_bokeh {
+        let d = if delta > 0 { delta } else { 256 };
+        kv.pool_set_state(page, PageMode::Bokeh, d)?;
+        Ok(format!("BOKEH+{d}"))
+    } else {
+        Err(BOKEH_CAP_ERR.into())
+    }
+}
+
+fn apply_secondary_focus(
+    kv: &mut FoveaKv,
+    page: &str,
+    delta: i32,
+    nope: bool,
+    caps: u64,
+) -> Result<String> {
+    let has_dimmer = caps & FOVEA_KV_CAP_NOPE_DIMMER != 0;
+    let has_rope_bokeh = caps & FOVEA_KV_CAP_ROPE_BOKEH != 0;
+    if nope || (has_dimmer && !has_rope_bokeh) {
+        kv.pool_set_beta(page, 1.0)?;
+        Ok("NoPE-1".into())
+    } else if has_rope_bokeh {
+        let d = if delta > 0 { delta } else { 256 };
+        kv.pool_set_state(page, PageMode::Bokeh, d)?;
+        Ok(format!("BOKEH+{d}"))
+    } else {
+        // Backend supports neither ROPE_BOKEH nor NOPE_DIMMER; keep secondary page SHARP.
+        kv.pool_set_state(page, PageMode::Sharp, 0)?;
+        Ok("SHARP".into())
+    }
+}
 
 #[derive(Default)]
 pub struct Library {
@@ -45,6 +102,7 @@ pub struct GatedMounts {
 }
 
 fn signature(kv: &mut FoveaKv, text: &str) -> Result<Option<Vec<f32>>> {
+    require_wsig(kv)?;
     let ids = kv.tokenize(text, false)?;
     if ids.is_empty() {
         return Ok(None);
@@ -87,6 +145,7 @@ impl Library {
         Ok(())
     }
     pub fn index(&mut self, kv: &mut FoveaKv, root: &Path) -> Result<()> {
+        require_wsig(kv)?;
         let mut policy = RootPolicy::new();
         let root = policy.register_root(ROOT_WORKSPACE, root)?;
         let mut dirs = vec![root.clone()];
@@ -158,6 +217,7 @@ impl Library {
         Ok(())
     }
     pub fn ingest(&mut self, kv: &mut FoveaKv, path: &Path, dir_only: bool) -> Result<()> {
+        require_wsig(kv)?;
         let ty = fs::symlink_metadata(path)?.file_type();
         if ty.is_dir() {
             return self.index(kv, path);
@@ -294,9 +354,19 @@ impl Library {
         names
     }
     pub fn validate_gate(&self, backend_caps: u64, gate: &MemoryGate) -> Result<()> {
-        let has_beta = gate.mounts.iter().any(|m| m.beta.is_some());
-        if has_beta && backend_caps & FOVEA_KV_CAP_NOPE_DIMMER == 0 {
+        let supports_beta = backend_caps & FOVEA_KV_CAP_NOPE_DIMMER != 0;
+        let supports_rope_bokeh = backend_caps & FOVEA_KV_CAP_ROPE_BOKEH != 0;
+        if gate.mounts.iter().any(|m| m.beta.is_some()) && !supports_beta {
             return Err(NOPE_BETA_ERR.into());
+        }
+        if gate
+            .mounts
+            .iter()
+            .any(|m| m.focus == FocusMode::Bokeh && m.beta.is_none())
+            && !supports_beta
+            && !supports_rope_bokeh
+        {
+            return Err(BOKEH_CAP_ERR.into());
         }
         let pack_names = self.pack_names();
         for spec in &gate.mounts {
@@ -323,6 +393,7 @@ impl Library {
             }
         }
         let supports_beta = backend_caps & FOVEA_KV_CAP_NOPE_DIMMER != 0;
+        let supports_rope_bokeh = backend_caps & FOVEA_KV_CAP_ROPE_BOKEH != 0;
         let mut valid_mounts = Vec::new();
         let mut blocked_mounts = Vec::new();
         for m in &gate.mounts {
@@ -338,6 +409,12 @@ impl Library {
                         blocked_mounts.push((m.label(), "page blocked by memory gate".into()));
                     } else if m.beta.is_some() && !supports_beta {
                         blocked_mounts.push((m.label(), NOPE_BETA_ERR.into()));
+                    } else if m.focus == FocusMode::Bokeh
+                        && m.beta.is_none()
+                        && !supports_beta
+                        && !supports_rope_bokeh
+                    {
+                        blocked_mounts.push((m.label(), BOKEH_CAP_ERR.into()));
                     } else {
                         valid_mounts.push(m.label());
                     }
@@ -447,6 +524,7 @@ impl Library {
             skipped: ids.is_empty(),
             ..Default::default()
         };
+        let caps = kv.backend_caps();
         for (i, id) in ids.iter().take(2).enumerate() {
             let vp = self
                 .catalog
@@ -463,12 +541,8 @@ impl Library {
             let focus = if i == 0 {
                 kv.pool_set_state(&page, PageMode::Sharp, 0)?;
                 "SHARP".into()
-            } else if nope {
-                kv.pool_set_beta(&page, 1.0)?;
-                "NoPE-1".into()
             } else {
-                kv.pool_set_state(&page, PageMode::Bokeh, delta)?;
-                format!("BOKEH+{delta}")
+                apply_secondary_focus(kv, &page, delta, nope, caps)?
             };
             metrics.ids.push(page);
             metrics.saved += meta.n_tokens;
@@ -581,6 +655,9 @@ impl Library {
             }
         }
 
+        let caps = kv.backend_caps();
+        let has_dimmer = caps & FOVEA_KV_CAP_NOPE_DIMMER != 0;
+        let has_rope_bokeh = caps & FOVEA_KV_CAP_ROPE_BOKEH != 0;
         let mut void_score = 0.0f32;
         if gate.recall == RecallMode::Auto && !permitted_ids.is_empty() {
             let (hits, signal) = if blocked_count == 0 {
@@ -599,12 +676,15 @@ impl Library {
                     if suppressed_ids.contains(&hit.id) || !planned_ids.insert(hit.id.clone()) {
                         continue;
                     }
-                    let focus = if plan.is_empty() {
-                        FocusMode::Sharp
+                    let (focus, beta) = if plan.is_empty() {
+                        (FocusMode::Sharp, None)
+                    } else if nope || (has_dimmer && !has_rope_bokeh) {
+                        (FocusMode::Bokeh, Some(1.0))
+                    } else if has_rope_bokeh {
+                        (FocusMode::Bokeh, None)
                     } else {
-                        FocusMode::Bokeh
+                        (FocusMode::Sharp, None)
                     };
-                    let beta = (focus == FocusMode::Bokeh && nope).then_some(1.0);
                     plan.push((hit.id, focus, beta));
                     auto_added += 1;
                 }
@@ -638,10 +718,7 @@ impl Library {
                         kv.pool_set_state(&page, PageMode::Sharp, 0)?;
                         "SHARP".into()
                     }
-                    FocusMode::Bokeh => {
-                        kv.pool_set_state(&page, PageMode::Bokeh, delta)?;
-                        format!("BOKEH+{delta}")
-                    }
+                    FocusMode::Bokeh => apply_explicit_bokeh(kv, &page, delta, nope, caps)?,
                     FocusMode::Off => continue,
                 }
             };

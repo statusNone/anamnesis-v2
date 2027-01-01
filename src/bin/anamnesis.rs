@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: MIT
+#[path = "cli/backend_lib.rs"]
+mod backend_lib;
 #[path = "cli/catalog.rs"]
 mod catalog;
 #[path = "cli/config.rs"]
@@ -56,6 +58,9 @@ anamnesis repl|serve [--model <path-or-name>] [options]
   --temp <f>          Sampling temperature (default 0)
   --top-p <f>         Nucleus probability (default 1)
   --nope              Require NoPE optical dimming
+  --backend-lib <so>  Load bare-metal fovea_kv_backend_v1 plugin (local-only)
+  --backend-symbol <s> Open symbol in --backend-lib (default anamnesis_backend_open_v1)
+  --loops <k>         Elastic loop depth 1..=64 (requires FOVEA_KV_CAP_ELASTIC_LOOPS)
   --system <text>     Set system instruction
   --no-color          Disable terminal color
   --bind <host:port>  Listen address for serve (default 127.0.0.1:8080)
@@ -84,11 +89,66 @@ struct Options {
     temp: f32,
     top_p: f32,
     nope: bool,
+    backend_lib: Option<String>,
+    backend_symbol: Option<String>,
+    loops: Option<u32>,
     system: String,
     no_color: bool,
     bind: String,
     allow_remote: bool,
     loom: bool,
+}
+pub(crate) fn resolve_model_for_backend(
+    config: &config::Config,
+    cli: Option<&str>,
+    has_backend_lib: bool,
+) -> Result<String> {
+    if !has_backend_lib {
+        return config
+            .resolve(cli)
+            .and_then(|p| {
+                p.into_os_string()
+                    .into_string()
+                    .map_err(|_| "model path requires UTF-8".into())
+            });
+    }
+    if let Ok(p) = config.resolve(cli) {
+        return p
+            .into_os_string()
+            .into_string()
+            .map_err(|_| "model path requires UTF-8".into());
+    }
+    let raw = cli
+        .or(config.default_model.as_deref())
+        .ok_or_else(|| {
+            format!(
+                "pass --model <path-or-name> or set default_model in {}",
+                ui::safe(&config.path.to_string_lossy())
+            )
+        })?;
+    if raw.trim().is_empty() || raw.chars().any(char::is_control) {
+        return Err("invalid model path".into());
+    }
+    if raw.starts_with('~') {
+        let expanded = config::expand(raw)?;
+        if let Ok(canon) = std::fs::canonicalize(&expanded) {
+            return canon
+                .into_os_string()
+                .into_string()
+                .map_err(|_| "model path requires UTF-8".into());
+        }
+        return expanded
+            .into_os_string()
+            .into_string()
+            .map_err(|_| "model path requires UTF-8".into());
+    }
+    if let Ok(canon) = std::fs::canonicalize(raw) {
+        return canon
+            .into_os_string()
+            .into_string()
+            .map_err(|_| "model path requires UTF-8".into());
+    }
+    Ok(raw.to_owned())
 }
 fn run() -> Result<()> {
     let mut args = env::args().skip(1).peekable();
@@ -117,6 +177,9 @@ fn run() -> Result<()> {
     let mut paths = false;
     let mut model = None;
     let mut loom_override = None;
+    let mut backend_lib_override = None;
+    let mut backend_symbol_override = None;
+    let mut loops_override = None;
     let mut o = Options {
         model: String::new(),
         index: Vec::new(),
@@ -130,6 +193,9 @@ fn run() -> Result<()> {
         temp: 0.,
         top_p: 1.,
         nope: false,
+        backend_lib: None,
+        backend_symbol: None,
+        loops: None,
         system: "Answer from the current record when available.".into(),
         no_color: false,
         allow_remote: false,
@@ -166,6 +232,9 @@ fn run() -> Result<()> {
             "--bind" if cmd == "serve" => o.bind = value()?,
             "--python" => o.python = true,
             "--nope" => o.nope = true,
+            "--backend-lib" => backend_lib_override = Some(value()?),
+            "--backend-symbol" => backend_symbol_override = Some(value()?),
+            "--loops" => loops_override = Some(value()?.parse::<u32>()?),
             "--tap" => {
                 o.tap = Some(
                     args.next_if(|s| !s.starts_with('-'))
@@ -188,11 +257,19 @@ fn run() -> Result<()> {
         let color = ui::color(o.no_color);
         return config.list(paths, color);
     }
-    o.model = config
-        .resolve(model.as_deref())?
-        .into_os_string()
-        .into_string()
-        .map_err(|_| "model path requires UTF-8")?;
+    o.backend_lib = backend_lib_override.or_else(|| config.backend_lib.clone());
+    o.backend_symbol = backend_symbol_override.or_else(|| config.backend_symbol.clone());
+    o.loops = loops_override.or(config.backend_loops);
+    if let Some(lib) = o.backend_lib.as_deref() {
+        backend_lib::validate_lib_path_syntax(lib)?;
+    }
+    if let Some(sym) = o.backend_symbol.as_deref() {
+        backend_lib::validate_symbol(sym)?;
+    }
+    if let Some(k) = o.loops {
+        backend_lib::validate_loops(k)?;
+    }
+    o.model = resolve_model_for_backend(&config, model.as_deref(), o.backend_lib.is_some())?;
     o.profiles_dir = config.profiles_dir.clone();
     o.loom = cmd == "serve" && loom_override.unwrap_or(config.loom);
     if o.index.is_empty() {
@@ -246,6 +323,20 @@ fn repl(e: &mut Engine, config: &mut config::Config) -> Result<()> {
         } else {
             println!("{name} {version} ({build}) · {model}");
         }
+        let caps = backend_lib::caps_labels(e.kv.backend_caps());
+        let caps_text = if caps.is_empty() {
+            "none".to_owned()
+        } else {
+            caps.join(", ")
+        };
+        let lib_note = e
+            .backend_lib_display()
+            .map(|p| format!(" ({})", ui::path(Path::new(p))))
+            .unwrap_or_default();
+        println!(
+            "  backend {} [{caps_text}]{lib_note}",
+            ui::safe(&e.kv.backend_name())
+        );
         println!(
             "  band-1 ready · {} docs ({} packs) · ctx {} · python {} · tap {}",
             e.lib.count(),

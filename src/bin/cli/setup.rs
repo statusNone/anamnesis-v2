@@ -191,6 +191,42 @@ pub fn walk(
     let models = array(&c.model_dirs)?;
     let profiles = quoted(path_str(&c.profiles_dir)?)?;
     let indexes = array(&c.default_index_dirs)?;
+    let mut extra = String::new();
+    if c.loom {
+        extra.push_str("\n# Stateless Loom mode (/v1/completions, gates, aliases)\nloom = true\n");
+    } else {
+        extra.push_str("\n# Stateless Loom mode (/v1/completions, gates, aliases)\n# loom = false\n");
+    }
+    for (name, gate) in &c.gates {
+        extra.push_str(&format!("\n[gates.{name}]\n"));
+        if let Some(recall) = &gate.recall {
+            extra.push_str(&format!("recall = {}\n", quoted(recall)?));
+        }
+        if let Some(allow) = &gate.allow {
+            let items = allow
+                .iter()
+                .map(|s| quoted(s))
+                .collect::<Result<Vec<_>>>()?;
+            extra.push_str(&format!("allow = [{}]\n", items.join(", ")));
+        }
+        if let Some(deny) = &gate.deny {
+            let items = deny
+                .iter()
+                .map(|s| quoted(s))
+                .collect::<Result<Vec<_>>>()?;
+            extra.push_str(&format!("deny = [{}]\n", items.join(", ")));
+        }
+        if let Some(mounts) = &gate.mounts {
+            let items = mounts
+                .iter()
+                .map(|s| quoted(s))
+                .collect::<Result<Vec<_>>>()?;
+            extra.push_str(&format!("mounts = [{}]\n", items.join(", ")));
+        }
+        if let Some(trace) = gate.trace {
+            extra.push_str(&format!("trace = {trace}\n"));
+        }
+    }
     let data = format!(
         "# Folders searched for GGUF models
 model_dirs = {models}
@@ -203,7 +239,7 @@ profiles_dir = {profiles}
 
 # Folders indexed on startup
 default_index_dirs = {indexes}
-"
+{extra}"
     );
     if data.len() > 65536 {
         return Err("config exceeds 64 KiB".into());

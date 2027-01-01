@@ -13,6 +13,8 @@ mod engine;
 mod http;
 #[path = "cli/json.rs"]
 mod json;
+#[path = "cli/loom.rs"]
+mod loom;
 #[path = "cli/scratch.rs"]
 mod scratch;
 #[path = "cli/setup.rs"]
@@ -57,6 +59,8 @@ anamnesis repl|serve [--model <path-or-name>] [options]
   --no-color          Disable terminal color
   --bind <host:port>  Listen address for serve (default 127.0.0.1:8080)
   --allow-remote-control  Enable serve controls on a non-loopback listener
+  --loom              Enable stateless Loom mode (/v1/completions, gates, aliases)
+  --no-loom           Disable Loom mode (overrides loom = true in config.toml)
   --help, --version
 CPU calibration profiles are cached. Set FOVEA_KV_PROFILE to select an explicit profile.";
 const COMMANDS: &str = "◈ anamnesis · commands
@@ -83,6 +87,7 @@ struct Options {
     no_color: bool,
     bind: String,
     allow_remote: bool,
+    loom: bool,
 }
 fn run() -> Result<()> {
     let mut args = env::args().skip(1).peekable();
@@ -110,6 +115,7 @@ fn run() -> Result<()> {
     let mut config_path = None;
     let mut paths = false;
     let mut model = None;
+    let mut loom_override = None;
     let mut o = Options {
         model: String::new(),
         index: Vec::new(),
@@ -127,6 +133,7 @@ fn run() -> Result<()> {
         no_color: false,
         allow_remote: false,
         bind: "127.0.0.1:8080".into(),
+        loom: false,
     };
     while let Some(arg) = args.next() {
         let mut value = || {
@@ -153,6 +160,8 @@ fn run() -> Result<()> {
             "--top-p" => o.top_p = value()?.parse()?,
             "--system" => o.system = value()?,
             "--allow-remote-control" if cmd == "serve" => o.allow_remote = true,
+            "--loom" if cmd == "serve" => loom_override = Some(true),
+            "--no-loom" if cmd == "serve" => loom_override = Some(false),
             "--bind" if cmd == "serve" => o.bind = value()?,
             "--python" => o.python = true,
             "--nope" => o.nope = true,
@@ -184,6 +193,7 @@ fn run() -> Result<()> {
         .into_string()
         .map_err(|_| "model path requires UTF-8")?;
     o.profiles_dir = config.profiles_dir.clone();
+    o.loom = loom_override.unwrap_or(config.loom);
     if o.index.is_empty() {
         o.index = config.default_index_dirs.clone();
     }

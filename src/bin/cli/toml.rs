@@ -1,12 +1,25 @@
 // SPDX-License-Identifier: MIT
-//! CLI TOML schemas restricted to single-line strings and string arrays.
+//! CLI TOML schemas restricted to single-line strings, booleans, string arrays,
+//! and `[gates.<name>]` tables.
 use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GateSettings {
+    pub recall: Option<String>,
+    pub allow: Option<Vec<String>>,
+    pub deny: Option<Vec<String>>,
+    pub mounts: Option<Vec<String>>,
+    pub trace: Option<bool>,
+}
+
 #[derive(Default)]
 pub struct Settings {
     pub model_dirs: Option<Vec<String>>,
     pub default_model: Option<String>,
     pub profiles_dir: Option<String>,
     pub default_index_dirs: Option<Vec<String>>,
+    pub loom: Option<bool>,
+    pub gates: BTreeMap<String, GateSettings>,
 }
 
 struct Parser<'a> {
@@ -166,50 +179,138 @@ impl Parser<'_> {
         }
     }
 
+    fn boolean(&mut self) -> Result<bool> {
+        if let Some(rest) = self.rest.strip_prefix("true") {
+            self.rest = rest;
+            Ok(true)
+        } else if let Some(rest) = self.rest.strip_prefix("false") {
+            self.rest = rest;
+            Ok(false)
+        } else {
+            Err("expected boolean true or false".into())
+        }
+    }
+
+    fn table_header(&mut self) -> Result<String> {
+        if !self.take('[') {
+            return Err("expected '['".into());
+        }
+        self.spaces();
+        let end = self
+            .rest
+            .find(']')
+            .ok_or("unclosed table header")?;
+        let name = self.rest[..end].trim_matches([' ', '\t']);
+        if name.is_empty() || name.chars().any(forbidden) {
+            return Err("invalid table header".into());
+        }
+        let name = name.to_owned();
+        self.rest = &self.rest[end + 1..];
+        self.spaces();
+        self.comment()?;
+        if !self.rest.is_empty() && !self.take('\n') {
+            return Err("unexpected text after table header".into());
+        }
+        Ok(name)
+    }
+
+    fn parse_key_eq(&mut self) -> Result<String> {
+        let end = self
+            .rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(self.rest.len());
+        let (key, rest) = self.rest.split_at(end);
+        self.rest = rest;
+        self.spaces();
+        if key.is_empty() || !self.take('=') {
+            return Err("expected key = value".into());
+        }
+        self.spaces();
+        Ok(key.to_owned())
+    }
+
+    fn finish_line(&mut self) -> Result<()> {
+        self.spaces();
+        self.comment()?;
+        if !self.rest.is_empty() && !self.take('\n') {
+            return Err("unexpected text after value".into());
+        }
+        Ok(())
+    }
+
     fn fields(&mut self, mut value: impl FnMut(&str, &mut Self) -> Result<()>) -> Result<()> {
         loop {
             self.whitespace()?;
             if self.rest.is_empty() {
                 return Ok(());
             }
-            let end = self
-                .rest
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .unwrap_or(self.rest.len());
-            let (key, rest) = self.rest.split_at(end);
-            self.rest = rest;
-            self.spaces();
-            if key.is_empty() || !self.take('=') {
-                return Err("expected key = value".into());
-            }
-            self.spaces();
-            value(key, self)?;
-            self.spaces();
-            self.comment()?;
-            if !self.rest.is_empty() && !self.take('\n') {
-                return Err("unexpected text after value".into());
-            }
+            let key = self.parse_key_eq()?;
+            value(&key, self)?;
+            self.finish_line()?;
         }
     }
 
     fn settings(&mut self) -> Result<Settings> {
         let mut s = Settings::default();
-        self.fields(|key, p| {
-            match key {
-                "model_dirs" if s.model_dirs.is_none() => s.model_dirs = Some(p.array()?),
-                "default_index_dirs" if s.default_index_dirs.is_none() => {
-                    s.default_index_dirs = Some(p.array()?)
-                }
-                "default_model" if s.default_model.is_none() => s.default_model = Some(p.string()?),
-                "profiles_dir" if s.profiles_dir.is_none() => s.profiles_dir = Some(p.string()?),
-                "model_dirs" | "default_index_dirs" | "default_model" | "profiles_dir" => {
-                    return Err(format!("duplicate key {key}"))
-                }
-                _ => return Err(format!("unknown key {key}")),
+        let mut current_gate: Option<String> = None;
+        loop {
+            self.whitespace()?;
+            if self.rest.is_empty() {
+                return Ok(s);
             }
-            Ok(())
-        })?;
-        Ok(s)
+            if self.rest.starts_with('[') {
+                let header = self.table_header()?;
+                let Some(name) = header.strip_prefix("gates.") else {
+                    return Err(format!("unknown table [{header}]"));
+                };
+                super::loom::validate_gate_name(name)?;
+                if s.gates.contains_key(name) {
+                    return Err(format!("duplicate gate table [gates.{name}]"));
+                }
+                s.gates.insert(name.to_owned(), GateSettings::default());
+                current_gate = Some(name.to_owned());
+                continue;
+            }
+            let key = self.parse_key_eq()?;
+            if let Some(gate_name) = current_gate.as_deref() {
+                let gate = s
+                    .gates
+                    .get_mut(gate_name)
+                    .ok_or_else(|| format!("missing gate state for {gate_name}"))?;
+                match key.as_str() {
+                    "recall" if gate.recall.is_none() => gate.recall = Some(self.string()?),
+                    "allow" if gate.allow.is_none() => gate.allow = Some(self.array()?),
+                    "deny" if gate.deny.is_none() => gate.deny = Some(self.array()?),
+                    "mounts" if gate.mounts.is_none() => gate.mounts = Some(self.array()?),
+                    "trace" if gate.trace.is_none() => gate.trace = Some(self.boolean()?),
+                    "recall" | "allow" | "deny" | "mounts" | "trace" => {
+                        return Err(format!("duplicate key {key} in [gates.{gate_name}]"))
+                    }
+                    _ => return Err(format!("unknown key {key} in [gates.{gate_name}]")),
+                }
+            } else {
+                match key.as_str() {
+                    "model_dirs" if s.model_dirs.is_none() => s.model_dirs = Some(self.array()?),
+                    "default_index_dirs" if s.default_index_dirs.is_none() => {
+                        s.default_index_dirs = Some(self.array()?)
+                    }
+                    "default_model" if s.default_model.is_none() => {
+                        s.default_model = Some(self.string()?)
+                    }
+                    "profiles_dir" if s.profiles_dir.is_none() => {
+                        s.profiles_dir = Some(self.string()?)
+                    }
+                    "loom" if s.loom.is_none() => s.loom = Some(self.boolean()?),
+                    "model_dirs"
+                    | "default_index_dirs"
+                    | "default_model"
+                    | "profiles_dir"
+                    | "loom" => return Err(format!("duplicate key {key}")),
+                    _ => return Err(format!("unknown key {key}")),
+                }
+            }
+            self.finish_line()?;
+        }
     }
 }
 
@@ -266,5 +367,57 @@ default_index_dirs = []
                 "{input}"
             );
         }
+    }
+
+    #[test]
+    fn loom_and_named_gates() -> Result<()> {
+        let s = parse(
+            r#"
+loom = true
+
+[gates.alpha_only]
+recall = "auto"
+allow = ["alpha"]
+deny = ["alpha:secret.txt"]
+mounts = ["alpha:doc1.txt", "alpha:doc2.txt:bokeh", "pack1:x:sharp"]
+trace = true
+
+[gates.manual-1]
+recall = "manual"
+allow = []
+"#,
+        )?;
+        assert_eq!(s.loom, Some(true));
+        let alpha = s.gates.get("alpha_only").ok_or("missing alpha_only")?;
+        assert_eq!(alpha.recall.as_deref(), Some("auto"));
+        assert_eq!(alpha.allow.as_deref(), Some(&["alpha".to_string()][..]));
+        assert_eq!(
+            alpha.deny.as_deref(),
+            Some(&["alpha:secret.txt".to_string()][..])
+        );
+        assert_eq!(alpha.trace, Some(true));
+        assert_eq!(alpha.mounts.as_ref().map(Vec::len), Some(3));
+        assert_eq!(
+            s.gates.get("manual-1").and_then(|g| g.recall.as_deref()),
+            Some("manual")
+        );
+
+        for bad in [
+            "loom = 'true'",
+            "loom = true\nloom = false",
+            "[gates.off]\nrecall = 'off'",
+            "[gates.Bad]\nrecall = 'auto'",
+            "[gates.-bad]\nrecall = 'auto'",
+            "[gates.a]\n[gates.a]",
+            "[other]\nx = 'y'",
+            "[gates.a]\nunknown = 'x'",
+            "[gates.a]\ntrace = 'yes'",
+            "[gates.a]\nrecall = 'auto'\nrecall = 'off'",
+            &format!("[gates.{}]\nrecall = 'auto'", "a".repeat(49)),
+        ] {
+            assert!(parse(bad).is_err(), "expected error for:\n{bad}");
+        }
+        assert!(receipt_fields("[gates.a]\n").is_err());
+        Ok(())
     }
 }

@@ -71,6 +71,14 @@ pub fn display(cmd: &str, v: &J, color: bool) {
                     ),
                 ),
                 ("python", f("python_enabled")),
+                (
+                    "loom",
+                    format!(
+                        "{} · {}",
+                        f("loom_enabled"),
+                        counted(&f("gates_count"), "gate")
+                    ),
+                ),
                 ("tap", format!("{} · {}", f("tap_enabled"), f("tap_socket"))),
                 ("system", f("system_prompt")),
             ] {

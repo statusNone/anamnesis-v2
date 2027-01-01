@@ -1,13 +1,23 @@
-use super::Result;
+use super::{
+    loom::{FocusMode, MemoryGate, MountSpec, PageEntry, RecallMode, MAX_MOUNTS},
+    Result,
+};
 use anamnesis_v2::*;
-use fovea_kv::{FoveaKv, PageMode};
-use std::{fs, path::Path, time::Instant};
+use fovea_kv::{FoveaKv, PageMode, FOVEA_KV_CAP_NOPE_DIMMER};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+    time::Instant,
+};
 const FILE_CAP: u64 = 1 << 20;
+const NOPE_BETA_ERR: &str = "NoPE -beta dimming requires a dimmer-capable backend such as dory2; the loaded GGUF backend lacks FOVEA_KV_CAP_NOPE_DIMMER";
 
 #[derive(Default)]
 pub struct Library {
     pub catalog: PackCatalog,
     pub pin: Option<PackPointerId>,
+    pub pack_roots: BTreeMap<String, PathBuf>,
 }
 #[derive(Default)]
 pub struct Mounts {
@@ -17,6 +27,21 @@ pub struct Mounts {
     pub us: u128,
     pub void: f32,
     pub skipped: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct GateReport {
+    pub recall: RecallMode,
+    pub available_pages: Vec<String>,
+    pub available_count: usize,
+    pub blocked_count: usize,
+    pub valid_mounts: Vec<String>,
+    pub blocked_mounts: Vec<(String, String)>,
+}
+
+pub struct GatedMounts {
+    pub mount: Mounts,
+    pub report: GateReport,
 }
 
 fn signature(kv: &mut FoveaKv, text: &str) -> Result<Option<Vec<f32>>> {
@@ -45,7 +70,8 @@ impl Library {
     pub fn pack(&mut self, path: &Path) -> Result<()> {
         let path = path.canonicalize()?;
         let root = path.parent().ok_or("pack needs a parent directory")?;
-        let mut spec = PackSpec::new(self.next(), root);
+        let pack_id = self.next();
+        let mut spec = PackSpec::new(pack_id.clone(), root);
         spec.index_path = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -56,7 +82,9 @@ impl Library {
         } else {
             RetrievalMode::DenseOnly
         };
-        Ok(self.catalog.mount_pack_with_mode(spec, mode)?)
+        self.catalog.mount_pack_with_mode(spec, mode)?;
+        self.pack_roots.insert(pack_id, root.to_path_buf());
+        Ok(())
     }
     pub fn index(&mut self, kv: &mut FoveaKv, root: &Path) -> Result<()> {
         let mut policy = RootPolicy::new();
@@ -123,7 +151,11 @@ impl Library {
                 add_record(kv, &mut index, rel, &bytes, hint)?;
             }
         }
-        Ok(self.catalog.mount_live_index(self.next(), &root, index)?)
+        let pack_id = self.next();
+        self.catalog
+            .mount_live_index(pack_id.clone(), &root, index)?;
+        self.pack_roots.insert(pack_id, root);
+        Ok(())
     }
     pub fn ingest(&mut self, kv: &mut FoveaKv, path: &Path, dir_only: bool) -> Result<()> {
         let ty = fs::symlink_metadata(path)?.file_type();
@@ -149,16 +181,174 @@ impl Library {
         if !add_record(kv, &mut index, name, &bytes, hint)? {
             return Err("expected non-empty UTF-8 text".into());
         }
-        Ok(self.catalog.mount_live_index(self.next(), &root, index)?)
+        let pack_id = self.next();
+        self.catalog
+            .mount_live_index(pack_id.clone(), &root, index)?;
+        self.pack_roots.insert(pack_id, root);
+        Ok(())
     }
-    pub fn rank(&self, kv: &mut FoveaKv, q: &str) -> Result<(Vec<PackHit>, EpistemicVoidSignal)> {
-        if self.count() == 0 || q.trim().is_empty() {
+    pub fn entries(&self) -> Vec<PageEntry> {
+        let mut out = Vec::new();
+        for p in self.catalog.mounted_packs() {
+            let root = self.pack_roots.get(p.id());
+            let pack_slug = root
+                .and_then(|r| r.file_name())
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let pack_root = root
+                .map(|r| r.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            for r in p.index().records() {
+                let pointer_hex = r.pointer_id.to_hex();
+                let rel_path = match &r.source {
+                    SourceRef::LocalFile { rel_path, .. } => rel_path.clone(),
+                    _ => pointer_hex.clone(),
+                };
+                let full_path = if pack_root.is_empty() {
+                    rel_path.clone()
+                } else {
+                    Path::new(&pack_root)
+                        .join(&rel_path)
+                        .to_string_lossy()
+                        .into_owned()
+                };
+                let canonical_label = format!("{}:{rel_path}", p.id());
+                let pool_id = format!("{}_{pointer_hex}", p.id());
+                out.push(PageEntry {
+                    pack_id: p.id().to_owned(),
+                    pack_slug: pack_slug.clone(),
+                    pointer_hex,
+                    pool_id,
+                    rel_path,
+                    full_path,
+                    canonical_label,
+                });
+            }
+        }
+        out.sort_by(|a, b| a.canonical_label.cmp(&b.canonical_label));
+        out
+    }
+    pub fn resolve_mount_entry(&self, target: &str) -> Result<(PageEntry, PackPointerId)> {
+        let entries = self.entries();
+        let mut exact = Vec::new();
+        for e in &entries {
+            let slug_match = e
+                .pack_slug
+                .as_deref()
+                .is_some_and(|slug| target == format!("{slug}:{}", e.rel_path));
+            if target == e.canonical_label || target == e.pool_id || slug_match {
+                exact.push(e);
+            }
+        }
+        let chosen = if !exact.is_empty() {
+            exact
+        } else {
+            entries
+                .iter()
+                .filter(|e| {
+                    target.eq_ignore_ascii_case(&e.pointer_hex)
+                        || target == e.rel_path
+                        || target == e.full_path
+                })
+                .collect()
+        };
+        let entry = match chosen.as_slice() {
+            [one] => (*one).clone(),
+            [] => return Err(format!("unknown mount page {target:?}").into()),
+            _ => return Err(format!("ambiguous mount page {target:?}").into()),
+        };
+        let pack = self
+            .catalog
+            .pack(&entry.pack_id)
+            .ok_or("missing pack for mount")?;
+        let ptr = pack
+            .index()
+            .records()
+            .iter()
+            .find(|r| r.pointer_id.to_hex() == entry.pointer_hex)
+            .ok_or("missing pointer for mount")?
+            .pointer_id;
+        Ok((
+            entry.clone(),
+            PackPointerId {
+                pack_id: entry.pack_id,
+                pointer_id: ptr,
+            },
+        ))
+    }
+    pub fn validate_gate(&self, backend_caps: u64, gate: &MemoryGate) -> Result<()> {
+        let has_beta = gate.mounts.iter().any(|m| m.beta.is_some());
+        if has_beta && backend_caps & FOVEA_KV_CAP_NOPE_DIMMER == 0 {
+            return Err(NOPE_BETA_ERR.into());
+        }
+        for spec in &gate.mounts {
+            let (entry, _) = self.resolve_mount_entry(&spec.page)?;
+            if gate.recall == RecallMode::Off {
+                return Err("page blocked by memory gate: recall is off".into());
+            }
+            if !gate.permits(&entry) {
+                return Err("page blocked by memory gate".into());
+            }
+        }
+        Ok(())
+    }
+    pub fn preview_gate(&self, backend_caps: u64, gate: &MemoryGate) -> GateReport {
+        let entries = self.entries();
+        let mut available_pages = Vec::new();
+        let mut blocked_count = 0usize;
+        for e in &entries {
+            if gate.permits(e) {
+                available_pages.push(e.canonical_label.clone());
+            } else {
+                blocked_count += 1;
+            }
+        }
+        let supports_beta = backend_caps & FOVEA_KV_CAP_NOPE_DIMMER != 0;
+        let mut valid_mounts = Vec::new();
+        let mut blocked_mounts = Vec::new();
+        for m in &gate.mounts {
+            match self.resolve_mount_entry(&m.page) {
+                Err(err) => blocked_mounts.push((m.label(), err.to_string())),
+                Ok((entry, _)) => {
+                    if gate.recall == RecallMode::Off {
+                        blocked_mounts.push((
+                            m.label(),
+                            "page blocked by memory gate: recall is off".into(),
+                        ));
+                    } else if !gate.permits(&entry) {
+                        blocked_mounts.push((m.label(), "page blocked by memory gate".into()));
+                    } else if m.beta.is_some() && !supports_beta {
+                        blocked_mounts.push((m.label(), NOPE_BETA_ERR.into()));
+                    } else {
+                        valid_mounts.push(m.label());
+                    }
+                }
+            }
+        }
+        let available_count = available_pages.len();
+        GateReport {
+            recall: gate.recall,
+            available_pages,
+            available_count,
+            blocked_count,
+            valid_mounts,
+            blocked_mounts,
+        }
+    }
+    fn rank_in(
+        catalog: &PackCatalog,
+        kv: &mut FoveaKv,
+        q: &str,
+    ) -> Result<(Vec<PackHit>, EpistemicVoidSignal)> {
+        let total: usize = catalog.mounted_packs().map(|p| p.index().len()).sum();
+        if total == 0 || q.trim().is_empty() {
             return Ok((Vec::new(), Default::default()));
         }
         let Some(v) = signature(kv, q)? else {
             return Ok((Vec::new(), Default::default()));
         };
-        let hits = self.catalog.search_packs_with_mode(
+        let hits = catalog.search_packs_with_mode(
             q,
             None,
             Some(&v),
@@ -167,22 +357,22 @@ impl Library {
             4,
         )?;
         // SatGate measures query evidence separately from model-driven ranking.
-        let (_, signal) = self
-            .catalog
-            .search_packs_with_void(q, Some(&v), None, None, 1)?;
+        let (_, signal) = catalog.search_packs_with_void(q, Some(&v), None, None, 1)?;
         // Verify local identifiers within the model's bounded shortlist. A
         // terminal signature alone can favor an unrelated short document.
         let mut candidates = Vec::new();
         for hit in hits {
             let viewport =
-                self.catalog
-                    .materialize_viewport(&hit.id, q, None, ViewportConfig::default())?;
+                catalog.materialize_viewport(&hit.id, q, None, ViewportConfig::default())?;
             let evidence = signal.with_identifier_text(q, &viewport.center_text);
             candidates.push((hit, evidence));
         }
         candidates.sort_by(|(_, a), (_, b)| a.void_score.total_cmp(&b.void_score));
         let best = candidates.first().map_or(signal, |(_, score)| *score);
         Ok((candidates.into_iter().map(|(hit, _)| hit).collect(), best))
+    }
+    pub fn rank(&self, kv: &mut FoveaKv, q: &str) -> Result<(Vec<PackHit>, EpistemicVoidSignal)> {
+        Self::rank_in(&self.catalog, kv, q)
     }
     pub fn pin(&mut self, kv: &mut FoveaKv, q: &str) -> Result<()> {
         if q.trim().is_empty() {
@@ -270,6 +460,183 @@ impl Library {
         }
         metrics.us = start.elapsed().as_micros();
         Ok(metrics)
+    }
+
+    fn build_filtered_catalog(&self, permitted: &BTreeSet<PackPointerId>) -> Result<PackCatalog> {
+        let mut filtered = PackCatalog::default();
+        for pack in self.catalog.mounted_packs() {
+            let Some(root) = self.pack_roots.get(pack.id()) else {
+                continue;
+            };
+            let mut idx = PointerIndex::new();
+            let mut kept = 0usize;
+            for r in pack.index().records() {
+                let id = PackPointerId {
+                    pack_id: pack.id().to_owned(),
+                    pointer_id: r.pointer_id,
+                };
+                if permitted.contains(&id) {
+                    idx.insert(r.clone())?;
+                    kept += 1;
+                }
+            }
+            if kept > 0 {
+                filtered.mount_live_index(pack.id().to_owned(), root, idx)?;
+            }
+        }
+        Ok(filtered)
+    }
+
+    pub fn mount_gated(
+        &self,
+        kv: &mut FoveaKv,
+        q: &str,
+        delta: i32,
+        nope: bool,
+        gate: &MemoryGate,
+    ) -> Result<GatedMounts> {
+        let entries = self.entries();
+        let mut available_pages = Vec::new();
+        let mut permitted_ids = BTreeSet::new();
+        let mut blocked_count = 0usize;
+        for e in &entries {
+            if gate.permits(e) {
+                if let Some(pack) = self.catalog.pack(&e.pack_id) {
+                    if let Some(rec) = pack
+                        .index()
+                        .records()
+                        .iter()
+                        .find(|r| r.pointer_id.to_hex() == e.pointer_hex)
+                    {
+                        permitted_ids.insert(PackPointerId {
+                            pack_id: e.pack_id.clone(),
+                            pointer_id: rec.pointer_id,
+                        });
+                    }
+                }
+                available_pages.push(e.canonical_label.clone());
+            } else {
+                blocked_count += 1;
+            }
+        }
+        // Strictly validate every requested manual mount before any mutation.
+        self.validate_gate(kv.backend_caps(), gate)?;
+        let mut validated_mounts: Vec<(MountSpec, PageEntry, PackPointerId)> = Vec::new();
+        let mut suppressed_ids: BTreeSet<PackPointerId> = BTreeSet::new();
+        let mut valid_mounts = Vec::new();
+        for spec in &gate.mounts {
+            let (entry, id) = self.resolve_mount_entry(&spec.page)?;
+            if spec.focus == FocusMode::Off {
+                suppressed_ids.insert(id.clone());
+            }
+            valid_mounts.push(spec.label());
+            validated_mounts.push((spec.clone(), entry, id));
+        }
+
+        let report = GateReport {
+            recall: gate.recall,
+            available_count: available_pages.len(),
+            available_pages,
+            blocked_count,
+            valid_mounts,
+            blocked_mounts: Vec::new(),
+        };
+
+        let start = Instant::now();
+        if gate.recall == RecallMode::Off {
+            return Ok(GatedMounts {
+                mount: Mounts {
+                    skipped: true,
+                    us: start.elapsed().as_micros(),
+                    ..Default::default()
+                },
+                report,
+            });
+        }
+
+        let mut plan: Vec<(PackPointerId, FocusMode, Option<f32>)> = Vec::new();
+        let mut planned_ids = BTreeSet::new();
+        for (spec, _, id) in &validated_mounts {
+            if spec.focus != FocusMode::Off && planned_ids.insert(id.clone()) {
+                plan.push((id.clone(), spec.focus, spec.beta));
+            }
+        }
+
+        let mut void_score = 0.0f32;
+        if gate.recall == RecallMode::Auto && !permitted_ids.is_empty() {
+            let (hits, signal) = if blocked_count == 0 {
+                self.rank(kv, q)?
+            } else {
+                let filtered = self.build_filtered_catalog(&permitted_ids)?;
+                Self::rank_in(&filtered, kv, q)?
+            };
+            void_score = signal.void_score;
+            if !signal.is_void(-0.15) && signal.bm25_peak > 0.0 {
+                let mut auto_added = 0usize;
+                for hit in hits {
+                    if auto_added >= 2 || plan.len() >= MAX_MOUNTS {
+                        break;
+                    }
+                    if suppressed_ids.contains(&hit.id) || !planned_ids.insert(hit.id.clone()) {
+                        continue;
+                    }
+                    let focus = if plan.is_empty() {
+                        FocusMode::Sharp
+                    } else {
+                        FocusMode::Bokeh
+                    };
+                    let beta = (focus == FocusMode::Bokeh && nope).then_some(1.0);
+                    plan.push((hit.id, focus, beta));
+                    auto_added += 1;
+                }
+            }
+        }
+
+        let mut metrics = Mounts {
+            void: void_score,
+            skipped: plan.is_empty(),
+            ..Default::default()
+        };
+        for (id, focus, beta) in plan {
+            let vp = self
+                .catalog
+                .materialize_viewport(&id, q, None, ViewportConfig::default())?;
+            let record = self
+                .catalog
+                .pack(&id.pack_id)
+                .and_then(|p| p.index().get(&id.pointer_id))
+                .ok_or("missing pointer")?;
+            let page = format!("{}_{}", id.pack_id, id.pointer_id.to_hex());
+            let formatted =
+                format_memory_page(record.birth_role, &record.source, vp.center_text.as_bytes());
+            let meta = kv.pool_encode_page(&page, &formatted)?;
+            let label = if let Some(b) = beta {
+                kv.pool_set_beta(&page, b)?;
+                format!("NoPE-{b}")
+            } else {
+                match focus {
+                    FocusMode::Sharp => {
+                        kv.pool_set_state(&page, PageMode::Sharp, 0)?;
+                        "SHARP".into()
+                    }
+                    FocusMode::Bokeh => {
+                        kv.pool_set_state(&page, PageMode::Bokeh, delta)?;
+                        format!("BOKEH+{delta}")
+                    }
+                    FocusMode::Off => continue,
+                }
+            };
+            metrics.ids.push(page);
+            metrics.saved += meta.n_tokens;
+            metrics
+                .pages
+                .push(format!("{}:{}@{label}", id.pack_id, vp.state.rel_path));
+        }
+        metrics.us = start.elapsed().as_micros();
+        Ok(GatedMounts {
+            mount: metrics,
+            report,
+        })
     }
 }
 

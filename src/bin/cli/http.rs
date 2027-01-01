@@ -1,11 +1,12 @@
 use super::{
+    catalog::GateReport,
     config::Config,
     control::{self, obj},
 };
 use super::{
     engine::{Engine, Messages},
     json::{parse_json, JsonValue as J, MAX_JSON_BYTES},
-    scratch, Result,
+    loom, scratch, Result,
 };
 use std::{
     io::{ErrorKind, Read, Write},
@@ -203,46 +204,80 @@ fn error(s: &mut TcpStream, code: u16, message: &str) -> Result<()> {
     )
 }
 struct Chat {
+    model: Option<String>,
     messages: Messages,
     budget: u32,
     stream: bool,
     tools: Option<J>,
+    has_anamnesis: bool,
+    gate_patch: Option<loom::GatePatch>,
 }
-fn chat(body: &[u8], max: u32) -> Result<Chat> {
-    let req = parse_json(std::str::from_utf8(body)?)?;
+fn chat(body: &[u8], max: u32, base_model: &str, loom_enabled: bool) -> std::result::Result<Chat, (u16, String)> {
+    let req = parse_json(std::str::from_utf8(body).map_err(|e| (400u16, e.to_string()))?)
+        .map_err(|e| (400u16, e))?;
+    let model = match req.get("model") {
+        None | Some(J::Null) => None,
+        Some(v) => Some(
+            v.as_str()
+                .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
+                .ok_or_else(|| (400u16, "model must be a non-empty string".into()))?
+                .to_owned(),
+        ),
+    };
+    let has_anamnesis = req.get("anamnesis").is_some();
+    let has_gate_alias = model
+        .as_deref()
+        .and_then(|m| loom::split_model_gate(m, base_model))
+        .is_some();
+    if !loom_enabled && (has_anamnesis || has_gate_alias) {
+        return Err((403, loom::LOOM_DISABLED_MSG.into()));
+    }
+    let gate_patch = match req.get("anamnesis") {
+        None | Some(J::Null) => None,
+        Some(v) => Some(loom::parse_gate_patch(v, true).map_err(|e| (400u16, e.to_string()))?),
+    };
     let mut messages = Vec::new();
     for m in req
         .get("messages")
         .and_then(J::as_array)
-        .ok_or("messages array required")?
+        .ok_or_else(|| (400u16, "messages array required".into()))?
     {
-        let role = m.get("role").and_then(J::as_str).ok_or("role required")?;
+        let role = m
+            .get("role")
+            .and_then(J::as_str)
+            .ok_or_else(|| (400u16, "role required".into()))?;
         if !matches!(role, "system" | "assistant" | "user" | "tool") {
-            return Err("unsupported role".into());
+            return Err((400, "unsupported role".into()));
         }
         let mut text = match m.get("content") {
             Some(J::Str(s)) => s.clone(),
             Some(J::Null) | None if role == "assistant" => String::new(),
-            _ => return Err("string content required".into()),
+            _ => return Err((400, "string content required".into())),
         };
         if let Some(calls) = m
             .get("tool_calls")
             .filter(|value| !matches!(value, J::Null))
         {
-            for call in calls.as_array().ok_or("tool_calls must be array")? {
-                let f = call.get("function").ok_or("missing function")?;
+            for call in calls
+                .as_array()
+                .ok_or_else(|| (400u16, "tool_calls must be array".into()))?
+            {
+                let f = call
+                    .get("function")
+                    .ok_or_else(|| (400u16, "missing function".into()))?;
                 let args = parse_json(
                     f.get("arguments")
                         .and_then(J::as_str)
-                        .ok_or("missing arguments")?,
-                )?;
+                        .ok_or_else(|| (400u16, "missing arguments".into()))?,
+                )
+                .map_err(|e| (400u16, e))?;
                 let call = obj([
                     (
                         "name",
                         J::str(
                             f.get("name")
                                 .and_then(J::as_str)
-                                .ok_or("missing tool name")?,
+                                .ok_or_else(|| (400u16, "missing tool name".into()))?,
                         ),
                     ),
                     ("arguments", args),
@@ -251,17 +286,17 @@ fn chat(body: &[u8], max: u32) -> Result<Chat> {
             }
         }
         if text.contains('\0') {
-            return Err("NUL in message".into());
+            return Err((400, "NUL in message".into()));
         }
         messages.push((role.into(), text));
     }
     if !messages.iter().any(|(r, _)| r == "user") {
-        return Err("a user message is required".into());
+        return Err((400, "a user message is required".into()));
     }
     let stream = req
         .get("stream")
         .filter(|value| !matches!(value, J::Null))
-        .map(|s| s.as_bool().ok_or("stream must be boolean"))
+        .map(|s| s.as_bool().ok_or((400u16, "stream must be boolean".into())))
         .transpose()?
         .unwrap_or(false);
     let budget = req
@@ -270,7 +305,7 @@ fn chat(body: &[u8], max: u32) -> Result<Chat> {
         .map(|n| {
             n.as_u64()
                 .filter(|n| *n > 0)
-                .ok_or("positive max_tokens required")
+                .ok_or((400u16, "positive max_tokens required".into()))
         })
         .transpose()?
         .unwrap_or(max.into())
@@ -280,13 +315,16 @@ fn chat(body: &[u8], max: u32) -> Result<Chat> {
         .filter(|value| !matches!(value, J::Null))
         .cloned();
     if tools.as_ref().is_some_and(|v| v.as_array().is_none()) {
-        return Err("tools must be an array".into());
+        return Err((400, "tools must be an array".into()));
     }
     Ok(Chat {
+        model,
         messages,
         budget,
         stream,
         tools: tools.filter(|v| v.as_array().is_some_and(|a| !a.is_empty())),
+        has_anamnesis,
+        gate_patch,
     })
 }
 fn native_calls(answer: &str, tools: &J) -> (String, Vec<(String, J)>) {
@@ -330,7 +368,12 @@ fn control_gate(
     if !allow_remote && !headers.local_host {
         return Err((403, "loopback Host required for control endpoints"));
     }
-    match control::method(cmd) {
+    let expected = if cmd == "gate" {
+        Some("POST")
+    } else {
+        control::method(cmd)
+    };
+    match expected {
         None => Err((404, "unknown control endpoint")),
         Some(m) if m != verb => Err((405, "method not allowed")),
         Some("POST") if has_body && headers.json != Some(true) => {
@@ -338,6 +381,285 @@ fn control_gate(
         }
         _ => Ok(()),
     }
+}
+fn loom_trace_json(
+    gate: &loom::MemoryGate,
+    report: &GateReport,
+    mounted_pages: &[String],
+    saved: u32,
+) -> J {
+    obj([
+        ("recall", J::str(report.recall.as_str())),
+        (
+            "gate",
+            obj([
+                ("allow", gate.allow_json()),
+                ("deny", gate.deny_json()),
+                (
+                    "available_pages",
+                    J::arr(report.available_pages.iter().map(J::str).collect()),
+                ),
+                ("available_count", J::uint(report.available_count as u64)),
+                ("blocked_count", J::uint(report.blocked_count as u64)),
+            ]),
+        ),
+        (
+            "mounted_pages",
+            J::arr(mounted_pages.iter().map(J::str).collect()),
+        ),
+        ("band2_tokens_saved", J::uint(u64::from(saved))),
+    ])
+}
+fn loom_request_guard(
+    bind: std::net::SocketAddr,
+    allow_remote: bool,
+    headers: &ControlHeaders,
+    has_body: bool,
+) -> std::result::Result<(), (u16, &'static str)> {
+    if headers.browser {
+        return Err((403, "browser requests to Loom endpoints are forbidden"));
+    }
+    if !allow_remote && bind.ip().is_loopback() && !headers.local_host {
+        return Err((403, "loopback Host required for Loom endpoints"));
+    }
+    if has_body && headers.json != Some(true) {
+        return Err((415, "application/json required for Loom requests"));
+    }
+    Ok(())
+}
+fn handle_gate_preview(
+    e: &Engine,
+    config: &Config,
+    req: &Request,
+    s: &mut TcpStream,
+) -> Result<()> {
+    if !e.opts.loom {
+        return response(s, 403, loom::loom_disabled_json());
+    }
+    if req.control_headers.json != Some(true) {
+        return error(s, 415, "application/json required for control requests");
+    }
+    let result = (|| -> Result<J> {
+        let body = if req.body.is_empty() {
+            obj([])
+        } else {
+            parse_json(std::str::from_utf8(&req.body)?)?
+        };
+        let (model, patch) = loom::parse_gate_preview_request(&body)?;
+        let alias = model
+            .as_deref()
+            .and_then(|m| loom::split_model_gate(m, &e.opts.model))
+            .map(|g| loom::resolve_alias_gate(g, config))
+            .transpose()?;
+        let gate = loom::MemoryGate::compose(alias, patch)?;
+        let report = e.lib.preview_gate(e.kv.backend_caps(), &gate);
+        Ok(obj([
+            ("recall", J::str(report.recall.as_str())),
+            (
+                "available_pages",
+                J::arr(report.available_pages.iter().map(J::str).collect()),
+            ),
+            ("available_count", J::uint(report.available_count as u64)),
+            ("blocked_count", J::uint(report.blocked_count as u64)),
+            (
+                "valid_mounts",
+                J::arr(report.valid_mounts.iter().map(J::str).collect()),
+            ),
+            (
+                "blocked_mounts",
+                J::arr(
+                    report
+                        .blocked_mounts
+                        .iter()
+                        .map(|(page, reason)| {
+                            obj([("page", J::str(page)), ("reason", J::str(reason))])
+                        })
+                        .collect(),
+                ),
+            ),
+        ]))
+    })();
+    match result {
+        Ok(v) => response(s, 200, v),
+        Err(err) => error(s, 400, &err.to_string()),
+    }
+}
+fn handle_completions(
+    e: &mut Engine,
+    config: &Config,
+    bind: std::net::SocketAddr,
+    req: &Request,
+    s: &mut TcpStream,
+    id: u64,
+) -> Result<()> {
+    if !e.opts.loom {
+        return response(s, 403, loom::loom_disabled_json());
+    }
+    if let Err((code, msg)) =
+        loom_request_guard(bind, e.opts.allow_remote, &req.control_headers, !req.body.is_empty())
+    {
+        return error(s, code, msg);
+    }
+    let parsed = (|| -> Result<(loom::CompletionRequest, loom::MemoryGate, String)> {
+        let body = parse_json(std::str::from_utf8(&req.body)?)?;
+        let c = loom::parse_completion_request(&body, e.opts.max_tokens)?;
+        let alias_name = c
+            .model
+            .as_deref()
+            .and_then(|m| loom::split_model_gate(m, &e.opts.model));
+        let alias = alias_name
+            .map(|g| loom::resolve_alias_gate(g, config))
+            .transpose()?;
+        let gate = loom::MemoryGate::compose(alias, c.gate_patch.clone())?;
+        // Validate mounts, gate rules, and backend capabilities BEFORE writing SSE 200 headers.
+        e.lib.validate_gate(e.kv.backend_caps(), &gate)?;
+        let model_id = c
+            .model
+            .clone()
+            .unwrap_or_else(|| e.opts.model.clone());
+        Ok((c, gate, model_id))
+    })();
+    let (c, gate, model_id) = match parsed {
+        Ok(v) => v,
+        Err(err) => return error(s, 400, &err.to_string()),
+    };
+    let created = J::uint(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs());
+    let completion_id = J::str(format!("cmpl-{}-{id}", std::process::id()));
+    let model = J::str(&model_id);
+    if c.stream {
+        write!(
+            s,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+        )?;
+        s.flush()?;
+    }
+    let emit_err = std::cell::RefCell::new(None::<String>);
+    let res = e.complete_raw(&c, &gate, |choice_idx, text_piece, step_lps, finish| {
+        if STOP.load(Ordering::Relaxed) {
+            return Err("server stopping".into());
+        }
+        if !c.stream {
+            return Ok(());
+        }
+        // Defer final chunk with finish_reason so trace metadata can be attached once.
+        if finish.is_some() {
+            return Ok(());
+        }
+        let lp_json = match c.logprobs {
+            Some(top_k) if !step_lps.is_empty() => loom::ChoiceLogprobs {
+                steps: step_lps.to_vec(),
+                top_k,
+            }
+            .to_json(),
+            _ => J::Null,
+        };
+        let value = obj([
+            ("id", completion_id.clone()),
+            ("object", J::str("text_completion")),
+            ("created", created.clone()),
+            ("model", model.clone()),
+            (
+                "choices",
+                J::arr(vec![obj([
+                    ("index", J::uint(choice_idx as u64)),
+                    ("text", J::str(text_piece)),
+                    ("logprobs", lp_json),
+                    ("finish_reason", J::Null),
+                ])]),
+            ),
+        ]);
+        if let Err(err) = write!(s, "data: {}\n\n", value.to_json_string()).and_then(|()| s.flush())
+        {
+            *emit_err.borrow_mut() = Some(err.to_string());
+            return Err(err.into());
+        }
+        Ok(())
+    });
+    let out = match res {
+        Ok(o) => o,
+        Err(err) if !c.stream => return error(s, 400, &err.to_string()),
+        Err(err) => {
+            if emit_err.borrow().is_none() {
+                writeln!(
+                    s,
+                    "data: {}\n\ndata: [DONE]\n",
+                    obj([("error", obj([("message", J::str(err.to_string()))]))]).to_json_string()
+                )?;
+            }
+            return Ok(());
+        }
+    };
+    if c.stream {
+        let final_choices: Vec<J> = out
+            .choices
+            .iter()
+            .map(|ch| {
+                obj([
+                    ("index", J::uint(ch.index as u64)),
+                    ("text", J::str("")),
+                    ("logprobs", J::Null),
+                    ("finish_reason", J::str(ch.finish)),
+                ])
+            })
+            .collect();
+        let mut payload = vec![
+            ("id".into(), completion_id),
+            ("object".into(), J::str("text_completion")),
+            ("created".into(), created),
+            ("model".into(), model),
+            ("choices".into(), J::arr(final_choices)),
+        ];
+        if gate.trace {
+            payload.push((
+                "anamnesis".into(),
+                loom_trace_json(&gate, &out.report, &out.mount.pages, out.mount.saved),
+            ));
+        }
+        write!(s, "data: {}\n\ndata: [DONE]\n\n", J::obj(payload).to_json_string())?;
+        s.flush()?;
+        return Ok(());
+    }
+    let choices: Vec<J> = out
+        .choices
+        .iter()
+        .map(|ch| {
+            obj([
+                ("index", J::uint(ch.index as u64)),
+                ("text", J::str(&ch.text)),
+                (
+                    "logprobs",
+                    ch.logprobs
+                        .as_ref()
+                        .map(loom::ChoiceLogprobs::to_json)
+                        .unwrap_or(J::Null),
+                ),
+                ("finish_reason", J::str(ch.finish)),
+            ])
+        })
+        .collect();
+    let usage = obj([
+        ("prompt_tokens", J::uint(out.prompt_tokens)),
+        ("completion_tokens", J::uint(out.completion_tokens)),
+        (
+            "total_tokens",
+            J::uint(out.prompt_tokens + out.completion_tokens),
+        ),
+    ]);
+    let mut fields = vec![
+        ("id".into(), completion_id),
+        ("object".into(), J::str("text_completion")),
+        ("created".into(), created),
+        ("model".into(), model),
+        ("choices".into(), J::arr(choices)),
+        ("usage".into(), usage),
+    ];
+    if gate.trace {
+        fields.push((
+            "anamnesis".into(),
+            loom_trace_json(&gate, &out.report, &out.mount.pages, out.mount.saved),
+        ));
+    }
+    response(s, 200, J::obj(fields))
 }
 fn handle(
     e: &mut Engine,
@@ -361,6 +683,9 @@ fn handle(
             !req.body.is_empty(),
         ) {
             return error(s, code, msg);
+        }
+        if cmd == "gate" {
+            return handle_gate_preview(e, config, &req, s);
         }
         let result = (|| -> Result<J> {
             let data = if req.body.is_empty() && (req.method == "GET" || cmd == "unmount") {
@@ -388,54 +713,89 @@ fn handle(
                     ("band1_enabled", J::Bool(true)),
                     ("tap_enabled", J::Bool(e.tap.is_some())),
                     ("python_enabled", J::Bool(e.opts.python)),
+                    ("loom_enabled", J::Bool(e.opts.loom)),
                 ]),
             )
         }
         ("GET", "/v1/models") => {
-            return response(
-                s,
-                200,
-                obj([
-                    ("object", J::str("list")),
-                    (
-                        "data",
-                        J::arr(vec![obj([
-                            ("id", model),
-                            ("object", J::str("model")),
-                            ("owned_by", J::str("anamnesis")),
-                        ])]),
-                    ),
-                ]),
-            )
+            return response(s, 200, loom::model_list_json(&e.opts.model, config, e.opts.loom))
         }
+        ("POST", "/v1/completions") => return handle_completions(e, config, bind, &req, s, id),
         ("POST", "/v1/chat/completions") => {}
-        (_, "/health" | "/v1/models" | "/v1/chat/completions") => {
+        (_, "/health" | "/v1/models" | "/v1/chat/completions" | "/v1/completions") => {
             return error(s, 405, "method not allowed")
         }
         _ => return error(s, 404, "unknown path"),
     }
-    let c = match chat(&req.body, e.opts.max_tokens) {
+    let c = match chat(&req.body, e.opts.max_tokens, &e.opts.model, e.opts.loom) {
         Ok(c) => c,
-        Err(err) => return error(s, 400, &err.to_string()),
+        Err((403, _)) => return response(s, 403, loom::loom_disabled_json()),
+        Err((code, err)) => return error(s, code, &err),
+    };
+    let alias_name = if e.opts.loom {
+        c.model
+            .as_deref()
+            .and_then(|m| loom::split_model_gate(m, &e.opts.model))
+    } else {
+        None
+    };
+    let use_loom_gate = e.opts.loom && (c.has_anamnesis || alias_name.is_some());
+    if use_loom_gate {
+        if let Err((code, msg)) = loom_request_guard(
+            bind,
+            e.opts.allow_remote,
+            &req.control_headers,
+            !req.body.is_empty(),
+        ) {
+            return error(s, code, msg);
+        }
+    }
+    let composed_gate = if use_loom_gate {
+        let alias = match alias_name
+            .map(|g| loom::resolve_alias_gate(g, config))
+            .transpose()
+        {
+            Ok(a) => a,
+            Err(err) => return error(s, 400, &err.to_string()),
+        };
+        let gate = match loom::MemoryGate::compose(alias, c.gate_patch.clone()) {
+            Ok(g) => g,
+            Err(err) => return error(s, 400, &err.to_string()),
+        };
+        // Validate mounts, gate rules, and backend capabilities BEFORE writing SSE 200 headers.
+        if let Err(err) = e.lib.validate_gate(e.kv.backend_caps(), &gate) {
+            return error(s, 400, &err.to_string());
+        }
+        Some(gate)
+    } else {
+        None
+    };
+    let response_model = if use_loom_gate {
+        c.model.as_deref().map(J::str).unwrap_or_else(|| model.clone())
+    } else {
+        model.clone()
     };
     let created = J::uint(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs());
     let completion_id = J::str(format!("chatcmpl-{}-{id}", std::process::id()));
-    let chunk = |s: &mut TcpStream, delta: J, finish: J| -> Result<()> {
-        let value = obj([
-            ("id", completion_id.clone()),
-            ("created", created.clone()),
-            ("model", model.clone()),
-            ("object", J::str("chat.completion.chunk")),
+    let chunk = |s: &mut TcpStream, delta: J, finish: J, trace: Option<J>| -> Result<()> {
+        let mut fields = vec![
+            ("id".into(), completion_id.clone()),
+            ("created".into(), created.clone()),
+            ("model".into(), response_model.clone()),
+            ("object".into(), J::str("chat.completion.chunk")),
             (
-                "choices",
+                "choices".into(),
                 J::arr(vec![obj([
                     ("index", J::uint(0)),
                     ("delta", delta),
                     ("finish_reason", finish),
                 ])]),
             ),
-        ]);
-        write!(s, "data: {}\n\n", value.to_json_string())?;
+        ];
+        if let Some(t) = trace {
+            fields.push(("anamnesis".into(), t));
+        }
+        write!(s, "data: {}\n\n", J::obj(fields).to_json_string())?;
         s.flush()?;
         Ok(())
     };
@@ -443,25 +803,39 @@ fn handle(
     let buffer = passthrough || e.opts.python;
     if c.stream {
         write!(s,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")?;
-        chunk(s, obj([("role", J::str("assistant"))]), J::Null)?;
+        chunk(s, obj([("role", J::str("assistant"))]), J::Null, None)?;
     }
-    let a = e.turn(&c.messages, c.tools.as_ref(), c.budget, |piece| {
-        if STOP.load(Ordering::Relaxed) {
-            return Err("server stopping".into());
-        }
-        if c.stream && !buffer {
-            chunk(s, obj([("content", J::str(piece))]), J::Null)?;
-        }
-        Ok(())
-    });
-    let a = match a {
+    let a = if let Some(gate) = composed_gate.as_ref() {
+        e.turn_gated(&c.messages, c.tools.as_ref(), c.budget, gate, |piece| {
+            if STOP.load(Ordering::Relaxed) {
+                return Err("server stopping".into());
+            }
+            if c.stream && !buffer {
+                chunk(s, obj([("content", J::str(piece))]), J::Null, None)?;
+            }
+            Ok(())
+        })
+        .map(|(ans, rep)| (ans, Some(rep)))
+    } else {
+        e.turn(&c.messages, c.tools.as_ref(), c.budget, |piece| {
+            if STOP.load(Ordering::Relaxed) {
+                return Err("server stopping".into());
+            }
+            if c.stream && !buffer {
+                chunk(s, obj([("content", J::str(piece))]), J::Null, None)?;
+            }
+            Ok(())
+        })
+        .map(|ans| (ans, None))
+    };
+    let (a, gate_report) = match a {
         Ok(a) => a,
         Err(err) if !c.stream => return error(s, 400, &err.to_string()),
         Err(err) => {
             writeln!(
                 s,
                 "data: {}\n\ndata: [DONE]\n",
-                obj([("error", J::str(err.to_string()))]).to_json_string()
+                obj([("error", obj([("message", J::str(err.to_string()))]))]).to_json_string()
             )?;
             return Ok(());
         }
@@ -480,7 +854,7 @@ fn handle(
         "tool_calls"
     };
     if c.stream && buffer && !content.is_empty() {
-        chunk(s, obj([("content", J::str(&content))]), J::Null)?;
+        chunk(s, obj([("content", J::str(&content))]), J::Null, None)?;
     }
     if !calls.is_empty() {
         let mut out = Vec::new();
@@ -502,31 +876,56 @@ fn handle(
             out.push(J::obj(fields));
         }
         if c.stream {
-            chunk(s, obj([("tool_calls", J::arr(out))]), J::Null)?;
+            chunk(s, obj([("tool_calls", J::arr(out))]), J::Null, None)?;
         } else {
             message.push(("tool_calls".into(), J::arr(out)));
         }
     }
     if c.stream {
-        chunk(s, obj([]), J::str(finish))?;
+        let trace = match (composed_gate.as_ref(), gate_report.as_ref()) {
+            (Some(gate), Some(report)) if gate.trace => {
+                Some(loom_trace_json(gate, report, &a.mount.pages, a.mount.saved))
+            }
+            _ => None,
+        };
+        chunk(s, obj([]), J::str(finish), trace)?;
         s.write_all(b"data: [DONE]\n\n")?;
         return Ok(());
     }
-    let metrics = obj([
+    let mut metric_fields = vec![
         (
-            "mounted_pages",
-            J::arr(a.mount.pages.into_iter().map(J::str).collect()),
+            "mounted_pages".into(),
+            J::arr(a.mount.pages.iter().map(J::str).collect()),
         ),
         (
-            "mounted_page_ids",
-            J::arr(a.mount.ids.into_iter().map(J::str).collect()),
+            "mounted_page_ids".into(),
+            J::arr(a.mount.ids.iter().map(J::str).collect()),
         ),
-        ("mount_us", J::uint(a.mount.us as u64)),
-        ("void_score", J::num(a.mount.void.into())),
-        ("skipped", J::Bool(a.mount.skipped)),
-        ("band2_tokens_saved", J::uint(a.mount.saved.into())),
-        ("tok_per_sec", J::num(a.speed)),
-    ]);
+        ("mount_us".into(), J::uint(a.mount.us as u64)),
+        ("void_score".into(), J::num(a.mount.void.into())),
+        ("skipped".into(), J::Bool(a.mount.skipped)),
+        ("band2_tokens_saved".into(), J::uint(a.mount.saved.into())),
+        ("tok_per_sec".into(), J::num(a.speed)),
+    ];
+    if let (Some(gate), Some(report)) = (composed_gate.as_ref(), gate_report.as_ref()) {
+        if gate.trace {
+            metric_fields.push(("recall".into(), J::str(report.recall.as_str())));
+            metric_fields.push((
+                "gate".into(),
+                obj([
+                    ("allow", gate.allow_json()),
+                    ("deny", gate.deny_json()),
+                    (
+                        "available_pages",
+                        J::arr(report.available_pages.iter().map(J::str).collect()),
+                    ),
+                    ("available_count", J::uint(report.available_count as u64)),
+                    ("blocked_count", J::uint(report.blocked_count as u64)),
+                ]),
+            ));
+        }
+    }
+    let metrics = J::obj(metric_fields);
     let usage = obj([
         ("prompt_tokens", J::uint(a.prompt)),
         ("completion_tokens", J::uint(a.tokens)),
@@ -539,7 +938,7 @@ fn handle(
             ("id", completion_id),
             ("created", created),
             ("object", J::str("chat.completion")),
-            ("model", model),
+            ("model", response_model),
             (
                 "choices",
                 J::arr(vec![obj([

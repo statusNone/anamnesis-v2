@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
-use super::{toml, Result};
+use super::{loom, toml, Result};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     env,
     fs::{self, OpenOptions},
     io::{self, Read, Write},
@@ -15,6 +15,8 @@ pub struct Config {
     pub default_model: Option<String>,
     pub profiles_dir: PathBuf,
     pub default_index_dirs: Vec<PathBuf>,
+    pub loom: bool,
+    pub gates: BTreeMap<String, toml::GateSettings>,
 }
 
 fn env_path(key: &str) -> Option<PathBuf> {
@@ -103,12 +105,19 @@ impl Config {
             Some(s) => expand(&s)?,
             None => base("XDG_CACHE_HOME", ".cache")?.join("profiles"),
         };
+        for (name, gate) in &settings.gates {
+            loom::validate_gate_name(name)
+                .and_then(|()| loom::MemoryGate::from_settings(gate).map(|_| ()).map_err(|e| e.to_string()))
+                .map_err(|e| format!("{}: [gates.{name}]: {e}", path.display()))?;
+        }
         Ok(Self {
             path,
             model_dirs,
             profiles_dir,
             default_model: settings.default_model,
             default_index_dirs: dirs(settings.default_index_dirs.unwrap_or_default())?,
+            loom: settings.loom.unwrap_or(false),
+            gates: settings.gates,
         })
     }
 

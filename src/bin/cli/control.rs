@@ -96,6 +96,12 @@ pub fn execute(e: &mut Engine, c: &Config, cmd: &str, body: &J) -> Result<J> {
             ("band2_tokens_saved_total", J::uint(e.saved)),
             ("turns", J::uint(e.turns)),
             ("python_enabled", J::Bool(e.opts.python)),
+            ("loom_enabled", J::Bool(e.opts.loom)),
+            ("gates_count", J::uint(c.gates.len() as u64)),
+            (
+                "gate_names",
+                J::arr(c.gates.keys().map(J::str).collect()),
+            ),
             ("tap_enabled", J::Bool(e.tap.is_some())),
             (
                 "tap_socket",

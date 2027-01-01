@@ -575,3 +575,519 @@ fn canonicalize_if_live(index: &PointerIndex, raw: &str) -> Option<String> {
     }
     Some(pid.to_hex())
 }
+
+// ============================================================================
+// Item #369: 3-Hop Cross-Session Direct-Answer Band-1 Pagination
+// ============================================================================
+
+/// Default maximum cross-session hops for direct-answer Band-1 pagination (`S1 -> S2 -> S3`).
+pub const DEFAULT_DIRECT_MAX_HOPS: usize = 3;
+/// Default natural corpus-relative silence guard (`z > 0.0`).
+pub const DEFAULT_DIRECT_MIN_Z: f32 = 0.0;
+
+/// Calm lowercase closeness tier derived from corpus-relative `z-score`.
+///
+/// Thresholds match Item `#368`:
+/// - `z >= 2.5` -> `Strong`
+/// - `1.5 <= z < 2.5` -> `Moderate`
+/// - `min_z < z < 1.5` -> `Tentative`
+/// - `!z.is_finite() || z <= min_z` -> `None` (silenced)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClosenessTier {
+    Strong,
+    Moderate,
+    Tentative,
+}
+
+impl ClosenessTier {
+    /// Classifies a corpus-relative `z-score` against `min_z`.
+    /// Returns `None` when either value is non-finite or `z <= min_z`.
+    pub fn from_z(z: f32, min_z: f32) -> Option<Self> {
+        if !z.is_finite() || !min_z.is_finite() || z <= min_z {
+            return None;
+        }
+        if z >= 2.5 {
+            Some(Self::Strong)
+        } else if z >= 1.5 {
+            Some(Self::Moderate)
+        } else {
+            Some(Self::Tentative)
+        }
+    }
+
+    /// Lowercase tier label for calm headers and diagnostics.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Strong => "strong",
+            Self::Moderate => "moderate",
+            Self::Tentative => "tentative",
+        }
+    }
+}
+
+/// Framing style for Band-1 viewport headers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViewportHeaderStyle {
+    /// Calm lowercase closeness header: `[excerpt {k}/{total} | {date} | match: {tier} (+{z:.1}σ)]`.
+    #[default]
+    CalmCloseness,
+    /// Minimal plain header without closeness annotation: `[excerpt {k}/{total} | {date}]`.
+    Plain,
+}
+
+impl ViewportHeaderStyle {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::CalmCloseness => "calm_closeness",
+            Self::Plain => "plain",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s {
+            "calm_closeness" => Some(Self::CalmCloseness),
+            "plain" => Some(Self::Plain),
+            _ => None,
+        }
+    }
+}
+
+/// Configuration for direct-answer cross-session Band-1 pagination.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DirectPagingConfig {
+    pub max_hops: usize,
+    pub min_z: f32,
+    pub header_style: ViewportHeaderStyle,
+    pub dedupe_by_session: bool,
+}
+
+impl Default for DirectPagingConfig {
+    fn default() -> Self {
+        Self {
+            max_hops: DEFAULT_DIRECT_MAX_HOPS,
+            min_z: DEFAULT_DIRECT_MIN_Z,
+            header_style: ViewportHeaderStyle::CalmCloseness,
+            dedupe_by_session: true,
+        }
+    }
+}
+
+impl DirectPagingConfig {
+    /// Validates `max_hops` (`1..=HARD_MAX_PAGINATE_HOPS`) and finite `min_z`.
+    pub fn validate(&self) -> Result<()> {
+        if self.max_hops == 0 {
+            return Err(Error::InvalidArg(
+                "direct paging max_hops must be >= 1".into(),
+            ));
+        }
+        if self.max_hops > HARD_MAX_PAGINATE_HOPS {
+            return Err(Error::InvalidArg(format!(
+                "direct paging max_hops ({}) exceeds hard cap ({HARD_MAX_PAGINATE_HOPS})",
+                self.max_hops
+            )));
+        }
+        if !self.min_z.is_finite() {
+            return Err(Error::InvalidArg(format!(
+                "direct paging min_z must be finite, got {}",
+                self.min_z
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Ranked candidate input to cross-session direct-answer pagination.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DirectPagingCandidate {
+    pub session_id: String,
+    pub excerpt: String,
+    pub score: f32,
+    pub z_score: Option<f32>,
+    pub date: Option<String>,
+}
+
+/// Eligible, deduplicated candidate selected for Band-1 direct-answer paging.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SelectedDirectCandidate {
+    pub source_index: usize,
+    pub session_id: String,
+    pub excerpt: String,
+    pub score: f32,
+    pub z_score: f32,
+    pub tier: ClosenessTier,
+    pub date: Option<String>,
+}
+
+/// Telemetry for a single mounted Band-1 direct-answer hop.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DirectPagingHop {
+    pub hop_one_based: usize,
+    pub total_hops: usize,
+    pub source_index: usize,
+    pub session_id: String,
+    pub score: f32,
+    pub z_score: f32,
+    pub tier: ClosenessTier,
+    pub header: String,
+    pub is_swap: bool,
+    pub answer: String,
+    pub refused: bool,
+    pub op_us: f64,
+}
+
+/// Final outcome of `run_direct_paging`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DirectPagingOutcome {
+    pub answer: String,
+    pub answered: bool,
+    pub abstained: bool,
+    /// 0-based index into `hops` of the first non-refusal hop, if any.
+    pub winning_hop: Option<usize>,
+    pub hops: Vec<DirectPagingHop>,
+}
+
+/// Computes population `(mean, std)` over finite entries using `f64` accumulators.
+/// Returns `None` when fewer than 2 finite values exist, all finite values are equal,
+/// or variance/std is non-finite or non-positive.
+fn finite_mean_std(scores: &[f32]) -> Option<(f64, f64)> {
+    let mut count = 0usize;
+    let mut sum = 0.0f64;
+    let mut min_v = f64::INFINITY;
+    let mut max_v = f64::NEG_INFINITY;
+    for &raw in scores {
+        if raw.is_finite() {
+            let v = f64::from(raw);
+            sum += v;
+            count += 1;
+            if v < min_v {
+                min_v = v;
+            }
+            if v > max_v {
+                max_v = v;
+            }
+        }
+    }
+    if count < 2 || min_v == max_v {
+        return None;
+    }
+    let mean = sum / count as f64;
+    if !mean.is_finite() {
+        return None;
+    }
+    let mut var_sum = 0.0f64;
+    for &raw in scores {
+        if raw.is_finite() {
+            let d = f64::from(raw) - mean;
+            var_sum += d * d;
+        }
+    }
+    let var = var_sum / count as f64;
+    if !var.is_finite() || var <= 0.0 {
+        return None;
+    }
+    let std = var.sqrt();
+    if !std.is_finite() || std <= 0.0 {
+        return None;
+    }
+    Some((mean, std))
+}
+
+fn z_from_stats(score: f32, stats: Option<(f64, f64)>) -> f32 {
+    let Some((mean, std)) = stats else {
+        return 0.0;
+    };
+    if !score.is_finite() {
+        return 0.0;
+    }
+    let z = ((f64::from(score) - mean) / std) as f32;
+    if z.is_finite() {
+        z
+    } else {
+        0.0
+    }
+}
+
+/// Computes corpus-relative z-scores using `f64` accumulators.
+/// Non-finite entries are ignored when computing mean/std and mapped to `0.0`.
+/// Returns all `0.0` when `scores` is empty, has constant finite values, or `std <= 0.0`.
+pub fn compute_z_scores(scores: &[f32]) -> Vec<f32> {
+    if scores.is_empty() {
+        return Vec::new();
+    }
+    let stats = finite_mean_std(scores);
+    scores.iter().map(|&s| z_from_stats(s, stats)).collect()
+}
+
+/// Selects up to `cfg.max_hops` eligible candidates for direct-answer Band-1 pagination:
+/// 1. Uses pre-populated `z_score` if `Some`, otherwise computes corpus-relative `z` from
+///    `bank_scores` (or across `candidates` when `bank_scores` is `None`).
+/// 2. Applies the natural silence guard (`!z.is_finite() || z <= cfg.min_z` skipped).
+/// 3. Sorts deterministically by descending `(z_score, score)` with tie-breaks on
+///    `(session_id, source_index)`.
+/// 4. Deduplicates by `session_id` (keeping the best viewport per session) when
+///    `cfg.dedupe_by_session` is `true`, then caps at `cfg.max_hops`.
+pub fn select_direct_candidates(
+    candidates: &[DirectPagingCandidate],
+    bank_scores: Option<&[f32]>,
+    cfg: &DirectPagingConfig,
+) -> Vec<SelectedDirectCandidate> {
+    if candidates.is_empty() || cfg.max_hops == 0 || !cfg.min_z.is_finite() {
+        return Vec::new();
+    }
+    let needs_stats = candidates.iter().any(|c| c.z_score.is_none());
+    let fallback_scores;
+    let stats = if needs_stats {
+        match bank_scores {
+            Some(bank) => finite_mean_std(bank),
+            None => {
+                fallback_scores = candidates.iter().map(|c| c.score).collect::<Vec<_>>();
+                finite_mean_std(&fallback_scores)
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut eligible = Vec::new();
+    for (source_index, cand) in candidates.iter().enumerate() {
+        let z_score = cand
+            .z_score
+            .unwrap_or_else(|| z_from_stats(cand.score, stats));
+        let Some(tier) = ClosenessTier::from_z(z_score, cfg.min_z) else {
+            continue;
+        };
+        eligible.push(SelectedDirectCandidate {
+            source_index,
+            session_id: cand.session_id.clone(),
+            excerpt: cand.excerpt.clone(),
+            score: cand.score,
+            z_score,
+            tier,
+            date: cand.date.clone(),
+        });
+    }
+
+    eligible.sort_by(|a, b| {
+        b.z_score
+            .total_cmp(&a.z_score)
+            .then_with(|| b.score.total_cmp(&a.score))
+            .then_with(|| a.session_id.cmp(&b.session_id))
+            .then_with(|| a.source_index.cmp(&b.source_index))
+    });
+
+    if !cfg.dedupe_by_session {
+        eligible.truncate(cfg.max_hops);
+        return eligible;
+    }
+
+    let mut seen = HashSet::with_capacity(cfg.max_hops.min(eligible.len()));
+    let mut selected = Vec::with_capacity(cfg.max_hops.min(eligible.len()));
+    for cand in eligible {
+        if seen.insert(cand.session_id.clone()) {
+            selected.push(cand);
+            if selected.len() >= cfg.max_hops {
+                break;
+            }
+        }
+    }
+    selected
+}
+
+fn sanitize_header_date(date: Option<&str>) -> Option<String> {
+    let raw = date?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| !c.is_control() && c != '[' && c != ']' && c != '|')
+        .collect();
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn format_sigma(z_score: f32) -> String {
+    let z = if z_score.is_finite() {
+        if z_score == 0.0 {
+            0.0
+        } else {
+            z_score
+        }
+    } else {
+        0.0
+    };
+    if z >= 0.0 {
+        format!("+{z:.1}σ")
+    } else {
+        format!("{z:.1}σ")
+    }
+}
+
+/// Formats a calm lowercase viewport header (or minimal plain header).
+/// Omits ` | {date}` cleanly when `date` is `None` or empty.
+pub fn format_viewport_header(
+    hop_one_based: usize,
+    total_hops: usize,
+    date: Option<&str>,
+    z_score: f32,
+    tier: ClosenessTier,
+    style: ViewportHeaderStyle,
+) -> String {
+    let clean_date = sanitize_header_date(date);
+    match style {
+        ViewportHeaderStyle::Plain => match clean_date {
+            Some(d) => format!("[excerpt {hop_one_based}/{total_hops} | {d}]"),
+            None => format!("[excerpt {hop_one_based}/{total_hops}]"),
+        },
+        ViewportHeaderStyle::CalmCloseness => {
+            let sigma = format_sigma(z_score);
+            let match_note = match tier {
+                ClosenessTier::Strong => format!("match: strong ({sigma})"),
+                ClosenessTier::Moderate => format!("match: moderate ({sigma})"),
+                ClosenessTier::Tentative => format!("match: tentative (closest found, {sigma})"),
+            };
+            match clean_date {
+                Some(d) => format!("[excerpt {hop_one_based}/{total_hops} | {d} | {match_note}]"),
+                None => format!("[excerpt {hop_one_based}/{total_hops} | {match_note}]"),
+            }
+        }
+    }
+}
+
+/// Formats a viewport header immediately above its excerpt text.
+pub fn format_framed_viewport(
+    hop_one_based: usize,
+    total_hops: usize,
+    date: Option<&str>,
+    z_score: f32,
+    tier: ClosenessTier,
+    style: ViewportHeaderStyle,
+    excerpt: &str,
+) -> String {
+    let header = format_viewport_header(hop_one_based, total_hops, date, z_score, tier, style);
+    format!("{header}\n{}", excerpt.trim_end())
+}
+
+/// Strict refusal detector for direct-answer Band-1 pagination.
+///
+/// Strips any completed `<think>...</think>` prefix, trims ASCII whitespace and trailing
+/// `.`/`!`, collapses internal ASCII whitespace, lowercases, and matches strictly `"unknown"`
+/// or `"not present"` as the full normalized answer. Sentences such as
+/// `"The unknown port is 8080"` return `false`.
+pub fn is_refusal_answer(text: &str) -> bool {
+    let answer = text
+        .rsplit_once("</think>")
+        .map_or(text, |(_, tail)| tail);
+    let mut trimmed = answer.trim_matches(|c: char| c.is_ascii_whitespace());
+    loop {
+        let next = trimmed
+            .trim_end_matches(['.', '!'])
+            .trim_end_matches(|c: char| c.is_ascii_whitespace());
+        if next.len() == trimmed.len() {
+            break;
+        }
+        trimmed = next;
+    }
+    let mut normalized = String::with_capacity(trimmed.len());
+    let mut prev_space = false;
+    for ch in trimmed.chars() {
+        if ch.is_ascii_whitespace() {
+            if !prev_space && !normalized.is_empty() {
+                normalized.push(' ');
+                prev_space = true;
+            }
+        } else {
+            normalized.extend(ch.to_lowercase());
+            prev_space = false;
+        }
+    }
+    matches!(normalized.as_str(), "unknown" | "not present")
+}
+
+/// Executes 3-hop cross-session (`S1 -> S2 -> S3`) direct-answer Band-1 pagination.
+///
+/// - Mounts Hop `0` fresh (`is_swap = false`) and subsequent hops as swaps (`is_swap = true`).
+/// - Stops on the first non-refusal answer (`!is_refusal_answer(&completion)`).
+/// - When `0` candidates pass the `z > min_z` silence guard, abstains immediately with `0` calls
+///   to `mount_and_answer`.
+/// - Propagates any backend error from `mount_and_answer` fail-closed.
+pub fn run_direct_paging<F, E>(
+    candidates: &[DirectPagingCandidate],
+    bank_scores: Option<&[f32]>,
+    cfg: &DirectPagingConfig,
+    mut mount_and_answer: F,
+) -> std::result::Result<DirectPagingOutcome, E>
+where
+    F: FnMut(usize, bool, &str, &SelectedDirectCandidate) -> std::result::Result<(String, f64), E>,
+{
+    let selected = select_direct_candidates(candidates, bank_scores, cfg);
+    if selected.is_empty() {
+        return Ok(DirectPagingOutcome {
+            answer: String::new(),
+            answered: false,
+            abstained: true,
+            winning_hop: None,
+            hops: Vec::new(),
+        });
+    }
+
+    let total_hops = selected.len();
+    let mut hops = Vec::with_capacity(total_hops);
+    let mut last_answer = String::new();
+
+    for (hop_idx, cand) in selected.iter().enumerate() {
+        let is_swap = hop_idx > 0;
+        let hop_one_based = hop_idx + 1;
+        let header = format_viewport_header(
+            hop_one_based,
+            total_hops,
+            cand.date.as_deref(),
+            cand.z_score,
+            cand.tier,
+            cfg.header_style,
+        );
+        let framed = format_framed_viewport(
+            hop_one_based,
+            total_hops,
+            cand.date.as_deref(),
+            cand.z_score,
+            cand.tier,
+            cfg.header_style,
+            &cand.excerpt,
+        );
+        let (raw_answer, op_us) = mount_and_answer(hop_idx, is_swap, &framed, cand)?;
+        let refused = is_refusal_answer(&raw_answer);
+        hops.push(DirectPagingHop {
+            hop_one_based,
+            total_hops,
+            source_index: cand.source_index,
+            session_id: cand.session_id.clone(),
+            score: cand.score,
+            z_score: cand.z_score,
+            tier: cand.tier,
+            header,
+            is_swap,
+            answer: raw_answer.clone(),
+            refused,
+            op_us,
+        });
+        if !refused {
+            return Ok(DirectPagingOutcome {
+                answer: raw_answer,
+                answered: true,
+                abstained: false,
+                winning_hop: Some(hop_idx),
+                hops,
+            });
+        }
+        last_answer = raw_answer;
+    }
+
+    Ok(DirectPagingOutcome {
+        answer: last_answer,
+        answered: false,
+        abstained: true,
+        winning_hop: None,
+        hops,
+    })
+}

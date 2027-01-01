@@ -253,3 +253,24 @@ fn telemetry_color_follows_stderr() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn setup_preserves_pagination_table() -> Result<()> {
+    let s = Sandbox::new()?;
+    s.config(
+        "model_dirs = []\n\n[pagination]\nenabled = true\nmax_hops = 2\nheader_style = \"plain\"\nmin_z = 0.5\n",
+    )?;
+    let out = input(&s, &["setup", "--config", "test.toml"], "\n\n\n\nY\n")?;
+    assert!(out.status.success(), "{}", output(&out));
+    let saved = fs::read_to_string(s.0.join("test.toml"))?;
+    for expected in [
+        "[pagination]",
+        "enabled = true",
+        "max_hops = 2",
+        "header_style = \"plain\"",
+        "min_z = 0.5",
+    ] {
+        assert!(saved.contains(expected), "missing {expected} in:\n{saved}");
+    }
+    Ok(())
+}

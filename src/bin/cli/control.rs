@@ -112,6 +112,29 @@ pub fn execute(e: &mut Engine, c: &Config, cmd: &str, body: &J) -> Result<J> {
             ("turns", J::uint(e.turns)),
             ("python_enabled", J::Bool(e.opts.python)),
             ("loom_enabled", J::Bool(e.opts.loom)),
+            ("direct_paging_enabled", J::Bool(e.opts.direct_paging)),
+            (
+                "pagination",
+                obj([
+                    ("enabled", J::Bool(e.opts.direct_paging)),
+                    (
+                        "max_hops",
+                        J::uint(e.opts.direct_paging_cfg.max_hops as u64),
+                    ),
+                    (
+                        "header_style",
+                        J::str(e.opts.direct_paging_cfg.header_style.as_str()),
+                    ),
+                    ("min_z", J::num(f64::from(e.opts.direct_paging_cfg.min_z))),
+                    (
+                        "last",
+                        e.last_paging
+                            .as_ref()
+                            .map(|p| p.to_json())
+                            .unwrap_or(J::Null),
+                    ),
+                ]),
+            ),
             ("gates_count", J::uint(c.gates.len() as u64)),
             (
                 "gate_names",

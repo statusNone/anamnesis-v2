@@ -211,6 +211,23 @@ pub fn walk(
             extra.push_str(&format!("backend_loops = {k}\n"));
         }
     }
+    if c.pagination_explicit {
+        extra.push_str("\n# 3-hop cross-session direct-answer Band-1 pagination\n[pagination]\n");
+        extra.push_str(&format!("enabled = {}\n", c.pagination_enabled));
+        extra.push_str(&format!("max_hops = {}\n", c.pagination.max_hops));
+        extra.push_str(&format!(
+            "header_style = {}\n",
+            quoted(c.pagination.header_style.as_str())?
+        ));
+        extra.push_str(&format!(
+            "min_z = {}\n",
+            if c.pagination.min_z == 0.0 {
+                0.0
+            } else {
+                c.pagination.min_z
+            }
+        ));
+    }
     for (name, gate) in &c.gates {
         extra.push_str(&format!("\n[gates.{name}]\n"));
         if let Some(recall) = &gate.recall {

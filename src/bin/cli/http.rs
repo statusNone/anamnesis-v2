@@ -732,6 +732,7 @@ fn handle(
                     ),
                     ("indexed_docs", J::uint(e.lib.count() as u64)),
                     ("band1_enabled", J::Bool(true)),
+                    ("direct_paging_enabled", J::Bool(e.opts.direct_paging)),
                     ("tap_enabled", J::Bool(e.tap.is_some())),
                     ("python_enabled", J::Bool(e.opts.python)),
                     ("loom_enabled", J::Bool(e.opts.loom)),
@@ -905,9 +906,13 @@ fn handle(
     if c.stream {
         let trace = match (composed_gate.as_ref(), gate_report.as_ref()) {
             (Some(gate), Some(report)) if gate.trace => {
-                Some(loom_trace_json(gate, report, &a.mount.pages, a.mount.saved))
+                let mut t = loom_trace_json(gate, report, &a.mount.pages, a.mount.saved);
+                if let (Some(p), J::Object(ref mut fields)) = (&a.paging, &mut t) {
+                    fields.push(("pagination".into(), p.to_json()));
+                }
+                Some(t)
             }
-            _ => None,
+            _ => a.paging.as_ref().map(|p| obj([("pagination", p.to_json())])),
         };
         chunk(s, obj([]), J::str(finish), trace)?;
         s.write_all(b"data: [DONE]\n\n")?;
@@ -928,6 +933,9 @@ fn handle(
         ("band2_tokens_saved".into(), J::uint(a.mount.saved.into())),
         ("tok_per_sec".into(), J::num(a.speed)),
     ];
+    if let Some(p) = &a.paging {
+        metric_fields.push(("pagination".into(), p.to_json()));
+    }
     if let (Some(gate), Some(report)) = (composed_gate.as_ref(), gate_report.as_ref()) {
         if gate.trace {
             metric_fields.push(("recall".into(), J::str(report.recall.as_str())));

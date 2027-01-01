@@ -1,7 +1,15 @@
 // SPDX-License-Identifier: MIT
-//! CLI TOML schemas restricted to single-line strings, booleans, string arrays,
-//! and `[gates.<name>]` tables.
+//! CLI TOML schemas restricted to single-line strings, booleans, integers, floats,
+//! string arrays, `[pagination]`, and `[gates.<name>]` tables.
 use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PaginationSettings {
+    pub enabled: Option<bool>,
+    pub max_hops: Option<u64>,
+    pub header_style: Option<String>,
+    pub min_z: Option<f64>,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GateSettings {
@@ -22,6 +30,7 @@ pub struct Settings {
     pub backend_lib: Option<String>,
     pub backend_symbol: Option<String>,
     pub backend_loops: Option<u64>,
+    pub pagination: Option<PaginationSettings>,
     pub gates: BTreeMap<String, GateSettings>,
 }
 
@@ -210,6 +219,53 @@ impl Parser<'_> {
         Ok(value)
     }
 
+    fn float(&mut self) -> Result<f64> {
+        let bytes = self.rest.as_bytes();
+        let mut i = 0;
+        if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+            i += 1;
+        }
+        let int_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == int_start {
+            return Err("expected finite float".into());
+        }
+        if i < bytes.len() && bytes[i] == b'.' {
+            i += 1;
+            let frac_start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i == frac_start {
+                return Err("expected digits after decimal point".into());
+            }
+        }
+        if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+            i += 1;
+            if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+                i += 1;
+            }
+            let exp_start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i == exp_start {
+                return Err("expected digits in float exponent".into());
+            }
+        }
+        let token = &self.rest[..i];
+        let value = token
+            .parse::<f64>()
+            .map_err(|_| "float value out of range")?;
+        if !value.is_finite() {
+            return Err("expected finite float".into());
+        }
+        self.rest = &self.rest[i..];
+        Ok(value)
+    }
+
     fn table_header(&mut self) -> Result<String> {
         if !self.take('[') {
             return Err("expected '['".into());
@@ -270,8 +326,13 @@ impl Parser<'_> {
     }
 
     fn settings(&mut self) -> Result<Settings> {
+        enum Table {
+            Root,
+            Pagination,
+            Gate(String),
+        }
         let mut s = Settings::default();
-        let mut current_gate: Option<String> = None;
+        let mut current = Table::Root;
         loop {
             self.whitespace()?;
             if self.rest.is_empty() {
@@ -279,6 +340,14 @@ impl Parser<'_> {
             }
             if self.rest.starts_with('[') {
                 let header = self.table_header()?;
+                if header == "pagination" {
+                    if s.pagination.is_some() {
+                        return Err("duplicate table [pagination]".into());
+                    }
+                    s.pagination = Some(PaginationSettings::default());
+                    current = Table::Pagination;
+                    continue;
+                }
                 let Some(name) = header.strip_prefix("gates.") else {
                     return Err(format!("unknown table [{header}]"));
                 };
@@ -287,28 +356,47 @@ impl Parser<'_> {
                     return Err(format!("duplicate gate table [gates.{name}]"));
                 }
                 s.gates.insert(name.to_owned(), GateSettings::default());
-                current_gate = Some(name.to_owned());
+                current = Table::Gate(name.to_owned());
                 continue;
             }
             let key = self.parse_key_eq()?;
-            if let Some(gate_name) = current_gate.as_deref() {
-                let gate = s
-                    .gates
-                    .get_mut(gate_name)
-                    .ok_or_else(|| format!("missing gate state for {gate_name}"))?;
-                match key.as_str() {
-                    "recall" if gate.recall.is_none() => gate.recall = Some(self.string()?),
-                    "allow" if gate.allow.is_none() => gate.allow = Some(self.array()?),
-                    "deny" if gate.deny.is_none() => gate.deny = Some(self.array()?),
-                    "mounts" if gate.mounts.is_none() => gate.mounts = Some(self.array()?),
-                    "trace" if gate.trace.is_none() => gate.trace = Some(self.boolean()?),
-                    "recall" | "allow" | "deny" | "mounts" | "trace" => {
-                        return Err(format!("duplicate key {key} in [gates.{gate_name}]"))
+            match &current {
+                Table::Pagination => {
+                    let pag = s
+                        .pagination
+                        .as_mut()
+                        .ok_or("missing pagination table state")?;
+                    match key.as_str() {
+                        "enabled" if pag.enabled.is_none() => pag.enabled = Some(self.boolean()?),
+                        "max_hops" if pag.max_hops.is_none() => pag.max_hops = Some(self.uint()?),
+                        "header_style" if pag.header_style.is_none() => {
+                            pag.header_style = Some(self.string()?)
+                        }
+                        "min_z" if pag.min_z.is_none() => pag.min_z = Some(self.float()?),
+                        "enabled" | "max_hops" | "header_style" | "min_z" => {
+                            return Err(format!("duplicate key {key} in [pagination]"))
+                        }
+                        _ => return Err(format!("unknown key {key} in [pagination]")),
                     }
-                    _ => return Err(format!("unknown key {key} in [gates.{gate_name}]")),
                 }
-            } else {
-                match key.as_str() {
+                Table::Gate(gate_name) => {
+                    let gate = s
+                        .gates
+                        .get_mut(gate_name.as_str())
+                        .ok_or_else(|| format!("missing gate state for {gate_name}"))?;
+                    match key.as_str() {
+                        "recall" if gate.recall.is_none() => gate.recall = Some(self.string()?),
+                        "allow" if gate.allow.is_none() => gate.allow = Some(self.array()?),
+                        "deny" if gate.deny.is_none() => gate.deny = Some(self.array()?),
+                        "mounts" if gate.mounts.is_none() => gate.mounts = Some(self.array()?),
+                        "trace" if gate.trace.is_none() => gate.trace = Some(self.boolean()?),
+                        "recall" | "allow" | "deny" | "mounts" | "trace" => {
+                            return Err(format!("duplicate key {key} in [gates.{gate_name}]"))
+                        }
+                        _ => return Err(format!("unknown key {key} in [gates.{gate_name}]")),
+                    }
+                }
+                Table::Root => match key.as_str() {
                     "model_dirs" if s.model_dirs.is_none() => s.model_dirs = Some(self.array()?),
                     "default_index_dirs" if s.default_index_dirs.is_none() => {
                         s.default_index_dirs = Some(self.array()?)
@@ -338,7 +426,7 @@ impl Parser<'_> {
                     | "backend_symbol"
                     | "backend_loops" => return Err(format!("duplicate key {key}")),
                     _ => return Err(format!("unknown key {key}")),
-                }
+                },
             }
             self.finish_line()?;
         }
@@ -449,6 +537,54 @@ allow = []
             assert!(parse(bad).is_err(), "expected error for:\n{bad}");
         }
         assert!(receipt_fields("[gates.a]\n").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn pagination_table_parsing_and_validation() -> Result<()> {
+        assert!(parse("loom = false\n")?.pagination.is_none());
+        let s = parse(
+            r#"
+[pagination]
+enabled = true
+max_hops = 3
+header_style = "calm_closeness"
+min_z = -0.25
+"#,
+        )?;
+        let pag = s.pagination.ok_or("missing pagination")?;
+        assert_eq!(pag.enabled, Some(true));
+        assert_eq!(pag.max_hops, Some(3));
+        assert_eq!(pag.header_style.as_deref(), Some("calm_closeness"));
+        assert_eq!(pag.min_z, Some(-0.25));
+
+        let int_and_exp = parse(
+            r#"
+[pagination]
+enabled = false
+header_style = "plain"
+min_z = 0
+"#,
+        )?;
+        assert_eq!(int_and_exp.pagination.and_then(|p| p.min_z), Some(0.0));
+        let exp = parse("[pagination]\nmin_z = 1.5e-2\n")?;
+        assert_eq!(exp.pagination.and_then(|p| p.min_z), Some(0.015));
+
+        for bad in [
+            "[pagination]\n[pagination]\n",
+            "[pagination]\nenabled = true\nenabled = false\n",
+            "[pagination]\nunknown = 1\n",
+            "[pagination]\nenabled = 'yes'\n",
+            "[pagination]\nmax_hops = -1\n",
+            "[pagination]\nmin_z = nan\n",
+            "[pagination]\nmin_z = inf\n",
+            "[pagination]\nmin_z = -inf\n",
+            "[pagination]\nmin_z = 1.\n",
+            "[pagination]\nmin_z = .5\n",
+            "[pagination]\nmin_z = 1e\n",
+        ] {
+            assert!(parse(bad).is_err(), "expected error for:\n{bad}");
+        }
         Ok(())
     }
 }

@@ -1,6 +1,6 @@
 use super::{
     backend_lib,
-    catalog::{GateReport, Library, Mounts},
+    catalog::{DirectPagingHopPlan, GateReport, Library, Mounts},
     json::JsonValue as J,
     loom::{
         compute_step_logprob, ChoiceLogprobs, CompletionRequest, FocusMode, HoldbackBuffer,
@@ -10,8 +10,12 @@ use super::{
     tap::Tap,
     Options, Result,
 };
+use anamnesis_v2::{
+    format_memory_page, run_direct_paging, DirectPagingCandidate, DirectPagingConfig,
+    DirectPagingOutcome,
+};
 use fovea_kv::{
-    ArchKind, Config, FoveaKv, GenConfig, StopReason, FOVEA_KV_CAP_ELASTIC_LOOPS,
+    ArchKind, Config, FoveaKv, GenConfig, PageMode, StopReason, FOVEA_KV_CAP_ELASTIC_LOOPS,
     FOVEA_KV_CAP_NOPE_DIMMER,
 };
 
@@ -84,10 +88,78 @@ impl BackendSlot {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct DirectPagingHopSummary {
+    pub hop: usize,
+    pub total_hops: usize,
+    pub session_id: String,
+    pub page: String,
+    pub z_score: f32,
+    pub tier: &'static str,
+    pub header: String,
+    pub is_swap: bool,
+    pub refused: bool,
+    pub op_us: f64,
+    pub tokens_saved: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct DirectPagingSummary {
+    pub enabled: bool,
+    pub abstained: bool,
+    pub answered: bool,
+    pub max_hops: usize,
+    pub header_style: &'static str,
+    pub min_z: f32,
+    pub winning_hop: Option<usize>,
+    pub hops: Vec<DirectPagingHopSummary>,
+}
+
+impl DirectPagingSummary {
+    pub fn to_json(&self) -> J {
+        let hops = self
+            .hops
+            .iter()
+            .map(|h| {
+                J::obj(vec![
+                    ("hop".into(), J::uint(h.hop as u64)),
+                    ("total_hops".into(), J::uint(h.total_hops as u64)),
+                    ("session_id".into(), J::str(&h.session_id)),
+                    ("page".into(), J::str(&h.page)),
+                    ("z_score".into(), J::num(f64::from(h.z_score))),
+                    ("tier".into(), J::str(h.tier)),
+                    ("header".into(), J::str(&h.header)),
+                    ("is_swap".into(), J::Bool(h.is_swap)),
+                    ("refused".into(), J::Bool(h.refused)),
+                    ("op_us".into(), J::num(h.op_us)),
+                    ("tokens_saved".into(), J::uint(u64::from(h.tokens_saved))),
+                ])
+            })
+            .collect();
+        J::obj(vec![
+            ("enabled".into(), J::Bool(self.enabled)),
+            ("abstained".into(), J::Bool(self.abstained)),
+            ("answered".into(), J::Bool(self.answered)),
+            ("max_hops".into(), J::uint(self.max_hops as u64)),
+            ("header_style".into(), J::str(self.header_style)),
+            ("min_z".into(), J::num(f64::from(self.min_z))),
+            (
+                "winning_hop".into(),
+                self.winning_hop
+                    .map(|idx| J::uint(idx as u64))
+                    .unwrap_or(J::Null),
+            ),
+            ("hops_used".into(), J::uint(self.hops.len() as u64)),
+            ("hops".into(), J::arr(hops)),
+        ])
+    }
+}
+
 pub struct Engine {
     pub turns: u64,
     pub saved: u64,
     pub last_pages: Vec<String>,
+    pub last_paging: Option<DirectPagingSummary>,
     pub sources: Vec<(std::path::PathBuf, bool)>,
     pub kv: FoveaKv,
     // Field order invariant: `kv` MUST precede `_backend_lib` so `FoveaKv::drop`
@@ -103,6 +175,7 @@ pub struct Engine {
 pub struct Answer {
     pub text: String,
     pub mount: Mounts,
+    pub paging: Option<DirectPagingSummary>,
     pub prompt: u64,
     pub tokens: u64,
     pub speed: f64,
@@ -251,6 +324,7 @@ impl Engine {
             turns: 0,
             saved: 0,
             last_pages: Vec::new(),
+            last_paging: None,
             sources: Vec::new(),
             assistant_prefix,
             kv,
@@ -276,6 +350,7 @@ impl Engine {
         self.turns += 1;
         self.saved += u64::from(answer.mount.saved);
         self.last_pages = answer.mount.pages.clone();
+        self.last_paging = answer.paging.clone();
         Ok(answer)
     }
     pub fn turn_gated(
@@ -296,6 +371,7 @@ impl Engine {
         self.turns += 1;
         self.saved += u64::from(answer.mount.saved);
         self.last_pages = answer.mount.pages.clone();
+        self.last_paging = answer.paging.clone();
         Ok((answer, report))
     }
     pub fn complete_raw(
@@ -535,6 +611,22 @@ impl Engine {
             system.push_str(&tools.to_json_string());
             system.push_str("\n</tools>\nReturn each function call in this format:\n<tool_call>\n{\"name\":\"function_name\",\"arguments\":{}}\n</tool_call>");
         }
+        prompt.push_str(self.assistant_prefix);
+        if self.opts.direct_paging {
+            if let Some(plan) =
+                self.lib
+                    .plan_direct_paging(&mut self.kv, &q.1, &self.opts.direct_paging_cfg, gate)?
+            {
+                return self.generate_direct_paged(
+                    plan,
+                    &system,
+                    &prompt,
+                    budget,
+                    local_python,
+                    &mut emit,
+                );
+            }
+        }
         self.kv.stream_reset()?;
         self.kv.pool_clear()?;
         let sink_len = self.kv.set_sinks_text(&sink(&system, local_python))?;
@@ -548,10 +640,32 @@ impl Engine {
                 None,
             ),
         };
-        prompt.push_str(self.assistant_prefix);
+        let (final_text, prompt_tokens, tokens, elapsed, finish) =
+            self.decode_loop(&prompt, budget, local_python, sink_len, &mut emit)?;
+        Ok((
+            Answer {
+                text: final_text,
+                mount,
+                paging: None,
+                prompt: prompt_tokens,
+                tokens,
+                speed: tokens as f64 / elapsed.as_secs_f64().max(f64::EPSILON),
+                finish,
+            },
+            gate_report,
+        ))
+    }
+    fn decode_loop(
+        &mut self,
+        prompt: &str,
+        budget: u32,
+        local_python: bool,
+        sink_len: u32,
+        emit: &mut impl FnMut(&str) -> Result<()>,
+    ) -> Result<(String, u64, u64, Duration, &'static str)> {
         let mut prompt_tokens =
-            u64::from(sink_len) + self.kv.tokenize(&prompt, false)?.len() as u64;
-        self.kv.stream_begin(&prompt)?;
+            u64::from(sink_len) + self.kv.tokenize(prompt, false)?.len() as u64;
+        self.kv.stream_begin(prompt)?;
         let mut tokens = 0;
         let mut elapsed = Duration::ZERO;
         let mut rounds = 0;
@@ -633,18 +747,174 @@ impl Engine {
             prompt_tokens += u64::from(self.kv.stream_append(&response)?.0);
             finish = "length";
         };
+        Ok((final_text, prompt_tokens, tokens, elapsed, finish))
+    }
+    fn generate_direct_paged(
+        &mut self,
+        plan: super::catalog::DirectPagingPlan,
+        system: &str,
+        prompt: &str,
+        budget: u32,
+        local_python: bool,
+        emit: &mut impl FnMut(&str) -> Result<()>,
+    ) -> Result<(Answer, Option<GateReport>)> {
+        let cfg = self.opts.direct_paging_cfg;
+        let sink_text = sink(system, local_python);
+        let mut hop_meta: Vec<(u32, u64, u64, Duration, &'static str, String)> = Vec::new();
+        let (outcome, hop_plans) = execute_direct_paging_hops(
+            &plan.hops,
+            &cfg,
+            |hop_plan, _hop_idx, _is_swap, framed| {
+                self.kv.stream_reset()?;
+                let swap_start = Instant::now();
+                self.kv.pool_clear()?;
+                let sink_len = self.kv.set_sinks_text(&sink_text)?;
+                let formatted = format_memory_page(
+                    hop_plan.birth_role,
+                    &hop_plan.source,
+                    framed.as_bytes(),
+                );
+                let meta = self.kv.pool_encode_page(&hop_plan.page_id, &formatted)?;
+                self.kv
+                    .pool_set_state(&hop_plan.page_id, PageMode::Sharp, 0)?;
+                let op_us = swap_start.elapsed().as_secs_f64() * 1_000_000.0;
+                let mut hop_buf = String::new();
+                let mut collect = |s: &str| {
+                    hop_buf.push_str(s);
+                    Ok(())
+                };
+                let (text, prompt_tokens, tokens, elapsed, finish) =
+                    self.decode_loop(prompt, budget, local_python, sink_len, &mut collect)?;
+                let page_label = format!("{}:{}@SHARP", hop_plan.id.pack_id, hop_plan.rel_path);
+                hop_meta.push((meta.n_tokens, prompt_tokens, tokens, elapsed, finish, page_label));
+                Ok((text, op_us))
+            },
+        )?;
+        if outcome.hops.is_empty() {
+            // Natural z > min_z silence guard abstained with 0 mounts: run one clean closed-book pass.
+            self.kv.stream_reset()?;
+            self.kv.pool_clear()?;
+            let sink_len = self.kv.set_sinks_text(&sink_text)?;
+            let (final_text, prompt_tokens, tokens, elapsed, finish) =
+                self.decode_loop(prompt, budget, local_python, sink_len, emit)?;
+            let summary = DirectPagingSummary {
+                enabled: true,
+                abstained: true,
+                answered: false,
+                max_hops: cfg.max_hops,
+                header_style: cfg.header_style.as_str(),
+                min_z: cfg.min_z,
+                winning_hop: None,
+                hops: Vec::new(),
+            };
+            return Ok((
+                Answer {
+                    text: final_text,
+                    mount: Mounts {
+                        void: plan.void_score,
+                        skipped: true,
+                        ..Default::default()
+                    },
+                    paging: Some(summary),
+                    prompt: prompt_tokens,
+                    tokens,
+                    speed: tokens as f64 / elapsed.as_secs_f64().max(f64::EPSILON),
+                    finish,
+                },
+                plan.report,
+            ));
+        }
+        if !outcome.answer.is_empty() {
+            emit(&outcome.answer)?;
+        }
+        let chosen_idx = outcome
+            .winning_hop
+            .unwrap_or_else(|| outcome.hops.len().saturating_sub(1));
+        let (win_saved, win_prompt, win_tokens, win_elapsed, win_finish, win_label) =
+            &hop_meta[chosen_idx];
+        let win_plan = &hop_plans[outcome.hops[chosen_idx].source_index];
+        let total_op_us: f64 = outcome.hops.iter().map(|h| h.op_us).sum();
+        let hops_summary = outcome
+            .hops
+            .iter()
+            .zip(hop_meta.iter())
+            .map(|(h, (saved, _, _, _, _, label))| DirectPagingHopSummary {
+                hop: h.hop_one_based,
+                total_hops: h.total_hops,
+                session_id: h.session_id.clone(),
+                page: label.clone(),
+                z_score: h.z_score,
+                tier: h.tier.as_str(),
+                header: h.header.clone(),
+                is_swap: h.is_swap,
+                refused: h.refused,
+                op_us: h.op_us,
+                tokens_saved: *saved,
+            })
+            .collect();
+        let summary = DirectPagingSummary {
+            enabled: true,
+            abstained: outcome.abstained,
+            answered: outcome.answered,
+            max_hops: cfg.max_hops,
+            header_style: cfg.header_style.as_str(),
+            min_z: cfg.min_z,
+            winning_hop: outcome.winning_hop,
+            hops: hops_summary,
+        };
+        let mount = Mounts {
+            pages: if outcome.answered {
+                vec![win_label.clone()]
+            } else {
+                Vec::new()
+            },
+            ids: if outcome.answered {
+                vec![win_plan.page_id.clone()]
+            } else {
+                Vec::new()
+            },
+            saved: if outcome.answered { *win_saved } else { 0 },
+            us: total_op_us.round().max(0.0) as u128,
+            void: plan.void_score,
+            skipped: false,
+        };
         Ok((
             Answer {
-                text: final_text,
+                text: outcome.answer,
                 mount,
-                prompt: prompt_tokens,
-                tokens,
-                speed: tokens as f64 / elapsed.as_secs_f64().max(f64::EPSILON),
-                finish,
+                paging: Some(summary),
+                prompt: *win_prompt,
+                tokens: *win_tokens,
+                speed: *win_tokens as f64 / win_elapsed.as_secs_f64().max(f64::EPSILON),
+                finish: win_finish,
             },
-            gate_report,
+            plan.report,
         ))
     }
+}
+
+fn execute_direct_paging_hops<'a, F>(
+    hop_plans: &'a [DirectPagingHopPlan],
+    cfg: &DirectPagingConfig,
+    mut run_hop: F,
+) -> Result<(DirectPagingOutcome, &'a [DirectPagingHopPlan])>
+where
+    F: FnMut(&DirectPagingHopPlan, usize, bool, &str) -> Result<(String, f64)>,
+{
+    let candidates: Vec<DirectPagingCandidate> = hop_plans
+        .iter()
+        .map(|h| DirectPagingCandidate {
+            session_id: h.session_id.clone(),
+            excerpt: h.excerpt.clone(),
+            score: h.score,
+            z_score: Some(h.z_score),
+            date: h.date.clone(),
+        })
+        .collect();
+    let outcome = run_direct_paging(&candidates, None, cfg, |hop_idx, is_swap, framed, sel| {
+        run_hop(&hop_plans[sel.source_index], hop_idx, is_swap, framed)
+    })?;
+    Ok((outcome, hop_plans))
 }
 const PLAIN: &str = "<|im_start|>assistant\n";
 
@@ -885,5 +1155,101 @@ mod tests {
             ),
             "<|im_start|>assistant\n<think>\n\n</think>"
         );
+    }
+
+    #[test]
+    fn direct_paging_hops_helper_swaps_and_abstain() {
+        use super::{execute_direct_paging_hops, DirectPagingHopPlan, DirectPagingHopSummary, DirectPagingSummary};
+        use anamnesis_v2::{BirthRole, DirectPagingConfig, PackPointerId, PointerId, SourceRef, ViewportHeaderStyle};
+
+        let make_plan = |session: &str, rel: &str, excerpt: &str, z: f32| DirectPagingHopPlan {
+            id: PackPointerId {
+                pack_id: "pack1".into(),
+                pointer_id: PointerId([1; 16]),
+            },
+            session_id: session.into(),
+            page_id: format!("pack1_{session}"),
+            rel_path: rel.into(),
+            birth_role: BirthRole::External,
+            source: SourceRef::LocalFile {
+                whole_file: true,
+                root_id: "ws".into(),
+                rel_path: rel.into(),
+                byte_start: 0,
+                byte_end: excerpt.len() as u64,
+                expected_sha256: [0; 32],
+            },
+            excerpt: excerpt.into(),
+            score: z,
+            z_score: z,
+            date: Some("2026-04-12".into()),
+        };
+
+        let cfg = DirectPagingConfig::default();
+        let plans = vec![
+            make_plan("pack1:s1.txt", "s1.txt", "decoy", 2.6),
+            make_plan("pack1:s2.txt", "s2.txt", "real secret 991", 1.8),
+        ];
+        let mut seen = Vec::new();
+        let (outcome, _) = execute_direct_paging_hops(&plans, &cfg, |p, idx, is_swap, framed| {
+            seen.push((p.session_id.clone(), idx, is_swap, framed.to_string()));
+            if idx == 0 {
+                Ok(("UNKNOWN.".into(), 2.1))
+            } else {
+                Ok(("991".into(), 1.4))
+            }
+        })
+        .unwrap();
+        assert!(outcome.answered && !outcome.abstained);
+        assert_eq!(outcome.winning_hop, Some(1));
+        assert_eq!(seen.len(), 2);
+        assert!(!seen[0].2);
+        assert!(seen[1].2);
+        assert!(seen[0].3.starts_with("[excerpt 1/2 | 2026-04-12 | match: strong (+2.6σ)]\n"));
+        assert!(seen[1].3.starts_with("[excerpt 2/2 | 2026-04-12 | match: moderate (+1.8σ)]\n"));
+
+        // Silence guard abstains with 0 calls
+        let low = vec![make_plan("pack1:low.txt", "low.txt", "noise", 0.0)];
+        let mut calls = 0usize;
+        let (abs_out, _) = execute_direct_paging_hops(&low, &cfg, |_, _, _, _| {
+            calls += 1;
+            Ok(("nope".into(), 0.0))
+        })
+        .unwrap();
+        assert_eq!(calls, 0);
+        assert!(abs_out.abstained && !abs_out.answered);
+
+        // JSON summary serialization check
+        let summary = DirectPagingSummary {
+            enabled: true,
+            abstained: false,
+            answered: true,
+            max_hops: cfg.max_hops,
+            header_style: ViewportHeaderStyle::CalmCloseness.as_str(),
+            min_z: cfg.min_z,
+            winning_hop: outcome.winning_hop,
+            hops: outcome
+                .hops
+                .iter()
+                .map(|h| DirectPagingHopSummary {
+                    hop: h.hop_one_based,
+                    total_hops: h.total_hops,
+                    session_id: h.session_id.clone(),
+                    page: "pack1:s1.txt@SHARP".into(),
+                    z_score: h.z_score,
+                    tier: h.tier.as_str(),
+                    header: h.header.clone(),
+                    is_swap: h.is_swap,
+                    refused: h.refused,
+                    op_us: h.op_us,
+                    tokens_saved: 42,
+                })
+                .collect(),
+        };
+        let encoded = summary.to_json().to_json_string();
+        assert!(encoded.contains("\"enabled\":true"));
+        assert!(encoded.contains("\"winning_hop\":1"));
+        assert!(encoded.contains("\"hops_used\":2"));
+        assert!(encoded.contains("\"header_style\":\"calm_closeness\""));
     }
 }

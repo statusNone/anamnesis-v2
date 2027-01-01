@@ -67,6 +67,9 @@ anamnesis repl|serve [--model <path-or-name>] [options]
   --allow-remote-control  Enable serve controls on a non-loopback listener
   --loom              Enable stateless Loom mode (/v1/completions, gates, aliases)
   --no-loom           Disable Loom mode (overrides loom = true in config.toml)
+  --direct-paging     Enable 3-hop cross-session direct-answer Band-1 pagination
+  --no-direct-paging  Disable direct-answer pagination (overrides [pagination].enabled)
+  --max-hops <n>      Override [pagination].max_hops (1..=16, default 3)
   --help, --version
 CPU calibration profiles are cached. Set FOVEA_KV_PROFILE to select an explicit profile.";
 const COMMANDS: &str = "◈ anamnesis · commands
@@ -97,6 +100,8 @@ struct Options {
     bind: String,
     allow_remote: bool,
     loom: bool,
+    direct_paging: bool,
+    direct_paging_cfg: anamnesis_v2::DirectPagingConfig,
 }
 pub(crate) fn resolve_model_for_backend(
     config: &config::Config,
@@ -177,6 +182,8 @@ fn run() -> Result<()> {
     let mut paths = false;
     let mut model = None;
     let mut loom_override = None;
+    let mut direct_paging_override = None;
+    let mut max_hops_override = None;
     let mut backend_lib_override = None;
     let mut backend_symbol_override = None;
     let mut loops_override = None;
@@ -201,6 +208,8 @@ fn run() -> Result<()> {
         allow_remote: false,
         bind: "127.0.0.1:8080".into(),
         loom: false,
+        direct_paging: false,
+        direct_paging_cfg: anamnesis_v2::DirectPagingConfig::default(),
     };
     while let Some(arg) = args.next() {
         let mut value = || {
@@ -229,6 +238,9 @@ fn run() -> Result<()> {
             "--allow-remote-control" if cmd == "serve" => o.allow_remote = true,
             "--loom" if cmd == "serve" => loom_override = Some(true),
             "--no-loom" if cmd == "serve" => loom_override = Some(false),
+            "--direct-paging" => direct_paging_override = Some(true),
+            "--no-direct-paging" => direct_paging_override = Some(false),
+            "--max-hops" => max_hops_override = Some(value()?.parse::<usize>()?),
             "--bind" if cmd == "serve" => o.bind = value()?,
             "--python" => o.python = true,
             "--nope" => o.nope = true,
@@ -272,6 +284,12 @@ fn run() -> Result<()> {
     o.model = resolve_model_for_backend(&config, model.as_deref(), o.backend_lib.is_some())?;
     o.profiles_dir = config.profiles_dir.clone();
     o.loom = cmd == "serve" && loom_override.unwrap_or(config.loom);
+    o.direct_paging = direct_paging_override.unwrap_or(config.pagination_enabled);
+    o.direct_paging_cfg = config.pagination;
+    if let Some(hops) = max_hops_override {
+        o.direct_paging_cfg.max_hops = hops;
+    }
+    o.direct_paging_cfg.validate()?;
     if o.index.is_empty() {
         o.index = config.default_index_dirs.clone();
     }
@@ -433,7 +451,21 @@ fn repl(e: &mut Engine, config: &mut config::Config) -> Result<()> {
                     };
                     println!();
                     history.push(("assistant".into(), scratch::strip_think(&a.text)));
-                    let focus = if a.mount.skipped {
+                    let focus = if let Some(p) = &a.paging {
+                        if p.abstained {
+                            format!("○ abstained ({} hop{})", p.hops.len(), if p.hops.len() == 1 { "" } else { "s" })
+                        } else {
+                            a.mount
+                                .pages
+                                .iter()
+                                .map(|page| {
+                                    let (doc, mode) = page.rsplit_once('@').unwrap_or((page, "SHARP"));
+                                    format!("● {mode} {}", ui::safe(doc))
+                                })
+                                .collect::<Vec<_>>()
+                                .join("  ")
+                        }
+                    } else if a.mount.skipped {
                         "○ closed-book".to_owned()
                     } else {
                         a.mount
@@ -450,8 +482,13 @@ fn repl(e: &mut Engine, config: &mut config::Config) -> Result<()> {
                             .collect::<Vec<_>>()
                             .join("  ")
                     };
+                    let hop_note = a
+                        .paging
+                        .as_ref()
+                        .map(|p| format!("  ·  hops {}/{}", p.hops.len(), p.max_hops))
+                        .unwrap_or_default();
                     let bar = format!(
-                        "[band1] {focus}  ·  {} µs  ·  void {:.3}  ·  {:.1} tok/s  ·  saved={}t",
+                        "[band1] {focus}{hop_note}  ·  {} µs  ·  void {:.3}  ·  {:.1} tok/s  ·  saved={}t",
                         a.mount.us, a.mount.void, a.speed, a.mount.saved
                     );
                     if stderr_color {

@@ -171,3 +171,37 @@ fn terminal_colors_respect_flag_and_environment() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn pagination_toml_and_cli_flags_validate() -> Result<()> {
+    let s = Sandbox::new()?;
+    fs::write(s.0.join("model.gguf"), "invalid GGUF")?;
+    for (body, needle) in [
+        ("[pagination]\nmax_hops = 0\n", "max_hops"),
+        ("[pagination]\nheader_style = \"ALLCAPS\"\n", "header_style"),
+        ("[pagination]\nmin_z = nan\n", "finite float"),
+    ] {
+        s.config(body)?;
+        let out = s.run(&["models", "--config", "test.toml"])?;
+        assert!(!out.status.success(), "expected failure for {body}");
+        assert!(output(&out).contains(needle), "{}", output(&out));
+    }
+    s.config("model_dirs=['.']\ndefault_model='model'\n[pagination]\nenabled = true\nmax_hops = 3\nheader_style = \"calm_closeness\"\nmin_z = 0.0\n")?;
+    let bad_flag = s.run(&["repl", "--config", "test.toml", "--max-hops", "0"])?;
+    assert!(!bad_flag.status.success() && output(&bad_flag).contains("max_hops"));
+    let ok_flags = s.run(&[
+        "serve",
+        "--config",
+        "test.toml",
+        "--direct-paging",
+        "--max-hops",
+        "2",
+    ])?;
+    // Fails only at GGUF parsing, confirming CLI flag + TOML validation succeeded.
+    assert!(
+        output(&ok_flags).contains("unsupported GGUF header"),
+        "{}",
+        output(&ok_flags)
+    );
+    Ok(())
+}

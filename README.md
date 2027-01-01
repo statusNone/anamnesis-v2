@@ -46,6 +46,20 @@ Setup saves your choices in `~/.config/anamnesis/config.toml` by default. Use `a
 
 Start with `anamnesis repl --python` to enable the offline Python scratchpad. Execution requires the bubblewrap (`bwrap`) sandbox and fails closed if it cannot start.
 
+### Opt-in 3-hop direct-answer Band-1 pagination
+
+To enable Item `#368`/`#369`'s cross-session (`S1 -> S2 -> S3`) direct-answer Band-1 pagination in `repl` or `serve`, add `[pagination]` to `config.toml` (defaults to `enabled = false` for backwards compatibility) or pass `--direct-paging` (override with `--no-direct-paging` or `--max-hops <n>`):
+
+```toml
+[pagination]
+enabled = true
+max_hops = 3
+header_style = "calm_closeness" # or "plain"
+min_z = 0.0
+```
+
+Each turn deduplicates ranked candidates by session/document ID (keeping each session's top Chunkless Dynamic Viewport), computes corpus-relative `z-scores` against the active (gate-filtered) bank, skips any candidate with `!z.is_finite() || z <= min_z` (abstaining cleanly with `0` mounts when none pass), mounts Hop `1` fresh and Hops `2..max_hops` as clean Band-1 swaps, and stops on the first non-refusal answer (swapping only on strict `"unknown"` / `"not present"` refusals). Calm lowercase closeness headers frame each viewport as `[excerpt {k}/{total} | {date} | match: strong|moderate|tentative (...)]` (omitting ` | {date}` when absent).
+
 ## Server and control client
 
 Run `anamnesis serve` and point an OpenAI-compatible chat client at `http://127.0.0.1:8080/v1`. Use `GET /health` for readiness and `GET /v1/models` for the loaded model. `POST /v1/chat/completions` returns JSON or streams SSE with `"stream": true`. With caller-supplied tools, recognized `<tool_call>` output is returned as OpenAI-style `tool_calls` for the client to execute.

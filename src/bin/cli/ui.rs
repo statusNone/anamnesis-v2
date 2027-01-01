@@ -92,6 +92,20 @@ pub fn display(cmd: &str, v: &J, color: bool) {
                         counted(&f("gates_count"), "gate")
                     ),
                 ),
+                (
+                    "paging",
+                    v.get("pagination")
+                        .map(|p| {
+                            format!(
+                                "{} · max_hops={} · {} · min_z={}",
+                                field(p, "enabled"),
+                                field(p, "max_hops"),
+                                field(p, "header_style"),
+                                field(p, "min_z"),
+                            )
+                        })
+                        .unwrap_or_else(|| "off".into()),
+                ),
                 ("tap", format!("{} · {}", f("tap_enabled"), f("tap_socket"))),
                 ("system", f("system_prompt")),
             ]);

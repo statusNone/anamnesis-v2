@@ -101,6 +101,46 @@ pub struct GatedMounts {
     pub report: GateReport,
 }
 
+#[derive(Debug, Clone)]
+pub struct DirectPagingHopPlan {
+    pub id: PackPointerId,
+    pub session_id: String,
+    pub page_id: String,
+    pub rel_path: String,
+    pub birth_role: BirthRole,
+    pub source: SourceRef,
+    pub excerpt: String,
+    pub score: f32,
+    pub z_score: f32,
+    pub date: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DirectPagingPlan {
+    pub hops: Vec<DirectPagingHopPlan>,
+    pub void_score: f32,
+    pub report: Option<GateReport>,
+}
+
+fn session_id_for_record(id: &PackPointerId, rec: &PointerRecord) -> String {
+    match &rec.source {
+        SourceRef::LocalFile { rel_path, .. } | SourceRef::GitBlob { rel_path, .. } => {
+            format!("{}:{rel_path}", id.pack_id)
+        }
+        SourceRef::StateDbTurn { db_rel_path, .. } => {
+            format!("{}:{db_rel_path}", id.pack_id)
+        }
+        SourceRef::EphemeralArtifact {
+            origin_uri,
+            rel_path,
+            ..
+        } => match origin_uri.as_deref().filter(|s| !s.is_empty()) {
+            Some(uri) => format!("{}:{uri}", id.pack_id),
+            None => format!("{}:{rel_path}", id.pack_id),
+        },
+    }
+}
+
 fn signature(kv: &mut FoveaKv, text: &str) -> Result<Option<Vec<f32>>> {
     require_wsig(kv)?;
     let ids = kv.tokenize(text, false)?;
@@ -733,6 +773,140 @@ impl Library {
             mount: metrics,
             report,
         })
+    }
+
+    /// Plans up to `cfg.max_hops` deduplicated cross-session (`S1 -> S2 -> S3`) Band-1 viewports
+    /// scored against the full (gate-filtered) corpus bank.
+    ///
+    /// Returns `Ok(None)` when explicit manual state owns the turn (pinned page in ungated mode,
+    /// or non-`Auto` / explicit manual mounts in Loom gate mode).
+    pub fn plan_direct_paging(
+        &self,
+        kv: &mut FoveaKv,
+        q: &str,
+        cfg: &DirectPagingConfig,
+        gate: Option<&MemoryGate>,
+    ) -> Result<Option<DirectPagingPlan>> {
+        if gate.is_none() && self.pin.is_some() {
+            return Ok(None);
+        }
+        let (filtered_owned, report, total) = if let Some(g) = gate {
+            if g.recall != RecallMode::Auto || !g.mounts.is_empty() {
+                return Ok(None);
+            }
+            let entries = self.entries();
+            let pack_names = self.pack_names();
+            let mut available_pages = Vec::new();
+            let mut permitted_ids = BTreeSet::new();
+            let mut blocked_count = 0usize;
+            for e in &entries {
+                if g.permits_in(e, &pack_names) {
+                    if let Some(pack) = self.catalog.pack(&e.pack_id) {
+                        if let Some(rec) = pack
+                            .index()
+                            .records()
+                            .iter()
+                            .find(|r| r.pointer_id.to_hex() == e.pointer_hex)
+                        {
+                            permitted_ids.insert(PackPointerId {
+                                pack_id: e.pack_id.clone(),
+                                pointer_id: rec.pointer_id,
+                            });
+                        }
+                    }
+                    available_pages.push(e.canonical_label.clone());
+                } else {
+                    blocked_count += 1;
+                }
+            }
+            self.validate_gate(kv.backend_caps(), g)?;
+            let rep = GateReport {
+                recall: g.recall,
+                available_count: available_pages.len(),
+                available_pages,
+                blocked_count,
+                valid_mounts: Vec::new(),
+                blocked_mounts: Vec::new(),
+            };
+            let filtered = if blocked_count == 0 {
+                None
+            } else {
+                Some(self.build_filtered_catalog(&permitted_ids)?)
+            };
+            (filtered, Some(rep), permitted_ids.len())
+        } else {
+            let count: usize = self.catalog.mounted_packs().map(|p| p.index().len()).sum();
+            (None, None, count)
+        };
+        let active_catalog = filtered_owned.as_ref().unwrap_or(&self.catalog);
+        if total == 0 || q.trim().is_empty() {
+            return Ok(Some(DirectPagingPlan {
+                hops: Vec::new(),
+                void_score: 0.0,
+                report,
+            }));
+        }
+        let Some(v) = signature(kv, q)? else {
+            return Ok(Some(DirectPagingPlan {
+                hops: Vec::new(),
+                void_score: 0.0,
+                report,
+            }));
+        };
+        let bank_limit = total.min(65536);
+        let hits = active_catalog.search_packs_with_mode(
+            q,
+            None,
+            Some(&v),
+            None,
+            RetrievalMode::DenseOnly,
+            bank_limit,
+        )?;
+        let (_, signal) = active_catalog.search_packs_with_void(q, Some(&v), None, None, 1)?;
+        let bank_scores: Vec<f32> = hits.iter().map(|h| h.dense_score).collect();
+        let mut raw_candidates = Vec::with_capacity(hits.len());
+        let mut hit_records = Vec::with_capacity(hits.len());
+        for hit in &hits {
+            let Some(rec) = active_catalog
+                .pack(&hit.id.pack_id)
+                .and_then(|p| p.index().get(&hit.id.pointer_id))
+            else {
+                continue;
+            };
+            let session_id = session_id_for_record(&hit.id, rec);
+            raw_candidates.push(DirectPagingCandidate {
+                session_id,
+                excerpt: String::new(),
+                score: hit.dense_score,
+                z_score: None,
+                date: None,
+            });
+            hit_records.push((&hit.id, rec));
+        }
+        let selected = select_direct_candidates(&raw_candidates, Some(&bank_scores), cfg);
+        let mut hops = Vec::with_capacity(selected.len());
+        for sel in selected {
+            let (id, rec) = hit_records[sel.source_index];
+            let vp = active_catalog.materialize_viewport(id, q, None, ViewportConfig::default())?;
+            let page_id = format!("{}_{}", id.pack_id, id.pointer_id.to_hex());
+            hops.push(DirectPagingHopPlan {
+                id: id.clone(),
+                session_id: sel.session_id,
+                page_id,
+                rel_path: vp.state.rel_path,
+                birth_role: rec.birth_role,
+                source: rec.source.clone(),
+                excerpt: vp.center_text,
+                score: sel.score,
+                z_score: sel.z_score,
+                date: sel.date,
+            });
+        }
+        Ok(Some(DirectPagingPlan {
+            hops,
+            void_score: signal.void_score,
+            report,
+        }))
     }
 }
 

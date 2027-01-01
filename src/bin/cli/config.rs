@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 use super::{backend_lib, loom, toml, Result};
+use anamnesis_v2::{DirectPagingConfig, ViewportHeaderStyle};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env,
@@ -19,6 +20,9 @@ pub struct Config {
     pub backend_lib: Option<String>,
     pub backend_symbol: Option<String>,
     pub backend_loops: Option<u32>,
+    pub pagination_enabled: bool,
+    pub pagination_explicit: bool,
+    pub pagination: DirectPagingConfig,
     pub gates: BTreeMap<String, toml::GateSettings>,
 }
 
@@ -131,6 +135,42 @@ impl Config {
                     .map_err(|e| format!("{}: {e}", path.display()))
             })
             .transpose()?;
+        let (pagination_enabled, pagination_explicit, pagination) = match settings.pagination {
+            None => (false, false, DirectPagingConfig::default()),
+            Some(pag) => {
+                let mut cfg = DirectPagingConfig::default();
+                if let Some(hops) = pag.max_hops {
+                    cfg.max_hops = usize::try_from(hops).map_err(|_| {
+                        format!(
+                            "{}: [pagination]: max_hops out of range",
+                            path.display()
+                        )
+                    })?;
+                }
+                if let Some(style) = pag.header_style.as_deref() {
+                    cfg.header_style = ViewportHeaderStyle::parse_str(style).ok_or_else(|| {
+                        format!(
+                            "{}: [pagination]: invalid header_style {style:?} (expected \"calm_closeness\" or \"plain\")",
+                            path.display()
+                        )
+                    })?;
+                }
+                if let Some(min_z) = pag.min_z {
+                    let min_z_f32 = min_z as f32;
+                    if !min_z.is_finite() || !min_z_f32.is_finite() {
+                        return Err(format!(
+                            "{}: [pagination]: min_z must be a finite float, got {min_z}",
+                            path.display()
+                        )
+                        .into());
+                    }
+                    cfg.min_z = min_z_f32;
+                }
+                cfg.validate()
+                    .map_err(|e| format!("{}: [pagination]: {e}", path.display()))?;
+                (pag.enabled.unwrap_or(false), true, cfg)
+            }
+        };
         for (name, gate) in &settings.gates {
             loom::validate_gate_name(name)
                 .and_then(|()| loom::MemoryGate::from_settings(gate).map(|_| ()).map_err(|e| e.to_string()))
@@ -146,6 +186,9 @@ impl Config {
             backend_lib: settings.backend_lib,
             backend_symbol: settings.backend_symbol,
             backend_loops,
+            pagination_enabled,
+            pagination_explicit,
+            pagination,
             gates: settings.gates,
         })
     }
@@ -462,6 +505,47 @@ mod tests {
                 "  longer-than-twelve   20.00 GiB\n",
             )
         );
+        Ok(())
+    }
+
+    #[test]
+    fn pagination_config_defaults_and_validation() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("anamnesis-cfg-pag-{}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        let file = dir.join("config.toml");
+        let write_and_load = |body: &str| -> Result<Config> {
+            fs::write(&file, body)?;
+            Config::load(Some(file.to_str().ok_or("utf8")?))
+        };
+
+        let def = write_and_load("model_dirs = []\n")?;
+        assert!(!def.pagination_enabled);
+        assert!(!def.pagination_explicit);
+        assert_eq!(def.pagination.max_hops, 3);
+        assert_eq!(
+            def.pagination.header_style,
+            ViewportHeaderStyle::CalmCloseness
+        );
+        assert_eq!(def.pagination.min_z, 0.0);
+
+        let valid = write_and_load(
+            "[pagination]\nenabled = true\nmax_hops = 2\nheader_style = \"plain\"\nmin_z = 0.5\n",
+        )?;
+        assert!(valid.pagination_enabled);
+        assert!(valid.pagination_explicit);
+        assert_eq!(valid.pagination.max_hops, 2);
+        assert_eq!(valid.pagination.header_style, ViewportHeaderStyle::Plain);
+        assert_eq!(valid.pagination.min_z, 0.5);
+
+        for bad in [
+            "[pagination]\nmax_hops = 0\n",
+            "[pagination]\nmax_hops = 17\n",
+            "[pagination]\nheader_style = \"loud_caps\"\n",
+            "[pagination]\nmin_z = 1e300\n",
+        ] {
+            assert!(write_and_load(bad).is_err(), "expected error for:\n{bad}");
+        }
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }

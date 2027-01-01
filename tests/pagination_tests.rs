@@ -755,3 +755,527 @@ fn decomposed_ranking_interleaves_canonical_pointers_and_preserves_single_scores
         }
     ));
 }
+
+// ============================================================================
+// Item #369: 3-Hop Cross-Session Direct-Answer Band-1 Pagination Tests
+// ============================================================================
+
+mod direct_paging_tests {
+    use anamnesis_v2::{
+        compute_z_scores, format_framed_viewport, format_viewport_header, fovea_kv::*,
+        is_refusal_answer, run_direct_paging, select_direct_candidates, sha256_bytes,
+        BackendCapabilities, ClosenessTier, DirectPagingCandidate, DirectPagingConfig,
+        FoveaBackend, ViewportHeaderStyle, DEFAULT_DIRECT_MAX_HOPS, DEFAULT_DIRECT_MIN_Z,
+        HARD_MAX_PAGINATE_HOPS,
+    };
+    use std::collections::HashMap;
+
+    fn cand(session_id: &str, excerpt: &str, score: f32, z_score: Option<f32>, date: Option<&str>) -> DirectPagingCandidate {
+        DirectPagingCandidate {
+            session_id: session_id.to_string(),
+            excerpt: excerpt.to_string(),
+            score,
+            z_score,
+            date: date.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn compute_z_scores_handles_edge_cases() {
+        assert!(compute_z_scores(&[]).is_empty());
+        assert_eq!(compute_z_scores(&[42.0]), vec![0.0]);
+        assert_eq!(compute_z_scores(&[0.5, 0.5, 0.5]), vec![0.0, 0.0, 0.0]);
+        // Identical non-binary float values must not suffer ULP noise into bogus z-scores.
+        assert_eq!(compute_z_scores(&[0.1; 10]), vec![0.0; 10]);
+        assert_eq!(
+            compute_z_scores(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY]),
+            vec![0.0, 0.0, 0.0]
+        );
+        // Normal distribution: [0.0, 2.0, 4.0] -> mean 2.0, pop std sqrt(8/3)
+        let z = compute_z_scores(&[0.0, 2.0, 4.0]);
+        assert_eq!(z.len(), 3);
+        let expected_std = (8.0_f64 / 3.0).sqrt();
+        assert!((z[0] - ((-2.0 / expected_std) as f32)).abs() < 1e-5);
+        assert!(z[1].abs() < 1e-5);
+        assert!((z[2] - ((2.0 / expected_std) as f32)).abs() < 1e-5);
+        // Non-finite entries are ignored for stats and mapped to 0.0.
+        let mixed = compute_z_scores(&[0.0, f32::NAN, 2.0, f32::INFINITY, 4.0, f32::NEG_INFINITY]);
+        assert!((mixed[0] - z[0]).abs() < 1e-5);
+        assert_eq!(mixed[1], 0.0);
+        assert!(mixed[2].abs() < 1e-5);
+        assert_eq!(mixed[3], 0.0);
+        assert!((mixed[4] - z[2]).abs() < 1e-5);
+        assert_eq!(mixed[5], 0.0);
+    }
+
+    #[test]
+    fn closeness_tier_boundaries() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0, 0.0] {
+            assert_eq!(ClosenessTier::from_z(bad, 0.0), None, "z={bad}");
+        }
+        assert_eq!(ClosenessTier::from_z(0.01, 0.0), Some(ClosenessTier::Tentative));
+        assert_eq!(ClosenessTier::from_z(1.49, 0.0), Some(ClosenessTier::Tentative));
+        assert_eq!(ClosenessTier::from_z(1.5, 0.0), Some(ClosenessTier::Moderate));
+        assert_eq!(ClosenessTier::from_z(2.49, 0.0), Some(ClosenessTier::Moderate));
+        assert_eq!(ClosenessTier::from_z(2.5, 0.0), Some(ClosenessTier::Strong));
+        assert_eq!(ClosenessTier::from_z(4.2, 0.0), Some(ClosenessTier::Strong));
+        // Custom min_z & non-finite min_z
+        assert_eq!(ClosenessTier::from_z(1.7, 1.8), None);
+        assert_eq!(ClosenessTier::from_z(1.9, 1.8), Some(ClosenessTier::Moderate));
+        assert_eq!(ClosenessTier::from_z(3.0, 2.5), Some(ClosenessTier::Strong));
+        assert_eq!(ClosenessTier::from_z(3.0, f32::NAN), None);
+        assert_eq!(ClosenessTier::from_z(3.0, f32::INFINITY), None);
+    }
+
+    #[test]
+    fn header_formatting_calm_and_plain_zero_all_caps() {
+        let strong = format_viewport_header(
+            1,
+            3,
+            Some("2026-04-12"),
+            2.84,
+            ClosenessTier::Strong,
+            ViewportHeaderStyle::CalmCloseness,
+        );
+        assert_eq!(strong, "[excerpt 1/3 | 2026-04-12 | match: strong (+2.8σ)]");
+        let moderate = format_viewport_header(
+            2,
+            3,
+            Some("2026-04-11"),
+            1.75,
+            ClosenessTier::Moderate,
+            ViewportHeaderStyle::CalmCloseness,
+        );
+        assert_eq!(moderate, "[excerpt 2/3 | 2026-04-11 | match: moderate (+1.8σ)]");
+        let tentative = format_viewport_header(
+            3,
+            3,
+            None,
+            0.42,
+            ClosenessTier::Tentative,
+            ViewportHeaderStyle::CalmCloseness,
+        );
+        assert_eq!(
+            tentative,
+            "[excerpt 3/3 | match: tentative (closest found, +0.4σ)]"
+        );
+        let tentative_empty_date = format_viewport_header(
+            1,
+            1,
+            Some("   "),
+            0.9,
+            ClosenessTier::Tentative,
+            ViewportHeaderStyle::CalmCloseness,
+        );
+        assert_eq!(
+            tentative_empty_date,
+            "[excerpt 1/1 | match: tentative (closest found, +0.9σ)]"
+        );
+        // Zero uppercase ASCII anywhere in calm closeness headers.
+        for h in [&strong, &moderate, &tentative, &tentative_empty_date] {
+            assert!(!h.chars().any(|c| c.is_ascii_uppercase()), "uppercase in {h:?}");
+        }
+        // Negative z and -0.0 formatting
+        let neg = format_viewport_header(
+            1,
+            2,
+            None,
+            -0.24,
+            ClosenessTier::Tentative,
+            ViewportHeaderStyle::CalmCloseness,
+        );
+        assert_eq!(neg, "[excerpt 1/2 | match: tentative (closest found, -0.2σ)]");
+        let neg_zero = format_viewport_header(
+            1,
+            2,
+            None,
+            -0.0,
+            ClosenessTier::Tentative,
+            ViewportHeaderStyle::CalmCloseness,
+        );
+        assert!(neg_zero.contains("+0.0σ") && !neg_zero.contains("+-"));
+        // Header sanitization removes injection chars
+        let dirty = format_viewport_header(
+            1,
+            2,
+            Some("2026-04-12] | [FAKE\n"),
+            2.6,
+            ClosenessTier::Strong,
+            ViewportHeaderStyle::CalmCloseness,
+        );
+        assert!(!dirty.contains('\n') && dirty.matches('[').count() == 1 && dirty.matches(']').count() == 1);
+        // Plain style
+        assert_eq!(
+            format_viewport_header(1, 3, Some("2026-04-12"), 2.8, ClosenessTier::Strong, ViewportHeaderStyle::Plain),
+            "[excerpt 1/3 | 2026-04-12]"
+        );
+        assert_eq!(
+            format_viewport_header(1, 3, None, 2.8, ClosenessTier::Strong, ViewportHeaderStyle::Plain),
+            "[excerpt 1/3]"
+        );
+        // Framed payload
+        let framed = format_framed_viewport(
+            1,
+            2,
+            Some("2026-04-12"),
+            2.6,
+            ClosenessTier::Strong,
+            ViewportHeaderStyle::CalmCloseness,
+            "Port is 8080.\n\n",
+        );
+        assert_eq!(
+            framed,
+            "[excerpt 1/2 | 2026-04-12 | match: strong (+2.6σ)]\nPort is 8080."
+        );
+    }
+
+    #[test]
+    fn direct_paging_config_validation() {
+        let def = DirectPagingConfig::default();
+        assert_eq!(def.max_hops, DEFAULT_DIRECT_MAX_HOPS);
+        assert_eq!(def.min_z, DEFAULT_DIRECT_MIN_Z);
+        assert_eq!(def.header_style, ViewportHeaderStyle::CalmCloseness);
+        assert!(def.dedupe_by_session);
+        assert!(def.validate().is_ok());
+
+        for bad in [
+            DirectPagingConfig { max_hops: 0, ..def },
+            DirectPagingConfig { max_hops: HARD_MAX_PAGINATE_HOPS + 1, ..def },
+            DirectPagingConfig { min_z: f32::NAN, ..def },
+            DirectPagingConfig { min_z: f32::INFINITY, ..def },
+            DirectPagingConfig { min_z: f32::NEG_INFINITY, ..def },
+        ] {
+            assert!(bad.validate().is_err(), "expected error for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn select_candidates_dedupes_sessions_silences_noise_and_breaks_ties() {
+        let cfg = DirectPagingConfig::default();
+        let candidates = vec![
+            cand("s1", "s1 secondary", 0.50, None, None),
+            cand("s1", "s1 primary", 0.90, None, Some("2026-01-01")),
+            cand("s2", "s2 primary", 0.70, None, Some("2026-01-02")),
+            cand("s3", "s3 primary", 0.60, None, None),
+            cand("s4", "s4 fourth", 0.55, None, None),
+            cand("s_noise", "noise", 0.05, None, None),
+        ];
+        let bank = [0.05_f32, 0.10, 0.12, 0.15, 0.20, 0.50, 0.55, 0.60, 0.70, 0.90];
+        let selected = select_direct_candidates(&candidates, Some(&bank), &cfg);
+        assert_eq!(selected.len(), 3);
+        assert_eq!(selected[0].session_id, "s1");
+        assert_eq!(selected[0].excerpt, "s1 primary");
+        assert_eq!(selected[1].session_id, "s2");
+        assert_eq!(selected[2].session_id, "s3");
+        assert!(selected.iter().all(|c| c.z_score > 0.0));
+
+        // Disabling dedupe keeps s1 secondary when ranked higher than s3/s4.
+        let no_dedupe = DirectPagingConfig {
+            dedupe_by_session: false,
+            max_hops: 4,
+            ..cfg
+        };
+        let sel_nd = select_direct_candidates(&candidates, Some(&bank), &no_dedupe);
+        assert_eq!(sel_nd.len(), 4);
+        assert_eq!(
+            sel_nd.iter().map(|c| c.excerpt.as_str()).collect::<Vec<_>>(),
+            ["s1 primary", "s2 primary", "s3 primary", "s4 fourth"]
+        );
+
+        // Tie-break deterministically by (session_id, source_index)
+        let tied = vec![
+            cand("s_b", "b", 0.8, Some(1.6), None),
+            cand("s_a", "a", 0.8, Some(1.6), None),
+            cand("s_nan", "nan", 0.99, Some(f32::NAN), None),
+        ];
+        let sel_tied = select_direct_candidates(&tied, None, &cfg);
+        assert_eq!(
+            sel_tied.iter().map(|c| c.session_id.as_str()).collect::<Vec<_>>(),
+            ["s_a", "s_b"]
+        );
+
+        // Self-computed bank (bank_scores = None) on constant scores silences everything
+        let constant = vec![cand("s1", "a", 0.5, None, None), cand("s2", "b", 0.5, None, None)];
+        assert!(select_direct_candidates(&constant, None, &cfg).is_empty());
+
+        // Invalid config fails closed with empty selection
+        assert!(select_direct_candidates(&tied, None, &DirectPagingConfig { max_hops: 0, ..cfg }).is_empty());
+        assert!(select_direct_candidates(&tied, None, &DirectPagingConfig { min_z: f32::NAN, ..cfg }).is_empty());
+    }
+
+    #[test]
+    fn is_refusal_answer_strict_pos_and_neg() {
+        for pos in [
+            "UNKNOWN",
+            "unknown",
+            "Unknown.",
+            "unknown!",
+            "  UNKNOWN.!\t\n",
+            "NOT PRESENT",
+            "not   present",
+            "  Not\tPresent . ! ",
+            "<think>checking...</think>\nUNKNOWN.",
+            "<think>nothing here</think> not present!",
+        ] {
+            assert!(is_refusal_answer(pos), "expected refusal for {pos:?}");
+        }
+        for neg in [
+            "",
+            "   ",
+            "The unknown port is 8080",
+            "The value is not present in the excerpt.",
+            "unknown port",
+            "not present: see appendix",
+            "answer is unknown",
+            "<think>UNKNOWN",
+            "FALCON-7219",
+            "42",
+        ] {
+            assert!(!is_refusal_answer(neg), "expected non-refusal for {neg:?}");
+        }
+    }
+
+    #[test]
+    fn run_direct_paging_all_scenarios() {
+        let cfg = DirectPagingConfig::default();
+        let candidates = vec![
+            cand("s1", "fact A", 0.9, Some(2.7), Some("2026-04-01")),
+            cand("s2", "fact B", 0.8, Some(1.8), Some("2026-04-02")),
+            cand("s3", "fact C", 0.7, Some(0.6), None),
+        ];
+
+        // 1. Hop 1 hit stops early (0 swaps)
+        let mut seen = Vec::new();
+        let out = run_direct_paging(&candidates, None, &cfg, |hop, is_swap, framed, c| {
+            seen.push((hop, is_swap, c.session_id.clone(), framed.to_string()));
+            Ok::<_, &str>(("ANSWER-1".into(), 1.2))
+        })
+        .unwrap();
+        assert!(out.answered && !out.abstained);
+        assert_eq!(out.winning_hop, Some(0));
+        assert_eq!(out.answer, "ANSWER-1");
+        assert_eq!(seen.len(), 1);
+        assert!(!seen[0].1);
+        assert!(seen[0].3.starts_with("[excerpt 1/3 | 2026-04-01 | match: strong (+2.7σ)]\nfact A"));
+
+        // 2. Hop 1 refusal -> Hop 2 swap hit (1 swap)
+        let mut swaps = Vec::new();
+        let out = run_direct_paging(&candidates, None, &cfg, |hop, is_swap, _, _| {
+            swaps.push((hop, is_swap));
+            let ans = if hop == 0 { "UNKNOWN." } else { "ANSWER-2" };
+            Ok::<_, &str>((ans.into(), 1.4))
+        })
+        .unwrap();
+        assert!(out.answered && !out.abstained);
+        assert_eq!(out.winning_hop, Some(1));
+        assert_eq!(out.answer, "ANSWER-2");
+        assert_eq!(swaps, vec![(0, false), (1, true)]);
+        assert!(out.hops[0].refused);
+        assert!(!out.hops[1].refused);
+
+        // 3. Hop 1+2 refusal -> Hop 3 swap hit (2 swaps)
+        let out = run_direct_paging(&candidates, None, &cfg, |hop, is_swap, _, _| {
+            assert_eq!(is_swap, hop > 0);
+            let ans = match hop {
+                0 => "UNKNOWN",
+                1 => "not present!",
+                _ => "The unknown port is 8080",
+            };
+            Ok::<_, &str>((ans.into(), 1.5))
+        })
+        .unwrap();
+        assert!(out.answered && !out.abstained);
+        assert_eq!(out.winning_hop, Some(2));
+        assert_eq!(out.answer, "The unknown port is 8080");
+        assert_eq!(out.hops.len(), 3);
+
+        // 4. All hops refuse
+        let out = run_direct_paging(&candidates, None, &cfg, |_, _, _, _| {
+            Ok::<_, &str>(("NOT PRESENT.".into(), 1.1))
+        })
+        .unwrap();
+        assert!(!out.answered && out.abstained);
+        assert_eq!(out.winning_hop, None);
+        assert_eq!(out.answer, "NOT PRESENT.");
+        assert_eq!(out.hops.len(), 3);
+
+        // 5. Zero eligible candidates (z <= 0) abstains with 0 backend calls
+        let noisy = vec![cand("s1", "noise", 0.1, Some(-0.4), None), cand("s2", "noise2", 0.1, Some(0.0), None)];
+        let mut calls = 0usize;
+        let out = run_direct_paging(&noisy, None, &cfg, |_, _, _, _| {
+            calls += 1;
+            Ok::<_, &str>(("WRONG".into(), 0.0))
+        })
+        .unwrap();
+        assert_eq!(calls, 0);
+        assert!(!out.answered && out.abstained);
+        assert_eq!(out.winning_hop, None);
+        assert!(out.hops.is_empty());
+        assert!(out.answer.is_empty());
+
+        // 6. Backend error propagates fail-closed immediately
+        let mut err_calls = 0usize;
+        let err = run_direct_paging(&candidates, None, &cfg, |hop, _, _, _| {
+            err_calls += 1;
+            if hop == 1 {
+                return Err("backend OOM");
+            }
+            Ok(("UNKNOWN".into(), 1.0))
+        });
+        assert_eq!(err, Err("backend OOM"));
+        assert_eq!(err_calls, 2);
+    }
+
+    type ResultModel<T> = std::result::Result<T, FoveaKvError>;
+
+    #[derive(Default)]
+    struct Band1SwapMock {
+        pages: HashMap<String, (PageMeta, String)>,
+        clears: usize,
+        encoded_history: Vec<(String, String)>,
+    }
+
+    impl FoveaBackend for Band1SwapMock {
+        fn capabilities(&self) -> BackendCapabilities {
+            BackendCapabilities {
+                page_table: true,
+                wsig_tap: true,
+                ..Default::default()
+            }
+        }
+        fn configure_layers(&mut self, _: i32, _: i32) -> ResultModel<()> { Ok(()) }
+        fn model_info(&self) -> ResultModel<ModelInfo> { Ok(ModelInfo::default()) }
+        fn arch_info(&self) -> ResultModel<ArchInfo> {
+            Ok(ArchInfo {
+                arch_kind: 0,
+                n_layer: 4,
+                n_global_attn_layers: 4,
+                is_hybrid: false,
+                is_nope: false,
+                rope_bokeh_supported: true,
+                kv_bytes_per_token: 16,
+                global_attn_mask: [0; 64],
+            })
+        }
+        fn tokenize(&self, text: &str, _: bool) -> ResultModel<Vec<i32>> {
+            Ok(text.bytes().map(i32::from).collect())
+        }
+        fn pool_encode_page(&mut self, id: &str, text: &str) -> ResultModel<PageMeta> {
+            let meta = PageMeta {
+                n_tokens: text.len() as u32,
+                seq_id: 1,
+                mode: PageMode::Inactive,
+                rope_delta: 0,
+                pos_min: -1,
+                pos_max: -1,
+                wsig_dim: 0,
+                content_sha256: anamnesis_v2::hex_encode(&sha256_bytes(text.as_bytes())),
+            };
+            self.pages.insert(id.into(), (meta.clone(), text.into()));
+            self.encoded_history.push((id.into(), text.into()));
+            Ok(meta)
+        }
+        fn pool_get_page_meta(&self, id: &str) -> ResultModel<PageMeta> {
+            self.pages
+                .get(id)
+                .map(|(m, _)| m.clone())
+                .ok_or_else(|| FoveaKvError {
+                    status: Status::NotFound,
+                    message: "missing".into(),
+                })
+        }
+        fn pool_set_state(&mut self, id: &str, mode: PageMode, delta: i32) -> ResultModel<PageMeta> {
+            let (meta, _) = self.pages.get_mut(id).ok_or_else(|| FoveaKvError {
+                status: Status::NotFound,
+                message: "missing".into(),
+            })?;
+            meta.mode = mode;
+            meta.rope_delta = delta;
+            Ok(meta.clone())
+        }
+        fn pool_set_beta(&mut self, _: &str, _: f32) -> ResultModel<()> { Ok(()) }
+        fn pool_evict(&mut self, id: &str) -> ResultModel<()> {
+            self.pages.remove(id);
+            Ok(())
+        }
+        fn pool_clear(&mut self) -> ResultModel<()> {
+            self.pages.clear();
+            self.clears += 1;
+            Ok(())
+        }
+        fn read_wsig(&mut self, _: &[i32], _: u32, _: bool, _: u32) -> ResultModel<Vec<f32>> {
+            Ok(vec![1.0, 0.0])
+        }
+        fn stream_begin(&mut self, _: &str) -> ResultModel<u32> { Ok(0) }
+        fn stream_reset(&mut self) -> ResultModel<()> { Ok(()) }
+        fn stream_generate(&mut self, _: &GenConfig) -> ResultModel<GenResult> {
+            Ok(GenResult {
+                token_ids: Vec::new(),
+                text: String::new(),
+                stop_reason: StopReason::Eog,
+                matched_stop: None,
+                kv_active: 0,
+                logical_pos: 0,
+                page_gaze: Vec::new(),
+                hud_gaze: Vec::new(),
+                gaze_mass_sum: 0.0,
+                gaze_max_head_err: 0.0,
+                gaze_pad_mass: 0.0,
+                query_wsig: Vec::new(),
+                eplh: Default::default(),
+                elapsed_ms: 0.0,
+            })
+        }
+        fn pool_stats(&self) -> ResultModel<PoolStats> {
+            Ok(PoolStats {
+                slots_used: self.pages.len() as u32,
+                band1_mounted_tokens: self
+                    .pages
+                    .values()
+                    .filter(|(m, _)| m.mode != PageMode::Inactive)
+                    .map(|(m, _)| m.n_tokens)
+                    .sum(),
+                band1_pinned_tokens: self.pages.values().map(|(m, _)| m.n_tokens).sum(),
+                ..Default::default()
+            })
+        }
+    }
+
+    #[test]
+    fn direct_paging_mock_backend_band1_single_slot_swap() {
+        let mut backend = Band1SwapMock::default();
+        let cfg = DirectPagingConfig::default();
+        let candidates = vec![
+            cand("session_a", "old decoy note", 0.92, None, Some("2026-03-01")),
+            cand("session_a", "same session secondary", 0.85, None, Some("2026-03-01")),
+            cand("session_b", "code is CYPRESS-409", 0.78, None, Some("2026-04-01")),
+            cand("session_c", "unrelated archive", 0.15, None, None),
+        ];
+        let bank = [0.10_f32, 0.15, 0.20, 0.25, 0.78, 0.85, 0.92];
+        let outcome = run_direct_paging(&candidates, Some(&bank), &cfg, |hop, is_swap, framed, sel| -> std::result::Result<(String, f64), String> {
+            if is_swap {
+                backend.pool_clear().map_err(|e| e.message)?;
+            }
+            let pid = format!("hop_{hop}_{}", sel.session_id);
+            backend.pool_encode_page(&pid, framed).map_err(|e| e.message)?;
+            backend.pool_set_state(&pid, PageMode::Sharp, 0).map_err(|e| e.message)?;
+            assert_eq!(backend.pages.len(), 1, "Band-1 must hold exactly 1 active hop");
+            let meta = backend.pool_get_page_meta(&pid).map_err(|e| e.message)?;
+            assert_eq!(meta.mode, PageMode::Sharp);
+            if framed.contains("CYPRESS-409") {
+                Ok(("CYPRESS-409".into(), 1.4))
+            } else {
+                Ok(("UNKNOWN.".into(), 1.2))
+            }
+        })
+        .unwrap();
+        assert!(outcome.answered && !outcome.abstained);
+        assert_eq!(outcome.winning_hop, Some(1));
+        assert_eq!(outcome.answer, "CYPRESS-409");
+        assert_eq!(backend.clears, 1);
+        assert_eq!(backend.encoded_history.len(), 2);
+        assert!(backend.encoded_history[0].1.starts_with("[excerpt 1/2 | 2026-03-01 | match: "));
+        assert!(backend.encoded_history[1].1.starts_with("[excerpt 2/2 | 2026-04-01 | match: "));
+        assert!(backend.encoded_history[1].1.contains("CYPRESS-409"));
+    }
+}

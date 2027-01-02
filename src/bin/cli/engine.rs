@@ -349,6 +349,9 @@ impl Engine {
         for pack in &opts.packs {
             lib.pack(Path::new(pack))?;
         }
+        for sel in &opts.banks {
+            lib.bank_selector(sel, opts.bank_file.as_deref())?;
+        }
         let tap = opts
             .tap
             .as_ref()

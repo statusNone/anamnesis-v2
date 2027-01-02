@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #[path = "cli/backend_lib.rs"]
 mod backend_lib;
+#[path = "cli/bank_cmd.rs"]
+mod bank_cmd;
 #[path = "cli/catalog.rs"]
 mod catalog;
 #[path = "cli/config.rs"]
@@ -43,6 +45,7 @@ anamnesis ctl [--url http://host:port] [--json] [--no-color] <command> [--] [arg
   mount <target> | unmount | tap on|off [socket] | python on|off | system <prompt> | model <name>
   gate [--model <m>] [--recall <mode>] [--allow <p>] [--deny <p>] [--mount <s>]
 anamnesis models [--config <path>] [--no-color] [--paths]
+anamnesis bank <add|add-session|group|remove|sync|tree|place|export> [options]
 anamnesis update [--check] [--pull] [--force] [--backend auto|cuda|cpu]
 anamnesis repl|serve [--model <path-or-name>] [options]
   -m, --model <name>  GGUF path or model name (defaults to default_model)
@@ -50,6 +53,9 @@ anamnesis repl|serve [--model <path-or-name>] [options]
   --config <path>     Read config from this TOML file
   --index <dir>       Index a source directory (repeatable)
   --pack <path>       Mount a pointer index (repeatable)
+  --bank <selector>   Mount a bank node, .bank[#node], or legacy pack dir (repeatable)
+  --bank-file <path>  Override anamnesis.bank file path
+  --session <name>    Append REPL turns to ~/.local/share/anamnesis/sessions/<name>.jsonl & sync bank
   --python            Enable offline bubblewrap Python (caller-supplied tools use passthrough)
   --tap [socket]      Publish Autobrane telemetry
   --threads <n>       CPU threads (default 4)
@@ -85,6 +91,9 @@ struct Options {
     index: Vec<PathBuf>,
     profiles_dir: PathBuf,
     packs: Vec<String>,
+    banks: Vec<String>,
+    bank_file: Option<PathBuf>,
+    session: Option<String>,
     python: bool,
     tap: Option<String>,
     threads: i32,
@@ -175,6 +184,7 @@ fn run() -> Result<()> {
             return Ok(());
         }
         "ctl" => return ctl::run(args),
+        "bank" => return bank_cmd::run(args),
         "update" => return update::run(args),
         "repl" | "serve" | "models" | "setup" => {}
         _ => return Err(format!("unknown subcommand {cmd} (see --help)").into()),
@@ -188,11 +198,15 @@ fn run() -> Result<()> {
     let mut backend_lib_override = None;
     let mut backend_symbol_override = None;
     let mut loops_override = None;
+    let mut bank_file_override = None;
     let mut o = Options {
         model: String::new(),
         index: Vec::new(),
         profiles_dir: PathBuf::new(),
         packs: Vec::new(),
+        banks: Vec::new(),
+        bank_file: None,
+        session: None,
         python: false,
         tap: None,
         threads: 4,
@@ -230,6 +244,13 @@ fn run() -> Result<()> {
             "--model" | "-m" => model = Some(value()?),
             "--index" => o.index.push(value()?.into()),
             "--pack" => o.packs.push(value()?),
+            "--bank" => o.banks.push(value()?),
+            "--bank-file" => bank_file_override = Some(config::expand(&value()?)?),
+            "--session" if cmd == "repl" => {
+                let name = value()?;
+                anamnesis_v2::validate_bank_id(&name)?;
+                o.session = Some(name);
+            }
             "--threads" => o.threads = value()?.parse()?,
             "--ctx" => o.ctx = value()?.parse()?,
             "--max-tokens" => o.max_tokens = value()?.parse()?,
@@ -271,6 +292,7 @@ fn run() -> Result<()> {
         return config.list(paths, color);
     }
     o.backend_lib = backend_lib_override.or_else(|| config.backend_lib.clone());
+    o.bank_file = bank_file_override.or_else(|| config.bank_file.clone());
     o.backend_symbol = backend_symbol_override.or_else(|| config.backend_symbol.clone());
     o.loops = loops_override.or(config.backend_loops);
     if let Some(lib) = o.backend_lib.as_deref() {
@@ -325,6 +347,18 @@ fn tap_args(arg: &str) -> Result<Vec<String>> {
 fn repl(e: &mut Engine, config: &mut config::Config) -> Result<()> {
     let mut history = Messages::new();
     let mut conversation_start = 0;
+    let session_sink = if let Some(sess_name) = e.opts.session.clone() {
+        let bank_path = match e.opts.bank_file.as_deref() {
+            Some(p) => p.to_path_buf(),
+            None => anamnesis_v2::default_bank_path()?,
+        };
+        let log_path = anamnesis_v2::default_sessions_dir()?.join(format!("{sess_name}.jsonl"));
+        let bank = anamnesis_v2::Bank::open_or_create(&bank_path)?;
+        bank.add_session_leaf(&sess_name, &log_path)?;
+        Some((bank, sess_name))
+    } else {
+        None
+    };
     let tty = io::stdin().is_terminal();
     let color = ui::color(e.opts.no_color);
     let stderr_color = ui::terminal_color(e.opts.no_color, io::stderr().is_terminal());
@@ -555,7 +589,25 @@ fn repl(e: &mut Engine, config: &mut config::Config) -> Result<()> {
                         }
                     };
                     println!();
-                    history.push(("assistant".into(), scratch::strip_think(&a.text)));
+                    let assistant_clean = scratch::strip_think(&a.text);
+                    history.push(("assistant".into(), assistant_clean.clone()));
+                    if let Some((bank, sess_name)) = &session_sink {
+                        let ts = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0);
+                        if let Err(err) = bank.append_session_turn(sess_name, "user", line, ts) {
+                            eprintln!("warning: session log user turn failed: {}", ui::safe(&err.to_string()));
+                        }
+                        if let Err(err) =
+                            bank.append_session_turn(sess_name, "assistant", &assistant_clean, ts)
+                        {
+                            eprintln!(
+                                "warning: session log assistant turn failed: {}",
+                                ui::safe(&err.to_string())
+                            );
+                        }
+                    }
                     let focus = if let Some(p) = &a.paging {
                         if p.abstained {
                             "○ abstained (0 hops)".to_owned()

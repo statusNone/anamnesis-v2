@@ -12,6 +12,12 @@ pub struct PaginationSettings {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BankSettings {
+    pub file: Option<String>,
+    pub default: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GateSettings {
     pub recall: Option<String>,
     pub allow: Option<Vec<String>>,
@@ -31,6 +37,7 @@ pub struct Settings {
     pub backend_symbol: Option<String>,
     pub backend_loops: Option<u64>,
     pub pagination: Option<PaginationSettings>,
+    pub bank: Option<BankSettings>,
     pub gates: BTreeMap<String, GateSettings>,
 }
 
@@ -329,6 +336,7 @@ impl Parser<'_> {
         enum Table {
             Root,
             Pagination,
+            Bank,
             Gate(String),
         }
         let mut s = Settings::default();
@@ -346,6 +354,14 @@ impl Parser<'_> {
                     }
                     s.pagination = Some(PaginationSettings::default());
                     current = Table::Pagination;
+                    continue;
+                }
+                if header == "bank" {
+                    if s.bank.is_some() {
+                        return Err("duplicate table [bank]".into());
+                    }
+                    s.bank = Some(BankSettings::default());
+                    current = Table::Bank;
                     continue;
                 }
                 let Some(name) = header.strip_prefix("gates.") else {
@@ -377,6 +393,19 @@ impl Parser<'_> {
                             return Err(format!("duplicate key {key} in [pagination]"))
                         }
                         _ => return Err(format!("unknown key {key} in [pagination]")),
+                    }
+                }
+                Table::Bank => {
+                    let bank = s.bank.as_mut().ok_or("missing bank table state")?;
+                    match key.as_str() {
+                        "file" if bank.file.is_none() => bank.file = Some(self.string()?),
+                        "default" if bank.default.is_none() => {
+                            bank.default = Some(self.string()?)
+                        }
+                        "file" | "default" => {
+                            return Err(format!("duplicate key {key} in [bank]"))
+                        }
+                        _ => return Err(format!("unknown key {key} in [bank]")),
                     }
                 }
                 Table::Gate(gate_name) => {

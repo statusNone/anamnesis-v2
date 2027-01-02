@@ -141,6 +141,23 @@ Watch the same question go from `UNKNOWN` to an exact deployment code, then to i
 
 [Extended results and benchmark conditions](docs/benchmarks.md)
 
+## Pure routing atlas (`anamnesis.bank`)
+
+`anamnesis.bank` is a `0600` SQLite WAL routing atlas (`application_id = "ANBK"`) that stores only DAG structure, content-addressed file/session pointers, unit FP16 routing vectors, `ANMB0001` BM25 term blobs, and per-leaf empirical cosine geometry — never raw documents, transcripts, or KV tensors.
+
+```sh
+anamnesis bank add obsidian ~/notes --exclude-glob "*.tmp"
+anamnesis bank add-session core-chat
+anamnesis bank group work --include obsidian,core-chat
+anamnesis bank sync
+anamnesis bank tree
+anamnesis bank place --text "router topology notes" --json
+anamnesis bank export
+anamnesis repl --bank work --session core-chat
+```
+
+Configure defaults in `config.toml` under `[bank]` (`file = "..."`, `default = "..."`), or mount any node directly with `--bank <file.bank>#<node>` (while `--pack <path>` remains supported).
+
 ## Open physics frontiers
 
 Two equally SHARP near-duplicate pages can crowd out the answer. On Llama, adding a second viewport dropped rotation recall from 23/24 to 9/24. On the Qwen3-4B twin benchmark, a latest-first optical diff recovered 24/24 current values and 19/24 exact deltas. Generalization beyond known revision order remains open. Static void thresholds need calibration against retrieval depth and the actual lookup text. Even with cleaned lookup text and AUROC 1, a fixed cutoff blocked 11 of 24 present queries. [Mount and gate measurements](docs/benchmarks.md#mount-policy-on-a-local-rtx-4050-laptop-gpu) Query-blind token-level key pruning can discard the very key a later question needs, collapsing exact recall even when the page survives.

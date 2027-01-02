@@ -281,6 +281,39 @@ impl PackCatalog {
         )
     }
 
+    /// Attach a preloaded in-memory pointer index and optional precomputed BM25 sidecar
+    /// (e.g. materialized once at mount time from `anamnesis.bank` with zero hot-path SQL).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mount_preloaded_pack(
+        &mut self,
+        pack_id: String,
+        source_root: String,
+        root: &std::path::Path,
+        index: PointerIndex,
+        sidecar: Option<Bm25Sidecar>,
+        tags: Vec<String>,
+        description: Option<String>,
+        mode: RetrievalMode,
+    ) -> Result<()> {
+        if !safe_id(&pack_id)
+            || !safe_id(&source_root)
+            || self.packs.contains_key(&pack_id)
+        {
+            return Err(Error::InvalidArg(
+                "invalid or duplicate pack identifier".into(),
+            ));
+        }
+        let policy = RootPolicy::pack_scope(&source_root, root)?;
+        if let Some(sc) = sidecar {
+            index.set_bm25_sidecar(Some(sc))?;
+        }
+        let mut spec = PackSpec::new(pack_id, root);
+        spec.source_root = source_root;
+        spec.tags = tags;
+        spec.description = description;
+        self.attach_index(spec, policy, index, mode)
+    }
+
     fn attach_index(
         &mut self,
         spec: PackSpec,

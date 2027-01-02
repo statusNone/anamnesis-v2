@@ -23,6 +23,8 @@ pub struct Config {
     pub pagination_enabled: bool,
     pub pagination_explicit: bool,
     pub pagination: DirectPagingConfig,
+    pub bank_file: Option<PathBuf>,
+    pub bank_default: Option<String>,
     pub gates: BTreeMap<String, toml::GateSettings>,
 }
 
@@ -171,6 +173,25 @@ impl Config {
                 (pag.enabled.unwrap_or(false), true, cfg)
             }
         };
+        let (bank_file, bank_default) = match settings.bank {
+            None => (None, None),
+            Some(bank) => {
+                let file = bank
+                    .file
+                    .as_deref()
+                    .map(|s| expand(s).map_err(|e| format!("{}: [bank].file: {e}", path.display())))
+                    .transpose()?;
+                let default = bank
+                    .default
+                    .map(|id| {
+                        anamnesis_v2::validate_bank_id(&id)
+                            .map_err(|e| format!("{}: [bank].default: {e}", path.display()))?;
+                        Ok::<String, String>(id)
+                    })
+                    .transpose()?;
+                (file, default)
+            }
+        };
         for (name, gate) in &settings.gates {
             loom::validate_gate_name(name)
                 .and_then(|()| loom::MemoryGate::from_settings(gate).map(|_| ()).map_err(|e| e.to_string()))
@@ -189,6 +210,8 @@ impl Config {
             pagination_enabled,
             pagination_explicit,
             pagination,
+            bank_file,
+            bank_default,
             gates: settings.gates,
         })
     }

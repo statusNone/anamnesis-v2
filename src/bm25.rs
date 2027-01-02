@@ -178,6 +178,35 @@ impl Bm25Index {
         idf(self.document_count(), self.df(hash))
     }
 
+    /// Fraction of unique query terms that appear at least once in this BM25 index.
+    pub fn query_term_overlap(&self, text: &str) -> f32 {
+        let q = frequencies(text);
+        if q.is_empty() {
+            return 0.0;
+        }
+        let hits = q.keys().filter(|&&h| self.df(h) > 0).count();
+        hits as f32 / q.len() as f32
+    }
+
+    /// Reconstructs per-document hashed Key A2 signatures (top `KEY_A2_MAX_TERMS` by TF)
+    /// in a single O(total_postings) pass. Zero raw text.
+    pub(crate) fn all_doc_key_a2(&self) -> Vec<Vec<(u64, u16)>> {
+        let mut docs: Vec<Vec<(u64, u16)>> = vec![Vec::new(); self.lengths.len()];
+        for (&h, list) in &self.postings {
+            for &(doc, tf) in list {
+                if let Some(entries) = docs.get_mut(doc) {
+                    let tf_u16 = u16::try_from(tf).unwrap_or(u16::MAX);
+                    entries.push((h, tf_u16));
+                }
+            }
+        }
+        for entries in &mut docs {
+            entries.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            entries.truncate(crate::semantic::KEY_A2_MAX_TERMS);
+        }
+        docs
+    }
+
     fn contains(&self, doc: usize, hash: u64) -> bool {
         self.postings
             .get(&hash)
@@ -347,6 +376,28 @@ impl Bm25Sidecar {
             corpus: index.corpus_digest(),
             stats: Arc::new(stats.finish()),
         })
+    }
+
+    /// Build directly from an ordered corpus digest and per-document texts
+    /// (zero extra disk reads when indexing in memory).
+    pub fn from_corpus_texts<I, S>(corpus: [u8; 32], texts: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut stats = Bm25Index::default();
+        for t in texts {
+            stats.push(frequencies(t.as_ref()));
+        }
+        Self {
+            corpus,
+            stats: Arc::new(stats.finish()),
+        }
+    }
+
+    /// Access the underlying in-memory BM25 index.
+    pub fn index(&self) -> &Bm25Index {
+        &self.stats
     }
 }
 

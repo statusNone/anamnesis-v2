@@ -228,6 +228,15 @@ pub fn walk(
             }
         ));
     }
+    if c.bank_file.is_some() || c.bank_default.is_some() {
+        extra.push_str("\n# Pure routing atlas (anamnesis.bank)\n[bank]\n");
+        if let Some(file) = c.bank_file.as_deref() {
+            extra.push_str(&format!("file = {}\n", quoted(path_str(file)?)?));
+        }
+        if let Some(default) = c.bank_default.as_deref() {
+            extra.push_str(&format!("default = {}\n", quoted(default)?));
+        }
+    }
     for (name, gate) in &c.gates {
         extra.push_str(&format!("\n[gates.{name}]\n"));
         if let Some(recall) = &gate.recall {

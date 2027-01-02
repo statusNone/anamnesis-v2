@@ -2,6 +2,7 @@
 //! Anamnesis v2 Pointer Architecture — Safe Rust prototype built directly on standalone `fovea-kv`.
 
 pub mod autobrane_tap;
+pub mod bank;
 pub mod bm25;
 pub mod coherency;
 mod dense;
@@ -27,6 +28,13 @@ pub mod viewport;
 
 pub use fovea_kv;
 
+pub use autobrane_tap::DEFAULT_TAP_DGRAM_SOCKET;
+pub use bank::{
+    default_bank_path, default_sessions_dir, format_session_jsonl_turn, validate_bank_id, Bank,
+    BankEdge, BankKind, BankNode, BankPointer, EdgeMode, LeafPlacementScore, PlacementFit,
+    PlacementReport, PlacementVerdict, ResolvedBankView, SyncReport, BANK_APP_ID,
+    BANK_DEFAULT_FILENAME, BANK_MAX_FILE_CAP, BANK_USER_VERSION,
+};
 pub use bm25::{Bm25Config, Bm25Index, Bm25Sidecar, RrfConfig};
 pub use coherency::{check_coherency, summarize_latencies_us, CoherencyStatus, LatencySummary};
 pub use dense::{maxsim_scores, RealizedAlias, RealizedConceptSidecar, SubAnchorSidecar};

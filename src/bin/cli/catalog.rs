@@ -225,6 +225,23 @@ pub(super) fn read_verified_tab_bytes_in(
     }
 }
 
+fn format_record_page(record: &PointerRecord, text: &str) -> String {
+    let is_session_jsonl = matches!(
+        &record.source,
+        SourceRef::LocalFile {
+            whole_file: false,
+            rel_path,
+            ..
+        } if rel_path.ends_with(".jsonl")
+    );
+    if is_session_jsonl {
+        let rendered = format_session_jsonl_turn(text.as_bytes());
+        format_memory_page(record.birth_role, &record.source, rendered.as_bytes())
+    } else {
+        format_memory_page(record.birth_role, &record.source, text.as_bytes())
+    }
+}
+
 fn read_local_line_span(
     catalog: &PackCatalog,
     id: &PackPointerId,
@@ -391,6 +408,109 @@ impl Library {
         self.catalog.mount_pack_with_mode(spec, mode)?;
         self.pack_roots.insert(pack_id, root.to_path_buf());
         Ok(())
+    }
+
+    /// Mounts a `--bank <selector>` entry once at startup/mount time (zero hot-path SQL).
+    ///
+    /// Selector resolution rules:
+    /// 1. `<file>.bank` or `<file>.bank#<node>` -> open that `.bank` file, resolve `<node>`
+    ///    (or all leaves if `#<node>` is omitted), deduplicate, and mount into `PackCatalog`.
+    /// 2. Existing directory containing legacy `pointers.anmp` -> mount as a legacy pack.
+    /// 3. Otherwise treat `<selector>` as a DAG node ID inside `default_bank_file`
+    ///    (falling back to `default_bank_path()`).
+    pub fn bank_selector(
+        &mut self,
+        selector: &str,
+        default_bank_file: Option<&Path>,
+    ) -> Result<Vec<String>> {
+        let sel = selector.trim();
+        if sel.is_empty() {
+            return Err("empty --bank selector".into());
+        }
+
+        // Case 1: explicit `.bank` file with optional `#node`
+        if sel.ends_with(".bank") || sel.contains(".bank#") {
+            let (file_str, node_opt) = match sel.split_once(".bank#") {
+                Some((prefix, node)) => (format!("{prefix}.bank"), Some(node)),
+                None => (sel.to_owned(), None),
+            };
+            if let Some(node) = node_opt {
+                if node.is_empty() {
+                    return Err(format!("empty node name in --bank selector {sel:?}").into());
+                }
+            }
+            let bank_path = super::config::expand(&file_str)?;
+            return self.mount_from_bank_file(&bank_path, node_opt);
+        }
+
+        // Case 2: existing directory with legacy pack artifacts
+        if let Ok(expanded) = super::config::expand(sel) {
+            if expanded.is_dir() && expanded.join("pointers.anmp").is_file() {
+                self.pack(&expanded.join("pointers.anmp"))?;
+                return Ok(vec![sel.to_owned()]);
+            }
+        }
+
+        // Case 3: node ID inside configured/default `anamnesis.bank`
+        validate_bank_id(sel)?;
+        let bank_path = match default_bank_file {
+            Some(p) => p.to_path_buf(),
+            None => default_bank_path()?,
+        };
+        self.mount_from_bank_file(&bank_path, Some(sel))
+    }
+
+    fn mount_from_bank_file(
+        &mut self,
+        bank_path: &Path,
+        node_opt: Option<&str>,
+    ) -> Result<Vec<String>> {
+        let bank = Bank::open_readonly(bank_path)?;
+        let leaves = match node_opt {
+            Some(node_id) => bank.resolve_dag(node_id)?.leaves,
+            None => bank
+                .list_nodes()?
+                .into_iter()
+                .filter(|n| n.kind.is_leaf())
+                .collect(),
+        };
+
+        let mut used_ids: BTreeSet<String> = self
+            .catalog
+            .mounted_packs()
+            .map(|p| p.id().to_owned())
+            .collect();
+        let mut mounted = Vec::with_capacity(leaves.len());
+
+        for leaf in leaves {
+            let (node, mount_root, index, sidecar) = bank.load_leaf_pack_parts(&leaf.id)?;
+            if !mount_root.is_dir() {
+                return Err(Error::SourceMissing {
+                    pointer_id: node.id.clone(),
+                    detail: format!("bank leaf root directory missing: {}", mount_root.display()),
+                }
+                .into());
+            }
+            let pack_id = Bank::safe_pack_id(&node.id, &mut used_ids);
+            let mode = if sidecar.is_some() {
+                RetrievalMode::Bm25Hybrid
+            } else {
+                RetrievalMode::DenseOnly
+            };
+            self.catalog.mount_preloaded_pack(
+                pack_id.clone(),
+                ROOT_WORKSPACE.into(),
+                &mount_root,
+                index,
+                sidecar,
+                vec![node.kind.as_str().to_owned()],
+                Some(format!("bank:{}", node.id)),
+                mode,
+            )?;
+            self.pack_roots.insert(pack_id.clone(), mount_root);
+            mounted.push(pack_id);
+        }
+        Ok(mounted)
     }
     pub fn index(&mut self, kv: &mut FoveaKv, root: &Path) -> Result<()> {
         require_wsig(kv)?;
@@ -691,7 +811,7 @@ impl Library {
         let Some(v) = signature(kv, q)? else {
             return Ok((Vec::new(), Default::default()));
         };
-        let hits = catalog.search_packs_with_mode(
+        let dense_hits = catalog.search_packs_with_mode(
             q,
             None,
             Some(&v),
@@ -699,6 +819,18 @@ impl Library {
             RetrievalMode::DenseOnly,
             4,
         )?;
+        let hits = if !dense_hits.is_empty() {
+            dense_hits
+        } else {
+            catalog.search_packs_with_mode(
+                q,
+                None,
+                Some(&v),
+                None,
+                RetrievalMode::Bm25Hybrid,
+                4,
+            )?
+        };
         // SatGate measures query evidence separately from model-driven ranking.
         let (_, signal) = catalog.search_packs_with_void(q, Some(&v), None, None, 1)?;
         // Verify local identifiers within the model's bounded shortlist. A
@@ -797,8 +929,7 @@ impl Library {
                 .and_then(|p| p.index().get(&id.pointer_id))
                 .ok_or("missing pointer")?;
             let page = format!("{}_{}", id.pack_id, id.pointer_id.to_hex());
-            let formatted =
-                format_memory_page(record.birth_role, &record.source, vp.center_text.as_bytes());
+            let formatted = format_record_page(record, &vp.center_text);
             let meta = kv.pool_encode_page(&page, &formatted)?;
             let focus = if i == 0 {
                 kv.pool_set_state(&page, PageMode::Sharp, 0)?;
@@ -968,8 +1099,7 @@ impl Library {
                 .and_then(|p| p.index().get(&id.pointer_id))
                 .ok_or("missing pointer")?;
             let page = format!("{}_{}", id.pack_id, id.pointer_id.to_hex());
-            let formatted =
-                format_memory_page(record.birth_role, &record.source, vp.center_text.as_bytes());
+            let formatted = format_record_page(record, &vp.center_text);
             let meta = kv.pool_encode_page(&page, &formatted)?;
             let label = if let Some(b) = beta {
                 kv.pool_set_beta(&page, b)?;

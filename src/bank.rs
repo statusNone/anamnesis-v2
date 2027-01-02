@@ -1072,12 +1072,40 @@ impl Bank {
         Ok(bank)
     }
 
+    fn tighten_sidefiles_0600(path: &Path) {
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        for suffix in ["-wal", "-shm"] {
+            let side = PathBuf::from(format!("{}{suffix}", path.display()));
+            if let Ok(meta) = fs::symlink_metadata(&side) {
+                if meta.file_type().is_file() {
+                    let _ = fs::set_permissions(&side, fs::Permissions::from_mode(0o600));
+                }
+            }
+        }
+    }
+
+    fn cleanup_failed_init(path: &Path, created_new: bool, was_empty_file: bool) {
+        for suffix in ["-wal", "-shm"] {
+            let side = PathBuf::from(format!("{}{suffix}", path.display()));
+            let _ = fs::remove_file(&side);
+        }
+        if created_new {
+            let _ = fs::remove_file(path);
+        } else if was_empty_file {
+            let _ = OpenOptions::new().write(true).truncate(true).open(path);
+        }
+    }
+
     /// Opens or creates an `anamnesis.bank` file with `0600` permissions (and `0700` parent dir
     /// when newly created). Fails closed on symlinks, corrupt files, wrong `application_id`,
     /// or unsupported `user_version`.
     pub fn open_or_create(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
-        let mut needs_init = false;
+        Self::open_or_create_inner(path.as_ref(), false)
+    }
+
+    fn open_or_create_inner(path: &Path, fail_init_for_test: bool) -> Result<Self> {
+        let mut created_new = false;
+        let mut was_empty_file = false;
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 ensure_private_dir(parent)?;
@@ -1098,7 +1126,15 @@ impl Bank {
                     });
                 }
                 if meta.len() == 0 {
-                    needs_init = true;
+                    // Tighten existing 0-byte file strictly to 0600 BEFORE enabling WAL so
+                    // SQLite creates -wal/-shm sidefiles with mode 0600 too.
+                    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|e| {
+                        Error::Io {
+                            context: format!("chmod 0600 empty bank file {}", path.display()),
+                            detail: e.to_string(),
+                        }
+                    })?;
+                    was_empty_file = true;
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1113,7 +1149,7 @@ impl Bank {
                         detail: e.to_string(),
                     })?;
                 let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
-                needs_init = true;
+                created_new = true;
             }
             Err(e) => {
                 return Err(Error::Io {
@@ -1123,25 +1159,61 @@ impl Bank {
             }
         }
 
-        let db = open_sqlite_raw(path, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)?;
+        let needs_init = created_new || was_empty_file;
+        let db = match open_sqlite_raw(path, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE) {
+            Ok(db) => db,
+            Err(e) => {
+                if needs_init {
+                    Self::cleanup_failed_init(path, created_new, was_empty_file);
+                }
+                return Err(e);
+            }
+        };
         let mut bank = Self {
             db,
             path: path.to_path_buf(),
             routing_dim: BANK_DEFAULT_DIM,
         };
-        bank.exec_pragma_busy_timeout()?;
+        if let Err(e) = bank.exec_pragma_busy_timeout() {
+            if needs_init {
+                drop(bank);
+                Self::cleanup_failed_init(path, created_new, was_empty_file);
+            }
+            return Err(e);
+        }
 
         if !needs_init {
             // Fail closed BEFORE running any DDL/PRAGMA writes on an unrelated file!
             bank.verify_identity()?;
             bank.set_pragmas(false)?;
-        } else {
-            bank.set_pragmas(false)?;
-            bank.init_schema()?;
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+            bank.routing_dim = bank.load_routing_dim()?;
+            return Ok(bank);
         }
-        bank.routing_dim = bank.load_routing_dim()?;
-        Ok(bank)
+
+        let init_res = (|| -> Result<usize> {
+            bank.set_pragmas(false)?;
+            Self::tighten_sidefiles_0600(path);
+            if fail_init_for_test {
+                return Err(Error::Io {
+                    context: "injected init failure".into(),
+                    detail: "simulated schema init failure".into(),
+                });
+            }
+            bank.init_schema()?;
+            Self::tighten_sidefiles_0600(path);
+            bank.load_routing_dim()
+        })();
+        match init_res {
+            Ok(dim) => {
+                bank.routing_dim = dim;
+                Ok(bank)
+            }
+            Err(e) => {
+                drop(bank);
+                Self::cleanup_failed_init(path, created_new, was_empty_file);
+                Err(e)
+            }
+        }
     }
 
     /// Reads the SQLite `PRAGMA journal_mode` value (used for verification & tests).
@@ -3615,16 +3687,19 @@ pub fn find_relocated_file_in_scope_counted(
     let mut unique_match: Option<(String, Vec<u8>, StatHint)> = None;
 
     while let Some(dir) = dirs.pop() {
-        let entries = match fs::read_dir(&dir) {
+        let mut rd = match fs::read_dir(&dir) {
             Ok(e) => e,
             Err(_) => continue,
         };
-        // Stream directly from read_dir without buffering unbounded directory entries into a Vec.
-        for entry_res in entries {
+        // Stream directly from read_dir and check the entry budget STRICTLY BEFORE
+        // calling `rd.next()` so we never pull entry #(max_entries + 1).
+        loop {
             if visited >= max_entries {
-                // Safety cap reached before completing exhaustive check: fail closed!
+                // Budget reached before completing exhaustive check: discard any tentative
+                // single match and fail closed (never claim uniqueness without full scan!).
                 return Ok((None, visited));
             }
+            let Some(entry_res) = rd.next() else { break };
             visited = visited.saturating_add(1);
             let Ok(entry) = entry_res else { continue };
             let os_name = entry.file_name();
@@ -3735,5 +3810,40 @@ mod tests {
         assert!((p10 - 0.28).abs() < 1e-6);
         assert_eq!(median_f32(&mut [0.3, 0.1, 0.9]), 0.3);
         assert_eq!(median_f32(&mut [0.2, 0.4]), 0.3);
+    }
+
+    #[test]
+    fn failed_first_init_cleans_up_and_allows_retry() {
+        let base = std::env::temp_dir().join(format!(
+            "anamnesis-bank-init-rollback-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // 1. Brand-new path: failed init removes the file so retry succeeds cleanly.
+        let fresh = base.join("fresh.bank");
+        assert!(Bank::open_or_create_inner(&fresh, true).is_err());
+        assert!(!fresh.exists(), "stranded fresh .bank file must be removed");
+        assert!(!PathBuf::from(format!("{}-wal", fresh.display())).exists());
+        assert!(!PathBuf::from(format!("{}-shm", fresh.display())).exists());
+        let retry_fresh = Bank::open_or_create(&fresh).unwrap();
+        assert_eq!(retry_fresh.journal_mode().unwrap().to_ascii_lowercase(), "wal");
+        drop(retry_fresh);
+
+        // 2. Pre-existing 0-byte 0644 file: failed init truncates back to 0 bytes so retry succeeds.
+        let empty = base.join("empty.bank");
+        fs::write(&empty, b"").unwrap();
+        fs::set_permissions(&empty, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(Bank::open_or_create_inner(&empty, true).is_err());
+        assert_eq!(fs::metadata(&empty).unwrap().len(), 0);
+        assert!(!PathBuf::from(format!("{}-wal", empty.display())).exists());
+        assert!(!PathBuf::from(format!("{}-shm", empty.display())).exists());
+        let retry_empty = Bank::open_or_create(&empty).unwrap();
+        assert_eq!(retry_empty.journal_mode().unwrap().to_ascii_lowercase(), "wal");
+        assert_eq!(fs::metadata(&empty).unwrap().permissions().mode() & 0o777, 0o600);
+        drop(retry_empty);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

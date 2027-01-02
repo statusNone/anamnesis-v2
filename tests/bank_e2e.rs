@@ -396,7 +396,8 @@ fn bank_relocated_file_resolves_and_outside_move_fails_closed_e2e() -> Result<()
     assert!(!alpha_orig.exists());
     assert!(alpha_moved.is_file());
 
-    // Move alpha_renamed.txt outside approved root -> fail closed with exact HTTP 400 + SourceMissing!
+    // Move alpha_renamed.txt outside approved root -> fail closed with exact HTTP 400
+    // and JSON error.message naming SourceMissing and alpha.txt!
     fs::rename(&alpha_moved, outside_dir.join("alpha_gone.txt"))?;
     let r_gone = post(
         &addr,
@@ -404,12 +405,23 @@ fn bank_relocated_file_resolves_and_outside_move_fails_closed_e2e() -> Result<()
         r#"{"model":"mock","messages":[{"role":"user","content":"AAAAAAAAK"}],"temperature":0}"#,
     )?;
     assert!(
-        r_gone.starts_with("HTTP/1.1 400 ") || r_gone.starts_with("HTTP/1.1 500 "),
-        "out-of-scope move must fail closed with error status: {r_gone}"
+        r_gone.starts_with("HTTP/1.1 400 "),
+        "out-of-scope move must return HTTP 400: {r_gone}"
     );
+    let (_hdr, body) = r_gone.split_once("\r\n\r\n").ok_or("missing HTTP body")?;
+    let marker = "\"message\":\"";
+    let msg_start = body
+        .find(marker)
+        .ok_or_else(|| format!("missing error.message in body: {body}"))?
+        + marker.len();
+    let msg_tail = &body[msg_start..];
+    let msg_end = msg_tail
+        .find('"')
+        .ok_or_else(|| format!("unterminated error.message in body: {body}"))?;
+    let err_msg = &msg_tail[..msg_end];
     assert!(
-        r_gone.contains("SourceMissing"),
-        "expected SourceMissing payload on out-of-scope move: {r_gone}"
+        err_msg.contains("SourceMissing") && err_msg.contains("alpha.txt"),
+        "expected error.message to contain SourceMissing and alpha.txt, got: {err_msg}"
     );
 
     stop_server(srv)?;

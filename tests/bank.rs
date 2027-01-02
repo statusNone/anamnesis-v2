@@ -769,6 +769,75 @@ fn relocation_wide_dir_bounds_enumerated_entries() -> Result<()> {
         "must stop enumerating at max_entries={}",
         anamnesis_v2::BANK_RELOCATE_MAX_ENTRIES
     );
+
+    // Budget cap reached even when a single matching file exists must discard the tentative match.
+    let small = tmp.0.join("small-budget");
+    fs::create_dir_all(&small)?;
+    let needle = b"unique-needle-before-cap-012345\n";
+    let needle_sha = anamnesis_v2::sha256_bytes(needle);
+    fs::write(small.join("a_match.txt"), needle)?;
+    for i in 0..10usize {
+        fs::write(small.join(format!("z_{i:02}.txt")), "x\n")?;
+    }
+    let (capped_found, capped_visited) = anamnesis_v2::find_relocated_file_in_scope_counted(
+        &small,
+        &[],
+        needle.len() as u64,
+        &needle_sha,
+        5,
+    )?;
+    assert!(
+        capped_found.is_none(),
+        "must discard tentative match when budget exhausts before full scan"
+    );
+    assert_eq!(capped_visited, 5, "must not pull entry #(max_entries + 1)");
+    Ok(())
+}
+
+#[test]
+fn empty_file_and_fresh_bank_enforce_0600_on_main_wal_and_shm() -> Result<()> {
+    let tmp = TempDir::new("wal-perms")?;
+    let docs = tmp.0.join("docs");
+    fs::create_dir_all(&docs)?;
+    fs::write(docs.join("a.md"), "alpha beta gamma wal perm test\n")?;
+
+    let assert_all_0600 = |path: &Path| -> Result<()> {
+        for candidate in [
+            path.to_path_buf(),
+            PathBuf::from(format!("{}-wal", path.display())),
+            PathBuf::from(format!("{}-shm", path.display())),
+        ] {
+            if candidate.exists() {
+                let mode = fs::metadata(&candidate)?.permissions().mode() & 0o777;
+                assert_eq!(
+                    mode, 0o600,
+                    "expected 0600 on {}, got {:o}",
+                    candidate.display(),
+                    mode
+                );
+            }
+        }
+        Ok(())
+    };
+
+    // Path 1: brand-new file
+    let fresh = tmp.0.join("fresh.bank");
+    let b1 = Bank::open_or_create(&fresh)?;
+    b1.add_fs_leaf("docs", &docs, &[])?;
+    b1.sync_bank("docs")?;
+    assert_all_0600(&fresh)?;
+    drop(b1);
+
+    // Path 2: pre-existing 0-byte 0644 file
+    let empty = tmp.0.join("empty.bank");
+    fs::write(&empty, b"")?;
+    fs::set_permissions(&empty, fs::Permissions::from_mode(0o644))?;
+    let b2 = Bank::open_or_create(&empty)?;
+    b2.add_fs_leaf("docs", &docs, &[])?;
+    b2.sync_bank("docs")?;
+    assert_all_0600(&empty)?;
+    drop(b2);
+
     Ok(())
 }
 

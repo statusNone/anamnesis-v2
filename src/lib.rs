@@ -56,10 +56,10 @@ pub use jepa_v5::{
     SEALED_JEPA_V5_F16_SHA256, SEALED_JEPA_V5_F32_SHA256,
 };
 pub use rosetta::{
-    cholesky_solve, discover_passport, jacobi_symmetric_eigen, load_hub_anchors_f16,
-    load_public_anchors, model_fingerprint_hex, orthogonal_polar_factor, passport_filename,
-    public_anchors_sha256, save_passport_f16, solve_procrustes, solve_ridge, CoralTransform,
-    HUB_ANCHORS_DIM, HUB_ANCHORS_F16_BYTES,
+    cholesky_solve, decode_hub_anchors_f16_bytes, discover_passport, jacobi_symmetric_eigen,
+    load_hub_anchors_f16, load_public_anchors, model_fingerprint_hex, orthogonal_polar_factor,
+    passport_filename, public_anchors_sha256, save_passport_f16, solve_procrustes, solve_ridge,
+    CoralTransform, HUB_ANCHORS_DIM, HUB_ANCHORS_F16_BYTES,
 };
 pub use telemetry::{default_state_telemetry_path, StateReadRecord, StateTelemetryLog};
 pub use bm25::{Bm25Config, Bm25Index, Bm25Sidecar, RrfConfig};

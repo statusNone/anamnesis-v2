@@ -228,6 +228,12 @@ pub fn decode_u16_f16_bytes_strict(
     }
     let out = decode_u16_f16_bytes(bytes);
     for &bits in &out {
+        // Check raw FP16 exponent bits directly because `f16_to_f32` maps exp == 31 to 0.0.
+        if ((bits >> 10) & 0x1f) == 0x1f {
+            return Err(crate::error::Error::CorruptFormat(format!(
+                "non-finite FP16 scalar 0x{bits:04x} in {label}"
+            )));
+        }
         let f = f16_to_f32(bits);
         if !f.is_finite() {
             return Err(crate::error::Error::CorruptFormat(format!(

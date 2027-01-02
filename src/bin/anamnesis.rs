@@ -277,6 +277,7 @@ fn run() -> Result<()> {
             "--backend-lib" if cmd == "setup" => backend_lib_override = Some(value()?),
             "--backend-symbol" if cmd == "setup" => backend_symbol_override = Some(value()?),
             "--threads" if cmd == "setup" => o.threads = value()?.parse()?,
+            "--wsig-layer" if cmd == "setup" => wsig_layer_override = Some(value()?.parse::<u32>()?),
             _ if cmd == "setup" => return Err(format!("unknown setup option {arg}").into()),
             "--paths" if cmd == "models" => paths = true,
             _ if cmd == "models" => return Err(format!("unknown models option {arg}").into()),
@@ -346,6 +347,9 @@ fn run() -> Result<()> {
                 bsym.as_deref(),
                 &models_dir,
                 o.threads,
+                wsig_layer_override,
+                cfg.wsig_layer_pinned || wsig_layer_override.is_some(),
+                Some(&cfg.profiles_dir),
             )?;
             println!(
                 "✓ calibrated Rosetta passport {} ({n_anchors} public anchors, mean_cos={mean_cos:.4})",

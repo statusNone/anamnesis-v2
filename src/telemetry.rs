@@ -115,16 +115,10 @@ impl StateTelemetryLog {
     /// and enforcing strict `0600` file permissions and `O_NOFOLLOW`.
     pub fn append(&self, rec: &StateReadRecord) -> Result<()> {
         if let Some(parent) = self.path.parent() {
-            if !parent.as_os_str().is_empty() && !parent.exists() {
-                use std::os::unix::fs::DirBuilderExt;
-                fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(parent)
-                    .map_err(|e| Error::Io {
-                        context: format!("create telemetry dir {}", parent.display()),
-                        detail: e.to_string(),
-                    })?;
+            if !parent.as_os_str().is_empty()
+                && !matches!(parent.to_str(), Some("/" | "/tmp" | "/var/tmp"))
+            {
+                crate::jepa_v5::ensure_private_dir(parent)?;
             }
         }
         let mut f = OpenOptions::new()

@@ -73,7 +73,7 @@ use std::{
     time::{Duration, Instant},
 };
 #[path = "profile.rs"]
-mod profile;
+pub(super) mod profile;
 pub type Messages = Vec<(String, String)>;
 /// Keeps `kv` before `_lib` on both stock and plugin paths so drop order is
 /// structurally unbreakable across `Engine::open` (including early `?` returns).
@@ -600,15 +600,24 @@ impl Engine {
                 anamnesis_v2::discover_jepa_v5_or_bundled(models_cache.as_deref(), true)?;
             Some(std::sync::Arc::new(model))
         };
+        let active_wsig_layer = kv.model_info().ok().map(|m| m.resolved_wsig_layer);
         let rosetta_passport = if opts.no_rosetta {
             None
         } else {
             models_cache.as_deref().and_then(|dir| {
                 let hash = anamnesis_v2::model_fingerprint_hex(Path::new(&opts.model)).ok()?;
-                anamnesis_v2::discover_passport(dir, &hash)
-                    .ok()
-                    .flatten()
-                    .map(|(_, m)| std::sync::Arc::new(m))
+                let (path, map) = anamnesis_v2::discover_passport(dir, &hash).ok().flatten()?;
+                if let Some(active) = active_wsig_layer {
+                    if !passport_matches_layer(map.source_spine(), active) {
+                        eprintln!(
+                            "[rosetta] warning: skipping passport {} (spine {} disagrees with active L{active}); re-run `anamnesis setup --rosetta`",
+                            super::ui::path(&path),
+                            super::ui::safe(map.source_spine())
+                        );
+                        return None;
+                    }
+                }
+                Some(std::sync::Arc::new(map))
             })
         };
         lib.jepa_v5 = jepa_v5.clone();
@@ -2281,6 +2290,15 @@ fn calibrate(cfg: &mut Config) -> Result<(i32, String)> {
     Ok((value("bokeh_delta")?, report.to_owned()))
 }
 
+pub(super) fn parse_spine_layer(source_spine: &str) -> Option<u32> {
+    let (_, tail) = source_spine.rsplit_once(":L")?;
+    tail.parse::<u32>().ok()
+}
+
+pub(super) fn passport_matches_layer(source_spine: &str, active_wsig_layer: u32) -> bool {
+    parse_spine_layer(source_spine) == Some(active_wsig_layer)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -2634,5 +2652,18 @@ mod tests {
         assert!(appended.is_char_boundary(s) && appended.is_char_boundary(e), "split UTF-8 codepoint!");
         assert!(win >= e.saturating_sub(s));
         assert!(span.is_some());
+    }
+
+    #[test]
+    fn passport_layer_parity_rejects_mismatched_and_untagged_spines() {
+        assert_eq!(super::parse_spine_layer("model:abc123:L12"), Some(12));
+        assert_eq!(super::parse_spine_layer("model:abc123:L9"), Some(9));
+        assert_eq!(super::parse_spine_layer("model:abc123"), None);
+        assert_eq!(super::parse_spine_layer("model:abc123:Lbad"), None);
+
+        assert!(super::passport_matches_layer("model:abc123:L12", 12));
+        assert!(!super::passport_matches_layer("model:abc123:L23", 12));
+        assert!(!super::passport_matches_layer("model:abc123:L18", 9));
+        assert!(!super::passport_matches_layer("model:abc123", 12));
     }
 }

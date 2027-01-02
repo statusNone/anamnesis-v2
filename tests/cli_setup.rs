@@ -595,3 +595,336 @@ fn setup_rosetta_calibrates_reloads_and_tampered_jepa_fails_closed() -> Result<(
     assert!(!out_bad.status.success(), "tampered JEPA v5 MUST fail closed!\n{}", output(&out_bad));
     Ok(())
 }
+
+fn compile_mock_backend(s: &Sandbox) -> Result<Option<std::path::PathBuf>> {
+    let include_dir = std::path::Path::new("../fovea-kv/include");
+    if !include_dir.is_dir() {
+        return Ok(None);
+    }
+    let so_path = s.0.join("libmock_backend.so");
+    let cc = std::process::Command::new("cc")
+        .args([
+            "-std=c11",
+            "-shared",
+            "-fPIC",
+            "-O2",
+            "-I",
+            include_dir.to_str().ok_or("utf8")?,
+            "-o",
+            so_path.to_str().ok_or("utf8")?,
+            "tests/fixtures/mock_backend.c",
+            "-lm",
+        ])
+        .status()?;
+    assert!(cc.success(), "mock_backend.c failed to compile");
+    Ok(Some(so_path))
+}
+
+fn parse_jsonl_field_f64(line: &str, key: &str) -> Option<f64> {
+    let needle = format!("\"{key}\":");
+    let rest = line.split_once(&needle)?.1;
+    let tok: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E'))
+        .collect();
+    tok.parse::<f64>().ok()
+}
+
+#[test]
+fn r1_r2_r3_exact_match_ranking_bank_z_and_mismatched_passport() -> Result<()> {
+    let s = Sandbox::new()?;
+    let Some(so_path) = compile_mock_backend(&s)? else {
+        return Ok(());
+    };
+    let model_file = s.0.join("mock_model.gguf");
+    fs::write(&model_file, b"GGUF-mock-model-r1-r2-r3-regression-v114")?;
+    let data_home = s.0.join("data");
+    let models_dir = data_home.join("anamnesis/models");
+    let docs = s.0.join("docs");
+    fs::create_dir_all(&docs)?;
+    let doc_a = "Distributed consensus raft quorum leader election snapshot log.";
+    let doc_b = "Ceramic kiln temperature ramp schedule pottery stoneware glaze.";
+    fs::write(docs.join("doc_a.md"), format!("{doc_a}\n"))?;
+    fs::write(docs.join("doc_b.md"), format!("{doc_b}\n"))?;
+    let tel_path = s.0.join("tel_r1.jsonl");
+    s.config(&format!(
+        "model_dirs = []\n\
+         [telemetry]\n\
+         log_states = true\n\
+         path = \"{}\"\n",
+        tel_path.display()
+    ))?;
+
+    // Helper: run `repl` with extra flags, execute `/status` + `/find <query>` + `/quit`.
+    let run_find = |extra: &[&str], query: &str, tel: &std::path::Path| -> Result<(String, String)> {
+        let _ = fs::remove_file(tel);
+        let mut cmd = s.command();
+        cmd.env("XDG_DATA_HOME", &data_home)
+            .args([
+                "repl",
+                "--config",
+                "test.toml",
+                "--model",
+                model_file.to_str().ok_or("utf8")?,
+                "--backend-lib",
+                so_path.to_str().ok_or("utf8")?,
+                "--index",
+                docs.to_str().ok_or("utf8")?,
+                "--temp",
+                "0",
+            ])
+            .args(extra);
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            writeln!(stdin, "/status\n/find {query}\n/quit")?;
+        }
+        let out = child.wait_with_output()?;
+        let text = output(&out);
+        assert!(out.status.success(), "repl failed:\n{text}");
+        let tel_text = fs::read_to_string(tel).unwrap_or_default();
+        Ok((text, tel_text))
+    };
+
+    // R1 (a): default out-of-the-box `jepa=on` (no passport yet!)
+    let (out_a, tel_a) = run_find(&[], doc_a, &tel_path)?;
+    assert!(out_a.contains("jepa=on") && out_a.contains("rosetta=off"), "{out_a}");
+    let rows_a: Vec<&str> = out_a.lines().filter(|l| l.contains("pack1:")).collect();
+    assert!(!rows_a.is_empty(), "missing /find rows:\n{out_a}");
+    assert!(
+        rows_a[0].contains("doc_a.md"),
+        "R1 (a) jepa=on failed exact match! rows={rows_a:?}\nfull:\n{out_a}"
+    );
+    let score_a = parse_jsonl_field_f64(tel_a.trim(), "csls_score").unwrap_or(-99.0);
+    assert!(score_a > 0.5, "R1 (a) expected dense_score > 0.5, got {score_a} in {tel_a}");
+
+    // Calibrate Rosetta passport (`jepa=on + rosetta=on`).
+    let mut cal_cmd = s.command();
+    cal_cmd.env("XDG_DATA_HOME", &data_home).args([
+        "setup",
+        "--config",
+        "test.toml",
+        "--rosetta",
+        "--model",
+        model_file.to_str().ok_or("utf8")?,
+        "--backend-lib",
+        so_path.to_str().ok_or("utf8")?,
+        "--models-dir",
+        models_dir.to_str().ok_or("utf8")?,
+    ]);
+    let cal_out = cal_cmd.output()?;
+    assert!(cal_out.status.success(), "{}", output(&cal_out));
+
+    // R1 (b): `jepa=on + rosetta=on`
+    let (out_b, tel_b) = run_find(&[], doc_a, &tel_path)?;
+    assert!(out_b.contains("jepa=on") && out_b.contains("rosetta=on"), "{out_b}");
+    let rows_b: Vec<&str> = out_b.lines().filter(|l| l.contains("pack1:")).collect();
+    assert!(
+        rows_b.first().is_some_and(|r| r.contains("doc_a.md")),
+        "R1 (b) jepa+rosetta failed exact match! rows={rows_b:?}\nfull:\n{out_b}"
+    );
+    let score_b = parse_jsonl_field_f64(tel_b.trim(), "csls_score").unwrap_or(-99.0);
+    assert!(score_b > 0.5, "R1 (b) expected dense_score > 0.5, got {score_b} in {tel_b}");
+
+    // R1 (c): `--no-jepa --no-rosetta`
+    let (out_c, tel_c) = run_find(&["--no-jepa", "--no-rosetta"], doc_a, &tel_path)?;
+    assert!(out_c.contains("jepa=off") && out_c.contains("rosetta=off"), "{out_c}");
+    let rows_c: Vec<&str> = out_c.lines().filter(|l| l.contains("pack1:")).collect();
+    assert!(
+        rows_c.first().is_some_and(|r| r.contains("doc_a.md")),
+        "R1 (c) --no-jepa failed exact match! rows={rows_c:?}\nfull:\n{out_c}"
+    );
+    let score_c = parse_jsonl_field_f64(tel_c.trim(), "csls_score").unwrap_or(-99.0);
+    assert!(score_c > 0.5, "R1 (c) expected dense_score > 0.5, got {score_c} in {tel_c}");
+
+    // R3: mismatched-layer `.anmx` passport (L99 vs mock backend L1) MUST NOT be applied!
+    let fp = anamnesis_v2::model_fingerprint_hex(&model_file)?;
+    let d = anamnesis_v2::HUB_ANCHORS_DIM;
+    let mut eye_flat = vec![0.0f32; d * d];
+    for i in 0..d {
+        eye_flat[i * d + i] = 1.0;
+    }
+    let bad_map = anamnesis_v2::ProcrustesMap::new(
+        d,
+        format!("model:{fp}:L99"),
+        "hub:qwen3_4b_l12".into(),
+        eye_flat,
+    )?;
+    anamnesis_v2::save_passport_f16(&bad_map, &models_dir, &fp)?;
+    let (out_mm, _) = run_find(&[], doc_a, &tel_path)?;
+    assert!(
+        out_mm.contains("rosetta=off") && out_mm.contains("disagrees with active L1"),
+        "R3 mismatched-layer passport was silently applied!\n{out_mm}"
+    );
+
+    // R1 + R2: `.bank` FS (`TextSketch512`) exact match scores positive `z_score > 0`
+    // and crisp 3-doc bank + noisy 50-doc bridged bank never returns lower-z ahead of higher-z!
+    let crisp_dir = s.0.join("crisp");
+    let noisy_dir = s.0.join("noisy");
+    fs::create_dir_all(&crisp_dir)?;
+    fs::create_dir_all(&noisy_dir)?;
+    fs::write(crisp_dir.join("c1.md"), format!("{doc_a}\n"))?;
+    fs::write(crisp_dir.join("c2.md"), "Distributed consensus raft quorum append entries heartbeat.\n")?;
+    fs::write(crisp_dir.join("c3.md"), "Distributed consensus raft quorum term vote persistence.\n")?;
+    for i in 0..50 {
+        fs::write(
+            noisy_dir.join(format!("n{i:02}.md")),
+            format!(
+                "Distributed consensus raft quorum generic noisy filler shard topic_{i} alpha_{i} beta_{i} gamma_{i}.\n"
+            ),
+        )?;
+    }
+    let bank_path = s.0.join("r2.bank");
+    let bank = anamnesis_v2::Bank::open_or_create(&bank_path)?;
+    bank.add_fs_leaf("crisp", &crisp_dir, &[])?;
+    bank.add_fs_leaf("noisy", &noisy_dir, &[])?;
+    bank.sync_all()?;
+    drop(bank);
+
+    let tel_bank = s.0.join("tel_bank.jsonl");
+    let mut bcmd = s.command();
+    bcmd.env("XDG_DATA_HOME", &data_home).args([
+        "repl",
+        "--config",
+        "test.toml",
+        "--model",
+        model_file.to_str().ok_or("utf8")?,
+        "--backend-lib",
+        so_path.to_str().ok_or("utf8")?,
+        "--bank",
+        bank_path.to_str().ok_or("utf8")?,
+        "--no-rosetta",
+        "--temp",
+        "0",
+        "--log-states",
+    ]);
+    s.config(&format!(
+        "model_dirs = []\n\
+         [telemetry]\n\
+         log_states = true\n\
+         path = \"{}\"\n",
+        tel_bank.display()
+    ))?;
+    let mut bchild = bcmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = bchild.stdin.take() {
+        writeln!(stdin, "/find {doc_a}\n/quit")?;
+    }
+    let bout = bchild.wait_with_output()?;
+    let btext = output(&bout);
+    assert!(bout.status.success(), "{btext}");
+    let btel = fs::read_to_string(&tel_bank)?;
+    let bz = parse_jsonl_field_f64(btel.trim(), "z_score").unwrap_or(-99.0);
+    assert!(
+        bz > 0.0,
+        "R1 `.bank` exact TextSketch match MUST score z_score > 0 (got {bz})!\ntel={btel}\nout={btext}"
+    );
+    let brows: Vec<&str> = btext
+        .lines()
+        .filter(|l| l.contains("crisp:") || l.contains("noisy:"))
+        .collect();
+    assert!(
+        brows.first().is_some_and(|r| r.contains("crisp:c1.md")),
+        "R2 crisp exact match c1.md must rank #1! rows={brows:?}\nfull:\n{btext}"
+    );
+    Ok(())
+}
+
+#[test]
+fn n3_live_utf8_eof_append_pan_down_up() -> Result<()> {
+    let s = Sandbox::new()?;
+    let Some(so_path) = compile_mock_backend(&s)? else {
+        return Ok(());
+    };
+    let model_file = s.0.join("mock_model.gguf");
+    fs::write(&model_file, b"GGUF-mock-model-n3-utf8-pan-v114")?;
+    let docs = s.0.join("docs");
+    fs::create_dir_all(&docs)?;
+    let log_file = docs.join("utf8.log");
+    fs::write(
+        &log_file,
+        "line 1 alpha header\nline 2 beta record\nline 3 gamma café\nline 4 delta résumé\n",
+    )?;
+    let data_home = s.0.join("data");
+    s.config("model_dirs = []\n")?;
+
+    let mut cmd = s.command();
+    cmd.env("XDG_DATA_HOME", &data_home).args([
+        "repl",
+        "--config",
+        "test.toml",
+        "--model",
+        model_file.to_str().ok_or("utf8")?,
+        "--backend-lib",
+        so_path.to_str().ok_or("utf8")?,
+        "--index",
+        docs.to_str().ok_or("utf8")?,
+        "--no-rosetta",
+        "--no-color",
+        "--temp",
+        "0",
+    ]);
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().ok_or("stdin")?;
+    let mut stdout = std::io::BufReader::new(child.stdout.take().ok_or("stdout")?);
+    use std::io::BufRead;
+    let read_until = |reader: &mut dyn BufRead, needle: &str| -> Result<String> {
+        let mut collected = String::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 {
+                return Err(format!("unexpected EOF waiting for {needle:?}: {collected}").into());
+            }
+            collected.push_str(&line);
+            if line.contains(needle) {
+                return Ok(collected);
+            }
+        }
+    };
+
+    writeln!(stdin, "/mount utf8.log")?;
+    stdin.flush()?;
+    let _ = read_until(&mut stdout, "utf8.log")?;
+
+    // Append multi-byte UTF-8 lines directly to EOF while tab is mounted.
+    let mut f = fs::OpenOptions::new().append(true).open(&log_file)?;
+    writeln!(f, "line 5 café — 🚀✨ 日本語")?;
+    writeln!(f, "line 6 अंतिम — ΩΔΦ")?;
+    f.sync_all()?;
+    drop(f);
+
+    writeln!(stdin, "/down 60")?;
+    stdin.flush()?;
+    let down_out = read_until(&mut stdout, "lines ")?;
+    assert!(
+        down_out.contains("lines 1-6 of 6"),
+        "expected updated 6-line span after /down:\n{down_out}"
+    );
+
+    writeln!(stdin, "/up 60")?;
+    stdin.flush()?;
+    // Wait for /up response (either another `lines ` pan or `already at top of document`)
+    let mut up_line = String::new();
+    stdout.read_line(&mut up_line)?;
+    assert!(
+        up_line.contains("already at top of document") || up_line.contains("lines "),
+        "unexpected /up response:\n{up_line}"
+    );
+
+    writeln!(stdin, "/quit")?;
+    stdin.flush()?;
+    let out = child.wait_with_output()?;
+    assert!(out.status.success(), "{}", output(&out));
+    Ok(())
+}

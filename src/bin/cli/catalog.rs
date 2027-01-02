@@ -124,6 +124,8 @@ pub struct Library {
     pub hybrid_lexical: bool,
     pub mounted_pages: BTreeMap<String, ([u8; 32], u32)>,
     pub pack_anchor_rows: BTreeMap<String, BTreeMap<PointerId, Vec<[f32; JEPA_DIM]>>>,
+    pub pack_wpk256:
+        BTreeMap<String, BTreeMap<PointerId, [f32; anamnesis_v2::BANK_V2_WPK_DIM]>>,
 }
 #[derive(Default)]
 pub struct Mounts {
@@ -630,12 +632,12 @@ pub(super) fn extract_anchor_wsig(kv: &mut FoveaKv, text: &str) -> Result<Vec<f3
     signature(kv, text)?.ok_or_else(|| "anchor produced empty signature".into())
 }
 
-fn transform_wpk_through_stack(
-    raw_vec: &[f32],
+fn transform_wpk256_through_stack(
+    wpk_in: &[f32; anamnesis_v2::BANK_V2_WPK_DIM],
     rosetta: Option<&anamnesis_v2::ProcrustesMap>,
     jepa: Option<&anamnesis_v2::JepaV5Projector>,
 ) -> [f32; JEPA_DIM] {
-    let mut wpk = anamnesis_v2::to_wpk256_unit(raw_vec);
+    let mut wpk = *wpk_in;
     if let Some(map) = rosetta {
         if map.dim() == anamnesis_v2::BANK_V2_WPK_DIM {
             if let Ok(mapped) = map.map_forward(&wpk) {
@@ -690,7 +692,9 @@ fn signature(kv: &mut FoveaKv, text: &str) -> Result<Option<Vec<f32>>> {
     Ok(Some(mean_wsig_text(kv, &chunk)?))
 }
 
-fn file_anchors(kv: &mut FoveaKv, text: &str) -> Result<Option<Vec<[f32; JEPA_DIM]>>> {
+type AnchorWpkPair = (Vec<[f32; JEPA_DIM]>, [f32; anamnesis_v2::BANK_V2_WPK_DIM]);
+
+fn file_anchors(kv: &mut FoveaKv, text: &str) -> Result<Option<AnchorWpkPair>> {
     require_wsig(kv)?;
     let ids = kv.tokenize(text, false)?;
     if ids.is_empty() {
@@ -698,11 +702,13 @@ fn file_anchors(kv: &mut FoveaKv, text: &str) -> Result<Option<Vec<[f32; JEPA_DI
     }
     let ranges = anchor_token_ranges(ids.len(), ANCHOR_WINDOW_TOKENS, MAX_LIVE_SUB_ANCHORS);
     let mut anchors = Vec::with_capacity(ranges.len());
+    let mut primary_wpk: Option<[f32; anamnesis_v2::BANK_V2_WPK_DIM]> = None;
     if ranges.len() == 1 && ranges[0] == (0, ids.len()) {
         let wsig = mean_wsig_text(kv, text)?;
         let projected = project_wsig_to_jepa512(&wsig);
         anchors.push(f16_to_unit_f32(&projected));
-        return Ok(Some(anchors));
+        let wpk = anamnesis_v2::to_wpk256_unit(&wsig);
+        return Ok(Some((anchors, wpk)));
     }
     for (s, e) in ranges {
         let slice = kv.detokenize(&ids[s..e])?;
@@ -710,15 +716,21 @@ fn file_anchors(kv: &mut FoveaKv, text: &str) -> Result<Option<Vec<[f32; JEPA_DI
             continue;
         }
         let wsig = mean_wsig_text(kv, &slice)?;
+        if primary_wpk.is_none() {
+            primary_wpk = Some(anamnesis_v2::to_wpk256_unit(&wsig));
+        }
         let projected = project_wsig_to_jepa512(&wsig);
         anchors.push(f16_to_unit_f32(&projected));
     }
-    if anchors.is_empty() {
+    let wpk = if let Some(w) = primary_wpk {
+        w
+    } else {
         let wsig = mean_wsig_text(kv, text)?;
         let projected = project_wsig_to_jepa512(&wsig);
         anchors.push(f16_to_unit_f32(&projected));
-    }
-    Ok(Some(anchors))
+        anamnesis_v2::to_wpk256_unit(&wsig)
+    };
+    Ok(Some((anchors, wpk)))
 }
 
 fn build_live_anchor_bank(
@@ -1032,6 +1044,7 @@ impl Library {
         let mut dirs = vec![root.clone()];
         let mut index = PointerIndex::new();
         let mut anchor_map = BTreeMap::new();
+        let mut wpk_map = BTreeMap::new();
         while let Some(dir) = dirs.pop() {
             let entries = if dir == root {
                 fs::read_dir(&dir)?
@@ -1089,7 +1102,15 @@ impl Library {
                         }
                         Err(e) => return Err(e.into()),
                     };
-                add_record(kv, &mut index, &mut anchor_map, rel, &bytes, hint)?;
+                add_record(
+                    kv,
+                    &mut index,
+                    &mut anchor_map,
+                    &mut wpk_map,
+                    rel,
+                    &bytes,
+                    hint,
+                )?;
             }
         }
         if let Some(bank) = build_live_anchor_bank(&index, &anchor_map)? {
@@ -1099,7 +1120,8 @@ impl Library {
         self.catalog
             .mount_live_index(pack_id.clone(), &root, index)?;
         self.pack_roots.insert(pack_id.clone(), root);
-        self.pack_anchor_rows.insert(pack_id, anchor_map);
+        self.pack_anchor_rows.insert(pack_id.clone(), anchor_map);
+        self.pack_wpk256.insert(pack_id, wpk_map);
         Ok(())
     }
     pub fn ingest(&mut self, kv: &mut FoveaKv, path: &Path, dir_only: bool) -> Result<()> {
@@ -1125,7 +1147,16 @@ impl Library {
         let (bytes, hint) = policy.read_all_under_root_bounded(ROOT_WORKSPACE, name, FILE_CAP)?;
         let mut index = PointerIndex::new();
         let mut anchor_map = BTreeMap::new();
-        if !add_record(kv, &mut index, &mut anchor_map, name, &bytes, hint)? {
+        let mut wpk_map = BTreeMap::new();
+        if !add_record(
+            kv,
+            &mut index,
+            &mut anchor_map,
+            &mut wpk_map,
+            name,
+            &bytes,
+            hint,
+        )? {
             return Err("expected non-empty UTF-8 text".into());
         }
         if let Some(bank) = build_live_anchor_bank(&index, &anchor_map)? {
@@ -1135,7 +1166,8 @@ impl Library {
         self.catalog
             .mount_live_index(pack_id.clone(), &root, index)?;
         self.pack_roots.insert(pack_id.clone(), root);
-        self.pack_anchor_rows.insert(pack_id, anchor_map);
+        self.pack_anchor_rows.insert(pack_id.clone(), anchor_map);
+        self.pack_wpk256.insert(pack_id, wpk_map);
         Ok(())
     }
     pub fn entries(&self) -> Vec<PageEntry> {
@@ -1322,8 +1354,10 @@ impl Library {
             blocked_mounts,
         }
     }
+    #[allow(clippy::too_many_arguments)]
     fn rank_in_with_mode(
         catalog: &PackCatalog,
+        pack_wpk256: &BTreeMap<String, BTreeMap<PointerId, [f32; anamnesis_v2::BANK_V2_WPK_DIM]>>,
         kv: &mut FoveaKv,
         q: &str,
         hybrid_lexical: bool,
@@ -1339,16 +1373,25 @@ impl Library {
             return Ok((Vec::new(), Default::default(), None));
         };
         let raw_wpk_norm = unit_l2_norm(&v);
-        let mut q_wpk256 = anamnesis_v2::to_wpk256_unit(&v);
-        if let Some(map) = rosetta {
-            if map.dim() == anamnesis_v2::BANK_V2_WPK_DIM {
-                if let Ok(mapped) = map.map_forward(&q_wpk256) {
-                    q_wpk256 = anamnesis_v2::to_wpk256_unit(&mapped);
-                }
-            }
-        }
+        // Keep query representations strictly separated by document source tag:
+        // - `q_wpk256_native`: raw `n_embd`-D `wsig` folded to 256-D (matches `pack_wpk256` & Rosetta).
+        // - `q_jl_wpk256`: `JL512(wsig)` folded to 256-D (matches older `WsigProjected512` records & bank JL512).
+        // - `q_sketch_wpk256`: `text_to_jepa512_sketch(q)` folded to 256-D (matches offline `TextSketch512` `.bank` leaves).
+        let q_wpk256_native = anamnesis_v2::to_wpk256_unit(&v);
+        let q_jl_f32: Vec<f32> = project_wsig_to_jepa512(&v)
+            .iter()
+            .map(|&b| f16_to_f32(b))
+            .collect();
+        let q_jl_wpk256 = anamnesis_v2::to_wpk256_unit(&q_jl_f32);
+        let q_sketch_f32: Vec<f32> = text_to_jepa512_sketch(q)
+            .iter()
+            .map(|&b| f16_to_f32(b))
+            .collect();
+        let q_sketch_wpk256 = anamnesis_v2::to_wpk256_unit(&q_sketch_f32);
         let use_stack = jepa.is_some() || rosetta.is_some();
-        let q_stack = use_stack.then(|| transform_wpk_through_stack(&v, rosetta, jepa));
+        let q_hub_native = use_stack.then(|| transform_wpk256_through_stack(&q_wpk256_native, rosetta, jepa));
+        let q_hub_jl = use_stack.then(|| transform_wpk256_through_stack(&q_jl_wpk256, None, jepa));
+        let q_hub_sketch = use_stack.then(|| transform_wpk256_through_stack(&q_sketch_wpk256, None, jepa));
         let shortlist_k = SHORTLIST_K.min(total);
         let dense_hits = catalog.search_packs_with_mode(
             q,
@@ -1394,22 +1437,61 @@ impl Library {
         if hits.len() > shortlist_k && !hybrid_lexical {
             hits.truncate(shortlist_k);
         }
-        // Apply Rosetta passport -> JEPA v5 projection live when enabled.
-        if let Some(q_emb) = q_stack.as_ref() {
+        // Apply Rosetta passport -> JEPA v5 projection live in a matched 256-D space per `jepa_source_tag`.
+        if use_stack {
             for h in &mut hits {
                 if let Some(rec) = catalog
                     .pack(&h.id.pack_id)
                     .and_then(|p| p.index().get(&h.id.pointer_id))
                 {
-                    let doc_f32: Vec<f32> = rec.jepa_512.iter().map(|&b| f16_to_f32(b)).collect();
-                    let doc_emb = transform_wpk_through_stack(&doc_f32, rosetta, jepa);
-                    h.dense_score = dot512(q_emb, &doc_emb);
+                    let mut updated_dense = false;
+                    match rec.jepa_source_tag {
+                        JepaSourceTag::WsigProjected512 => {
+                            if let Some(doc_wpk) = pack_wpk256
+                                .get(&h.id.pack_id)
+                                .and_then(|m| m.get(&h.id.pointer_id))
+                            {
+                                if let Some(q_emb) = q_hub_native.as_ref() {
+                                    let doc_emb = transform_wpk256_through_stack(doc_wpk, rosetta, jepa);
+                                    h.dense_score = dot512(q_emb, &doc_emb);
+                                    updated_dense = true;
+                                }
+                            } else if let Some(q_emb) = q_hub_jl.as_ref() {
+                                // Backward compatibility for older packs without cached native 256-D W_PK:
+                                // fold both query and doc from JL512 without applying model-space Rosetta.
+                                let doc_f32: Vec<f32> = rec.jepa_512.iter().map(|&b| f16_to_f32(b)).collect();
+                                let doc_wpk = anamnesis_v2::to_wpk256_unit(&doc_f32);
+                                let doc_emb = transform_wpk256_through_stack(&doc_wpk, None, jepa);
+                                h.dense_score = dot512(q_emb, &doc_emb);
+                                updated_dense = true;
+                            }
+                        }
+                        JepaSourceTag::TextSketch512 => {
+                            // Never compare neural `wsig` or model-space Rosetta against offline TextSketch vectors.
+                            if let Some(q_emb) = q_hub_sketch.as_ref() {
+                                let doc_f32: Vec<f32> = rec.jepa_512.iter().map(|&b| f16_to_f32(b)).collect();
+                                let doc_wpk = anamnesis_v2::to_wpk256_unit(&doc_f32);
+                                let doc_emb = transform_wpk256_through_stack(&doc_wpk, None, jepa);
+                                h.dense_score = dot512(q_emb, &doc_emb);
+                                updated_dense = true;
+                            }
+                        }
+                        JepaSourceTag::GoodViewJepa512 => {}
+                    }
+                    // Keep displayed `/find` score column consistent with live JEPA/Rosetta dense_score
+                    // on non-bank shelves (wide-net scoring overwrites `h.z_score` below when active).
+                    if updated_dense && !hybrid_lexical {
+                        h.z_score = f64::from(h.dense_score);
+                    }
                 }
             }
         }
         // Additive Wide-Net scoring pass using in-RAM BankRuntimeIndex (zero hot-path SQL!).
+        // Centroids and delta_w stored in `.bank` files are always unrotated `to_wpk256_unit(rec.jepa_512)`,
+        // so query, doc, centroid, and delta_w ALL stay in the exact same unrotated native space.
         let mut wide_hits_by_id: BTreeMap<PackPointerId, anamnesis_v2::WideNetHit> =
             BTreeMap::new();
+        let mut winning_is_text_sketch = false;
         if let Some(rt) = bank_runtime.filter(|r| !r.basins.is_empty()) {
             let mut active_slot_by_basin: BTreeMap<&str, usize> = BTreeMap::new();
             let mut active_i = 0usize;
@@ -1419,7 +1501,8 @@ impl Library {
                     active_i += 1;
                 }
             }
-            let mut wn_cands = Vec::with_capacity(hits.len());
+            let mut wn_sketch_cands = Vec::new();
+            let mut wn_jl_cands = Vec::new();
             let mut id_by_pkey: BTreeMap<String, PackPointerId> = BTreeMap::new();
             for h in &hits {
                 let Some(pack) = catalog.pack(&h.id.pack_id) else {
@@ -1446,14 +1529,7 @@ impl Library {
                 };
                 let pkey = format!("{bank_id}|{rel_path}|{byte_start}|{byte_end}");
                 let doc_f32: Vec<f32> = rec.jepa_512.iter().map(|&b| f16_to_f32(b)).collect();
-                let mut doc_wpk = anamnesis_v2::to_wpk256_unit(&doc_f32);
-                if let Some(map) = rosetta {
-                    if map.dim() == anamnesis_v2::BANK_V2_WPK_DIM {
-                        if let Ok(mapped) = map.map_forward(&doc_wpk) {
-                            doc_wpk = anamnesis_v2::to_wpk256_unit(&mapped);
-                        }
-                    }
-                }
+                let doc_wpk = anamnesis_v2::to_wpk256_unit(&doc_f32);
                 let (basin_id, basin_centroid, delta_w, mu_cos, sigma_cos, hub_bias) =
                     if let Some(edge) = rt.pointer_edges.get(&pkey).and_then(|es| es.first()) {
                         let b_opt = rt
@@ -1487,7 +1563,7 @@ impl Library {
                         (None, None, None, 0.0, 0.04, 0.0)
                     };
                 id_by_pkey.insert(pkey.clone(), h.id.clone());
-                wn_cands.push(anamnesis_v2::WideNetCandidate {
+                let cand = anamnesis_v2::WideNetCandidate {
                     pointer_key: pkey,
                     bank_id,
                     basin_id,
@@ -1498,20 +1574,41 @@ impl Library {
                     basin_mu_cos: mu_cos,
                     basin_sigma_cos: sigma_cos,
                     hub_bias,
-                });
+                };
+                match rec.jepa_source_tag {
+                    JepaSourceTag::TextSketch512 => wn_sketch_cands.push(cand),
+                    JepaSourceTag::WsigProjected512 => wn_jl_cands.push(cand),
+                    JepaSourceTag::GoodViewJepa512 => {}
+                }
             }
-            if !wn_cands.is_empty() {
+            if !wn_sketch_cands.is_empty() {
+                winning_is_text_sketch = true;
                 let scored = anamnesis_v2::score_wide_net_additive(
-                    &q_wpk256,
-                    &wn_cands,
+                    &q_sketch_wpk256,
+                    &wn_sketch_cands,
                     f64::NEG_INFINITY,
-                    wn_cands.len(),
+                    wn_sketch_cands.len(),
                 );
                 for wh in scored {
                     if let Some(id) = id_by_pkey.get(&wh.pointer_key) {
                         wide_hits_by_id.insert(id.clone(), wh);
                     }
                 }
+            }
+            if !wn_jl_cands.is_empty() {
+                let scored = anamnesis_v2::score_wide_net_additive(
+                    &q_jl_wpk256,
+                    &wn_jl_cands,
+                    f64::NEG_INFINITY,
+                    wn_jl_cands.len(),
+                );
+                for wh in scored {
+                    if let Some(id) = id_by_pkey.get(&wh.pointer_key) {
+                        wide_hits_by_id.insert(id.clone(), wh);
+                    }
+                }
+            }
+            if !wide_hits_by_id.is_empty() {
                 for h in &mut hits {
                     if let Some(wh) = wide_hits_by_id.get(&h.id) {
                         h.z_score = wh.z_score;
@@ -1590,12 +1687,8 @@ impl Library {
                 return Err(err.into());
             }
         }
-        candidates.sort_by(|(ha, ca, ea), (hb, cb, eb)| {
-            cb.total_cmp(ca)
-                .then_with(|| ea.void_score.total_cmp(&eb.void_score))
-                .then_with(|| hb.dense_score.total_cmp(&ha.dense_score))
-                .then_with(|| ha.id.cmp(&hb.id))
-        });
+        let wide_net_active = !wide_hits_by_id.is_empty();
+        sort_candidates_by_mode(&mut candidates, wide_net_active);
         let (best_cov, mut best_sig) = candidates
             .first()
             .map_or((0.0, signal), |(_, cov, sig)| (*cov, *sig));
@@ -1629,6 +1722,16 @@ impl Library {
             let bank = wh
                 .map(|w| w.bank_id.clone())
                 .unwrap_or_else(|| hit.id.pack_id.clone());
+            let q_telem = if winning_is_text_sketch
+                && catalog
+                    .pack(&hit.id.pack_id)
+                    .and_then(|p| p.index().get(&hit.id.pointer_id))
+                    .is_some_and(|r| r.jepa_source_tag == JepaSourceTag::TextSketch512)
+            {
+                q_sketch_wpk256
+            } else {
+                q_wpk256_native
+            };
             LiveReadTelemetry {
                 bank,
                 basin_id: wh.and_then(|w| w.basin_id.clone()),
@@ -1642,7 +1745,7 @@ impl Library {
                 ema_cos: wh.map(|w| w.raw_cos as f32).unwrap_or(hit.dense_score),
                 gaze_score: *cov,
                 energy_dustbin: sig.void_score,
-                query_wpk256: q_wpk256,
+                query_wpk256: q_telem,
             }
         });
         Ok((
@@ -1742,7 +1845,7 @@ impl Library {
             whole_file: *whole_file,
         };
         let new_pid = PointerId::derive(&new_source, old_rec.birth_role);
-        let Some(anchors) = file_anchors(kv, text)? else {
+        let Some((anchors, wpk)) = file_anchors(kv, text)? else {
             return Err("refreshed file produced zero tokens".into());
         };
         let new_rec = PointerRecord {
@@ -1770,6 +1873,13 @@ impl Library {
             .unwrap_or_default();
         anchor_map.remove(&id.pointer_id);
         anchor_map.insert(new_pid, anchors);
+        let mut wpk_map = self
+            .pack_wpk256
+            .get(&id.pack_id)
+            .cloned()
+            .unwrap_or_default();
+        wpk_map.remove(&id.pointer_id);
+        wpk_map.insert(new_pid, wpk);
         let mut inserted_new = false;
         for rec in pack.index().records() {
             if rec.pointer_id == id.pointer_id || rec.pointer_id == new_pid {
@@ -1812,6 +1922,7 @@ impl Library {
             mode,
         )?;
         self.pack_anchor_rows.insert(id.pack_id.clone(), anchor_map);
+        self.pack_wpk256.insert(id.pack_id.clone(), wpk_map);
         let new_id = PackPointerId {
             pack_id: id.pack_id.clone(),
             pointer_id: new_pid,
@@ -1846,6 +1957,7 @@ impl Library {
         for _ in 0..budget {
             match Self::rank_in_with_mode(
                 &self.catalog,
+                &self.pack_wpk256,
                 kv,
                 q,
                 self.hybrid_lexical,
@@ -1875,6 +1987,7 @@ impl Library {
         }
         let (hits, sig, telem) = Self::rank_in_with_mode(
             &self.catalog,
+            &self.pack_wpk256,
             kv,
             q,
             self.hybrid_lexical,
@@ -2214,6 +2327,7 @@ impl Library {
                     let filtered = self.build_filtered_catalog(&permitted_ids)?;
                     match Self::rank_in_with_mode(
                         &filtered,
+                        &self.pack_wpk256,
                         kv,
                         q,
                         self.hybrid_lexical,
@@ -2262,6 +2376,7 @@ impl Library {
                         let filtered = self.build_filtered_catalog(&permitted_ids)?;
                         let (h, s, telem) = Self::rank_in_with_mode(
                             &filtered,
+                            &self.pack_wpk256,
                             kv,
                             q,
                             self.hybrid_lexical,
@@ -2718,6 +2833,25 @@ impl Library {
     }
 }
 
+fn sort_candidates_by_mode(
+    candidates: &mut [(PackHit, f32, EpistemicVoidSignal)],
+    wide_net_active: bool,
+) {
+    candidates.sort_by(|(ha, ca, ea), (hb, cb, eb)| {
+        cb.total_cmp(ca)
+            .then_with(|| {
+                if wide_net_active {
+                    hb.z_score.total_cmp(&ha.z_score)
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .then_with(|| ea.void_score.total_cmp(&eb.void_score))
+            .then_with(|| hb.dense_score.total_cmp(&ha.dense_score))
+            .then_with(|| ha.id.cmp(&hb.id))
+    });
+}
+
 fn should_delegate_single_doc(total: usize, hits_len: usize, use_z_score_field: bool) -> bool {
     total == 1 || (!use_z_score_field && hits_len == 1)
 }
@@ -2726,6 +2860,7 @@ fn add_record(
     kv: &mut FoveaKv,
     index: &mut PointerIndex,
     anchor_map: &mut BTreeMap<PointerId, Vec<[f32; JEPA_DIM]>>,
+    wpk_map: &mut BTreeMap<PointerId, [f32; anamnesis_v2::BANK_V2_WPK_DIM]>,
     rel: &str,
     bytes: &[u8],
     hint: StatHint,
@@ -2747,11 +2882,12 @@ fn add_record(
     };
     let birth_role = BirthRole::External;
     let pointer_id = PointerId::derive(&source, birth_role);
-    let Some(anchors) = file_anchors(kv, text)? else {
+    let Some((anchors, wpk)) = file_anchors(kv, text)? else {
         return Ok(false);
     };
     let primary_f16 = unit_f32_to_f16(&anchors[0]);
     anchor_map.insert(pointer_id, anchors);
+    wpk_map.insert(pointer_id, wpk);
     index.insert(PointerRecord {
         pointer_id,
         source,
@@ -2965,6 +3101,49 @@ mod tests {
             .expect_err("shrink must fail closed");
         assert!(err.to_string().to_ascii_lowercase().contains("stale"), "{err}");
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn wide_net_sort_prefers_higher_z_score_over_raw_dense() -> Result<()> {
+        let pid = PointerId::derive(
+            &SourceRef::LocalFile {
+                whole_file: true,
+                root_id: ROOT_WORKSPACE.into(),
+                rel_path: "x.md".into(),
+                byte_start: 0,
+                byte_end: 1,
+                expected_sha256: [0; 32],
+            },
+            BirthRole::External,
+        );
+        let make_hit = |pack: &str, dense: f32, z: f64| PackHit {
+            id: PackPointerId {
+                pack_id: pack.into(),
+                pointer_id: pid,
+            },
+            bm25_score: 0.0,
+            dense_score: dense,
+            z_score: z,
+        };
+        let sig = EpistemicVoidSignal::from_scores(0.0, 0.9, 0.0, 1.0, false)?;
+        // Wide-net active: crisp 3-doc basin (z=2.8, dense=0.89) MUST beat noisy 50-doc hub (z=0.4, dense=0.92)!
+        let mut cands = vec![
+            (make_hit("noisy50", 0.92, 0.4), 1.0f32, sig),
+            (make_hit("crisp3", 0.89, 2.8), 1.0f32, sig),
+        ];
+        sort_candidates_by_mode(&mut cands, true);
+        assert_eq!(cands[0].0.id.pack_id, "crisp3");
+        assert_eq!(cands[1].0.id.pack_id, "noisy50");
+
+        // Wide-net inactive: preserve original dense_score fallback ordering.
+        let mut cands_fallback = vec![
+            (make_hit("noisy50", 0.92, 0.4), 1.0f32, sig),
+            (make_hit("crisp3", 0.89, 2.8), 1.0f32, sig),
+        ];
+        sort_candidates_by_mode(&mut cands_fallback, false);
+        assert_eq!(cands_fallback[0].0.id.pack_id, "noisy50");
+        assert_eq!(cands_fallback[1].0.id.pack_id, "crisp3");
         Ok(())
     }
 

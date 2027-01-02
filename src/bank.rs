@@ -1779,8 +1779,10 @@ impl Bank {
             let ptr_prefix = format!("{id}|");
             if self.table_exists("bridges")? {
                 let del_br = self.prepare(
-                    "DELETE FROM bridges WHERE src_id LIKE ?1 || '%' OR dst_id LIKE ?1 || '%' \
-                     OR src_id LIKE ?2 || '%' OR dst_id LIKE ?2 || '%';",
+                    "DELETE FROM bridges WHERE substr(src_id, 1, length(?1)) = ?1 \
+                     OR substr(dst_id, 1, length(?1)) = ?1 \
+                     OR substr(src_id, 1, length(?2)) = ?2 \
+                     OR substr(dst_id, 1, length(?2)) = ?2;",
                 )?;
                 bind_text(del_br.0, 1, &prefix)?;
                 bind_text(del_br.0, 2, &ptr_prefix)?;

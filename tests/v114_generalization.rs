@@ -1027,5 +1027,104 @@ fn b4_b5_b7_m1_m2_m3_audit1_regressions() {
     assert!(!h0.is_empty() && !h1.is_empty());
     assert!(h0.is_disjoint(&h1), "M3 per-basin KeyA2 should separate disjoint docs");
 
+    // R5: Raw FP16 NaN (0x7e00), +Inf (0x7c00), and -Inf (0xfc00) MUST be rejected
+    // in basins.centroid_f16, pointer_basins.delta_w_f16, and hub_anchors_f16 bytes!
+    for (label, bits_hex) in [("nan", "007e"), ("pos_inf", "007c"), ("neg_inf", "00fc")] {
+        let mut blob_hex = String::with_capacity(1024);
+        blob_hex.push_str(bits_hex);
+        for _ in 1..BANK_V2_WPK_DIM {
+            blob_hex.push_str("0000");
+        }
+        let bad_cent = dir.join(format!("r5_cent_{label}.bank"));
+        {
+            let b = Bank::open_or_create(&bad_cent).unwrap();
+            b.add_fs_leaf("pub_a", &pub_a, &[]).unwrap();
+            b.sync_bank("pub_a").unwrap();
+        }
+        let st = Command::new("sqlite3")
+            .arg(&bad_cent)
+            .arg(format!("UPDATE basins SET centroid_f16 = X'{blob_hex}' WHERE rowid = 1;"))
+            .status()
+            .unwrap();
+        assert!(st.success());
+        assert!(
+            Bank::open_readonly(&bad_cent).unwrap().list_basins(None).is_err(),
+            "R5 accepted corrupt FP16 {label} in basins.centroid_f16"
+        );
+
+        let bad_dw = dir.join(format!("r5_dw_{label}.bank"));
+        {
+            let b = Bank::open_or_create(&bad_dw).unwrap();
+            b.add_fs_leaf("pub_a", &pub_a, &[]).unwrap();
+            b.sync_bank("pub_a").unwrap();
+        }
+        let st = Command::new("sqlite3")
+            .arg(&bad_dw)
+            .arg(format!("UPDATE pointer_basins SET delta_w_f16 = X'{blob_hex}' WHERE rowid = 1;"))
+            .status()
+            .unwrap();
+        assert!(st.success());
+        assert!(
+            Bank::open_readonly(&bad_dw).unwrap().list_pointer_basins(None).is_err(),
+            "R5 accepted corrupt FP16 {label} in pointer_basins.delta_w_f16"
+        );
+    }
+    for (label, bad_bits) in [("nan", 0x7e00u16), ("pos_inf", 0x7c00u16), ("neg_inf", 0xfc00u16)] {
+        let mut raw = anamnesis_v2::HUB_ANCHORS_F16_BYTES.to_vec();
+        let le = bad_bits.to_le_bytes();
+        raw[0] = le[0];
+        raw[1] = le[1];
+        assert!(
+            anamnesis_v2::decode_hub_anchors_f16_bytes(&raw).is_err(),
+            "R5 accepted corrupt FP16 {label} in hub anchor bytes"
+        );
+    }
+
+    // N1: Pre-existing 0755 telemetry parent dir tightens to 0700 on append!
+    let tel_dir = dir.join("tel_0755");
+    fs::create_dir_all(&tel_dir).unwrap();
+    fs::set_permissions(&tel_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let tel_path = tel_dir.join("state_reads.jsonl");
+    let tel = StateTelemetryLog::new(&tel_path);
+    tel.append(&StateReadRecord {
+        ts_ms: 1,
+        bank: "pub_a".into(),
+        basin_id: None,
+        wpk_norm: 1.0,
+        csls_score: 0.5,
+        z_score: 1.2,
+        ema_cos: 0.8,
+        gaze_score: 1.0,
+        energy_dustbin: 0.1,
+        mounted: true,
+        outcome: "ok".into(),
+    })
+    .unwrap();
+    assert_eq!(fs::metadata(&tel_dir).unwrap().permissions().mode() & 0o777, 0o700);
+    assert_eq!(fs::metadata(&tel_path).unwrap().permissions().mode() & 0o777, 0o600);
+
+    // N2: Bank::remove_node("a_b") must not treat '_' as a SQL LIKE wildcard matching "axb".
+    let axb = dir.join("axb");
+    let a_b = dir.join("a_b");
+    fs::create_dir_all(&axb).unwrap();
+    fs::create_dir_all(&a_b).unwrap();
+    fs::write(axb.join("x1.md"), format!("{shared} Alpha x beta one.\n")).unwrap();
+    fs::write(axb.join("x2.md"), format!("{shared} Alpha x beta two.\n")).unwrap();
+    fs::write(a_b.join("u1.md"), format!("{shared} Alpha under beta one.\n")).unwrap();
+    fs::write(a_b.join("u2.md"), format!("{shared} Alpha under beta two.\n")).unwrap();
+    let n2_bank = Bank::open_or_create(dir.join("n2.bank")).unwrap();
+    n2_bank.add_fs_leaf("pub_a", &pub_a, &[]).unwrap();
+    n2_bank.add_fs_leaf("axb", &axb, &[]).unwrap();
+    n2_bank.add_fs_leaf("a_b", &a_b, &[]).unwrap();
+    n2_bank.sync_all().unwrap();
+    assert!(n2_bank.remove_node("a_b").unwrap());
+    let surviving_axb = n2_bank
+        .list_bridges(None)
+        .unwrap()
+        .into_iter()
+        .filter(|br| br.src_id.starts_with("axb:") || br.dst_id.starts_with("axb:"))
+        .count();
+    assert!(surviving_axb > 0, "N2 remove_node(a_b) wiped bridges for axb!");
+
     let _ = fs::remove_dir_all(&dir);
 }

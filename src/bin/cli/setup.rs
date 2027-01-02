@@ -324,17 +324,49 @@ fn format_retrieval_section(extra: &mut String, hybrid_lexical: bool) {
     }
 }
 
+fn read_n_layer_hint(model_path: &str) -> Option<u32> {
+    super::tap::metadata_string(model_path, "general.architecture")
+        .ok()
+        .flatten()
+        .and_then(|arch| {
+            let key = format!("{arch}.block_count");
+            super::tap::metadata_u32(model_path, &key).ok().flatten()
+        })
+}
+
+pub(super) fn resolve_rosetta_wsig_layer(
+    cfg_wsig_layer: i32,
+    cli_wsig_layer: Option<u32>,
+    wsig_layer_pinned: bool,
+    using_backend_lib: bool,
+    explicit_profile: bool,
+    n_layer_hint: Option<u32>,
+) -> Result<i32> {
+    super::engine::profile::resolve_wsig_layer(
+        cfg_wsig_layer,
+        cli_wsig_layer,
+        wsig_layer_pinned,
+        using_backend_lib,
+        explicit_profile,
+        n_layer_hint,
+    )
+}
+
 /// Non-interactive Rosetta calibration (`setup --rosetta`):
 /// extracts the active backend's lower-spine `W_PK` representation over the embedded
 /// 64 clean public anchor sentences, solves closed-form Orthogonal Procrustes against
 /// `assets/hub_anchors_f16.bin`, provisions the sealed `1.006 MiB` `JEPA v5` checkpoint,
 /// and saves `<model_fingerprint>.anmx` (`0700` dir, `0600` file).
+#[allow(clippy::too_many_arguments)]
 pub fn calibrate_rosetta(
     model_path: &Path,
     backend_lib: Option<&str>,
     backend_symbol: Option<&str>,
     models_dir: &Path,
     threads: i32,
+    cli_wsig_layer: Option<u32>,
+    wsig_layer_pinned: bool,
+    profiles_dir: Option<&Path>,
 ) -> Result<(PathBuf, usize, f64)> {
     use anamnesis_v2::{
         load_hub_anchors_f16, load_public_anchors, model_fingerprint_hex,
@@ -352,12 +384,38 @@ pub fn calibrate_rosetta(
         .into());
     }
     let model_hash = model_fingerprint_hex(model_path)?;
-    let mut cfg = fovea_kv::Config::new(path_str(model_path)?);
+    let model_str = path_str(model_path)?;
+    let mut cfg = fovea_kv::Config::new(model_str);
     cfg.ngl = 0;
     cfg.n_ctx = 512;
     cfg.band2_ring_cap = 512;
     cfg.band0_sink_cap = 512;
     cfg.threads = threads.max(1);
+    let using_backend_lib = backend_lib.is_some();
+    let explicit_profile = std::env::var_os("FOVEA_KV_PROFILE").is_some_and(|s| !s.is_empty());
+    let n_layer_hint = if !using_backend_lib && !explicit_profile {
+        read_n_layer_hint(model_str)
+    } else {
+        None
+    };
+    if !using_backend_lib {
+        if let Some(pdir) = profiles_dir {
+            let _ = super::engine::profile::load_cached_if_present(
+                &mut cfg,
+                pdir,
+                cli_wsig_layer.is_some() || wsig_layer_pinned,
+                n_layer_hint,
+            )?;
+        }
+    }
+    cfg.wsig_layer = resolve_rosetta_wsig_layer(
+        cfg.wsig_layer,
+        cli_wsig_layer,
+        wsig_layer_pinned,
+        using_backend_lib,
+        explicit_profile,
+        n_layer_hint,
+    )?;
     let (mut kv, _lib_guard) = if let Some(lib_path) = backend_lib {
         let sym = backend_symbol.unwrap_or(super::backend_lib::DEFAULT_BACKEND_SYMBOL);
         let loaded = super::backend_lib::open_backend(lib_path, sym, &cfg)?;
@@ -366,6 +424,9 @@ pub fn calibrate_rosetta(
     } else {
         (fovea_kv::FoveaKv::open(&cfg)?, None)
     };
+    if using_backend_lib && (cfg.gaze_layer >= 0 || cfg.wsig_layer >= 0) {
+        kv.set_backend_layers(cfg.gaze_layer, cfg.wsig_layer)?;
+    }
     let wsig_layer = kv.model_info()?.resolved_wsig_layer;
     let source_spine = format!("model:{model_hash}:L{wsig_layer}");
     let mut src_vecs = Vec::with_capacity(anchors.len());
@@ -425,6 +486,30 @@ mod tests {
         let mut off = String::new();
         format_retrieval_section(&mut off, false);
         assert!(off.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn rosetta_wsig_layer_matches_lower_spine_default_and_pin() -> Result<()> {
+        // Default unpinned real GGUF: resolves lower-spine n_layer / 3 (L12 on 36L, L9 on 28L).
+        assert_eq!(
+            resolve_rosetta_wsig_layer(-1, None, false, false, false, Some(36))?,
+            12
+        );
+        assert_eq!(
+            resolve_rosetta_wsig_layer(-1, None, false, false, false, Some(28))?,
+            9
+        );
+        // Pinned profile preserves its configured layer.
+        assert_eq!(
+            resolve_rosetta_wsig_layer(30, None, true, false, false, Some(36))?,
+            30
+        );
+        // Explicit --wsig-layer wins even when unpinned.
+        assert_eq!(
+            resolve_rosetta_wsig_layer(12, Some(24), false, false, false, Some(36))?,
+            24
+        );
         Ok(())
     }
 }

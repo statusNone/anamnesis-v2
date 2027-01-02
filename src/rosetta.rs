@@ -17,21 +17,29 @@ pub const HUB_ANCHORS_F16_BYTES: &[u8] = include_bytes!("../assets/hub_anchors_f
 /// Expected dimension of each Hub anchor vector.
 pub const HUB_ANCHORS_DIM: usize = 256;
 
-/// Loads the clean paired `256-D` `Qwen3-4B L12` Hub `W_PK` anchor vectors (`64 x 256`).
-pub fn load_hub_anchors_f16() -> Result<Vec<Vec<f32>>> {
+/// Strictly decodes raw little-endian `N x 256` FP16 Hub anchor bytes, rejecting
+/// truncated/misaligned buffers and raw FP16 `NaN`/`±Inf` (`exp == 31`) bit patterns.
+pub fn decode_hub_anchors_f16_bytes(bytes: &[u8]) -> Result<Vec<Vec<f32>>> {
     let row_bytes = HUB_ANCHORS_DIM * 2;
-    if HUB_ANCHORS_F16_BYTES.is_empty() || !HUB_ANCHORS_F16_BYTES.len().is_multiple_of(row_bytes) {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(row_bytes) {
         return Err(Error::CorruptFormat(format!(
             "invalid hub_anchors_f16.bin length: {}",
-            HUB_ANCHORS_F16_BYTES.len()
+            bytes.len()
         )));
     }
-    let count = HUB_ANCHORS_F16_BYTES.len() / row_bytes;
+    let count = bytes.len() / row_bytes;
     let mut out = Vec::with_capacity(count);
-    for chunk in HUB_ANCHORS_F16_BYTES.chunks_exact(row_bytes) {
+    for chunk in bytes.chunks_exact(row_bytes) {
         let mut row = Vec::with_capacity(HUB_ANCHORS_DIM);
         for pair in chunk.as_chunks::<2>().0 {
-            let v = crate::hash::f16_to_f32(u16::from_le_bytes(*pair));
+            let bits = u16::from_le_bytes(*pair);
+            // Check raw FP16 exponent bits directly because `f16_to_f32` maps exp == 31 to 0.0.
+            if ((bits >> 10) & 0x1f) == 0x1f {
+                return Err(Error::CorruptFormat(format!(
+                    "non-finite FP16 scalar 0x{bits:04x} in hub_anchors_f16.bin"
+                )));
+            }
+            let v = crate::hash::f16_to_f32(bits);
             if !v.is_finite() {
                 return Err(Error::CorruptFormat(
                     "non-finite scalar in hub_anchors_f16.bin".into(),
@@ -42,6 +50,11 @@ pub fn load_hub_anchors_f16() -> Result<Vec<Vec<f32>>> {
         out.push(row);
     }
     Ok(out)
+}
+
+/// Loads the clean paired `256-D` `Qwen3-4B L12` Hub `W_PK` anchor vectors (`64 x 256`).
+pub fn load_hub_anchors_f16() -> Result<Vec<Vec<f32>>> {
+    decode_hub_anchors_f16_bytes(HUB_ANCHORS_F16_BYTES)
 }
 
 /// Computes a canonical content-based SHA-256 hex fingerprint (first 16 hex chars)

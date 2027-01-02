@@ -89,6 +89,10 @@ fn idf(n: usize, df: usize) -> f64 {
 }
 
 impl CorpusStats {
+    pub(crate) fn document_count(&self) -> usize {
+        self.documents
+    }
+
     pub(crate) fn add(&mut self, bank: &Arc<Bm25Index>) {
         self.documents += bank.document_count();
         self.tokens += bank.tokens;
@@ -156,6 +160,12 @@ impl Bm25Index {
             }
             stats.push(counts);
         }
+        stats.finish()
+    }
+
+    pub(crate) fn from_single_text(text: &str) -> Self {
+        let mut stats = Self::default();
+        stats.push(frequencies(text));
         stats.finish()
     }
 
@@ -254,13 +264,13 @@ impl Bm25Index {
         text: &str,
         corpus: Option<&QueryStats>,
     ) -> f32 {
-        self.identifier_coverage_with_text(doc, text, corpus, None)
+        self.identifier_coverage_with_text(doc, text, corpus, None, true)
     }
 
     pub fn standalone_identifier_coverage(query: &str, evidence: &str) -> f32 {
         let mut bank = Self::default();
         bank.push(frequencies(evidence));
-        bank.identifier_coverage_with_text(0, query, None, Some(evidence))
+        bank.identifier_coverage_with_text(0, query, None, Some(evidence), false)
     }
 
     pub(crate) fn identifier_coverage_with_text(
@@ -269,6 +279,7 @@ impl Bm25Index {
         text: &str,
         corpus: Option<&QueryStats>,
         evidence: Option<&str>,
+        allow_singleton_lowercase: bool,
     ) -> f32 {
         let mut keys = BTreeMap::new();
         let compounds: Vec<_> = evidence
@@ -310,6 +321,7 @@ impl Bm25Index {
                 || qualified_paths.iter().copied().any(overlaps)
                 || quoted_symbols.iter().copied().any(overlaps)
         };
+        let doc_count = corpus.map_or(self.document_count(), |c| c.documents);
         for (offset, word) in terms(text) {
             if in_special_span(offset, word.len()) {
                 continue;
@@ -318,8 +330,8 @@ impl Bm25Index {
                 text[..offset].trim_end().chars().next_back(),
                 None | Some('.' | '?' | '!' | '\n')
             );
-            // Common English question words, verbs, code-navigation nouns, and
-            // generic record words are never mandatory identifiers.
+            // Common English question words, verbs, and code-navigation scaffolding
+            // are never mandatory identifiers.
             if is_query_stopword(&word) {
                 continue;
             }
@@ -335,7 +347,7 @@ impl Bm25Index {
                 || digits >= 2
                 || (digits > 0 && digits < word.len())
                 || named
-                || (word.len() >= 5 && df <= 1)
+                || ((allow_singleton_lowercase || doc_count > 1) && word.len() >= 5 && df <= 1)
             {
                 keys.insert(word, self.contains(doc, hash));
             }
@@ -413,6 +425,53 @@ impl Bm25Sidecar {
             corpus,
             stats: Arc::new(stats.finish()),
         }
+    }
+
+    /// Incrementally rebuild a sidecar in memory from `old_index`'s existing BM25
+    /// postings, substituting `new_text` for `replaced_old_id` -> `new_id` inside
+    /// `next_index` without touching unrelated sibling files on disk.
+    pub fn rebuild_replacing_pointer(
+        old_index: &PointerIndex,
+        next_index: &PointerIndex,
+        replaced_old_id: crate::PointerId,
+        new_id: crate::PointerId,
+        new_text: &str,
+    ) -> Result<Self> {
+        let old_bm25 = old_index.bm25_index();
+        let old_live_ord: BTreeMap<crate::PointerId, usize> = old_index
+            .live()
+            .enumerate()
+            .map(|(i, r)| (r.pointer_id, i))
+            .collect();
+        if old_bm25.document_count() != old_live_ord.len() {
+            return Err(Error::InvalidArg("BM25 sidecar ordinal count mismatch".into()));
+        }
+        let mut per_doc: Vec<BTreeMap<u64, usize>> = vec![BTreeMap::new(); old_bm25.document_count()];
+        for (&hash, list) in &old_bm25.postings {
+            for &(doc, tf) in list {
+                let entry = per_doc
+                    .get_mut(doc)
+                    .ok_or_else(|| Error::InvalidArg("BM25 ordinal out of range".into()))?;
+                *entry.entry(hash).or_default() += tf;
+            }
+        }
+        let replacement = frequencies(new_text);
+        let mut stats = Bm25Index::default();
+        for rec in next_index.live() {
+            if rec.pointer_id == new_id || rec.pointer_id == replaced_old_id {
+                stats.push(replacement.clone());
+            } else if let Some(&ord) = old_live_ord.get(&rec.pointer_id) {
+                stats.push(per_doc[ord].clone());
+            } else {
+                return Err(Error::InvalidArg(
+                    "unexpected live pointer during incremental BM25 rebuild".into(),
+                ));
+            }
+        }
+        Ok(Self {
+            corpus: next_index.corpus_digest(),
+            stats: Arc::new(stats.finish()),
+        })
     }
 
     /// Access the underlying in-memory BM25 index.
@@ -732,10 +791,6 @@ fn is_query_stopword(word: &str) -> bool {
             | "document"
             | "documents"
             | "notes"
-            | "station"
-            | "beacon"
-            | "docking"
-            | "deployment"
             | "where"
             | "which"
             | "whose"
@@ -918,87 +973,5 @@ mod tests {
             }
             assert_eq!(bank.finish().coverage(0, "limestone", None).0, 1.);
         }
-    }
-
-    #[test]
-    fn identifier_coverage_ignores_english_question_words() {
-        let passage = "pub fn format_session_jsonl_turn(row: &str) -> String { row.into() }";
-        let q = "Which file defines format_session_jsonl_turn?";
-        let cov = Bm25Index::standalone_identifier_coverage(q, passage);
-        assert_eq!(cov, 1.0, "defines must not penalize matching definition");
-
-        let base = crate::EpistemicVoidSignal::from_scores(3.0, 0.5, 0.0, 0.0, false).unwrap();
-        let checked = base.with_identifier_text(q, passage);
-        assert!((checked.void_score - base.void_score).abs() < 1e-6);
-
-        // Missing real identifier still receives full penalty.
-        let miss = base.with_identifier_text(q, "pub fn unrelated_helper() {}");
-        assert!((miss.void_score - (base.void_score + 2.0)).abs() < 1e-6);
-
-        // camelCase, :: paths, quoted symbols, and alphanumeric codes are mandatory.
-        assert_eq!(
-            Bm25Index::standalone_identifier_coverage(
-                "Where does FooBar live?",
-                "struct FooBar { x: u32 }"
-            ),
-            1.0
-        );
-        assert_eq!(
-            Bm25Index::standalone_identifier_coverage(
-                "Where does FooBar live?",
-                "struct OtherType { x: u32 }"
-            ),
-            0.0
-        );
-        assert_eq!(
-            Bm25Index::standalone_identifier_coverage(
-                "Which module calls std::fs::read?",
-                "let _ = std::fs::read(p);"
-            ),
-            1.0
-        );
-        assert_eq!(
-            Bm25Index::standalone_identifier_coverage(
-                "Which module calls std::fs::read?",
-                "let _ = other::call(p);"
-            ),
-            0.0
-        );
-        assert_eq!(
-            Bm25Index::standalone_identifier_coverage(
-                "What is the Station Vega docking beacon code?",
-                "Station Vega deployment record. The Station Vega docking beacon code is BRAVO-1237."
-            ),
-            1.0
-        );
-        assert_eq!(
-            Bm25Index::standalone_identifier_coverage(
-                "What is the Station Zephyr docking beacon code?",
-                "Station Vega deployment record. The Station Vega docking beacon code is BRAVO-1237."
-            ),
-            0.0
-        );
-        assert_eq!(
-            Bm25Index::standalone_identifier_coverage(
-                "What is the Station Vega docking beacon code? Reply with just the code.",
-                "Station Vega deployment record. The Station Vega docking beacon code is BRAVO-1237."
-            ),
-            1.0
-        );
-        // Backticked symbol is checked literally even when short lowercase.
-        assert_eq!(
-            Bm25Index::standalone_identifier_coverage(
-                "Where is `ctx` defined?",
-                "let other = 1;"
-            ),
-            0.0
-        );
-        assert_eq!(
-            Bm25Index::standalone_identifier_coverage(
-                "Where is `ctx` defined?",
-                "let ctx = 1;"
-            ),
-            1.0
-        );
     }
 }

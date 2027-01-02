@@ -3,9 +3,9 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/statusNone/anamnesis/blob/main/Cargo.toml"><img src="https://img.shields.io/badge/release-v1.12.0-F59E0B?style=flat-square&labelColor=0F172A" alt="Release v1.12.0"></a>
+  <a href="https://github.com/statusNone/anamnesis/blob/main/Cargo.toml"><img src="https://img.shields.io/badge/release-v1.13.0-F59E0B?style=flat-square&labelColor=0F172A" alt="Release v1.13.0"></a>
   <img src="https://img.shields.io/badge/rust-0%20crates.io%20deps-34D399?style=flat-square&labelColor=0F172A" alt="Pure Rust, 0 crates.io dependencies">
-  <a href="https://github.com/statusNone/fovea-kv"><img src="https://img.shields.io/badge/driver-fovea--kv%20v2.3.2-38BDF8?style=flat-square&labelColor=0F172A" alt="Requires fovea-kv v2.3.2"></a>
+  <a href="https://github.com/statusNone/fovea-kv"><img src="https://img.shields.io/badge/driver-fovea--kv%20v2.4.0-38BDF8?style=flat-square&labelColor=0F172A" alt="Requires fovea-kv v2.4.0"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748B?style=flat-square&labelColor=0F172A" alt="MIT License"></a>
 </p>
 
@@ -19,7 +19,7 @@ The engine accepts an owned `FoveaBackend` through `AnamnesisV2Engine::with_back
 
 ## Quick install
 
-From a Linux checkout, run `./install.sh` with Rust, CMake, a C++20 compiler, pkg-config, SQLite, OpenSSL, Jansson and shared llama.cpp/ggml development files installed. The installer selects CUDA when NVIDIA devices are visible and `nvcc` is available, and CPU otherwise. It uses a sibling fovea-kv checkout or fetches v2.3.2. It builds the Rust binary offline with zero crates.io dependencies, installs under `~/.local` and links the binary to its sibling library with a `$ORIGIN/../lib` RUNPATH. To fetch a SHA-256-pinned GGUF during installation, use `./install.sh --download-model` (Qwen3-0.6B) or `./install.sh --download-model qwen3-4b`.
+From a Linux checkout, run `./install.sh` with Rust, CMake, a C++20 compiler, pkg-config, SQLite, OpenSSL, Jansson and shared llama.cpp/ggml development files installed. The installer selects CUDA when NVIDIA devices are visible and `nvcc` is available, and CPU otherwise. It uses a sibling fovea-kv checkout or fetches v2.4.0. It builds the Rust binary offline with zero crates.io dependencies, installs under `~/.local` and links the binary to its sibling library with a `$ORIGIN/../lib` RUNPATH. To fetch a SHA-256-pinned GGUF during installation, use `./install.sh --download-model` (Qwen3-0.6B) or `./install.sh --download-model qwen3-4b`.
 
 With `~/.local/bin` on your PATH, select your model directories and default GGUF, then start a session.
 
@@ -133,7 +133,7 @@ Watch the same question go from `UNKNOWN` to an exact deployment code, then to i
 
 | Evaluation | Result |
 | --- | --- |
-| A100, `Qwen3-32B`, 30 books (`N=45`) | **Oracle vs Automatic:** Band-1 Oracle (known gold target) **39/45 (86.7%) @ 62 tok / 1,056 ms** vs Matched Band-2 Text-RAG Oracle (BM25 top-3 pool) **37/45 (82.2%) @ 968 tok / 1,599 ms**; Automatic Band-1 Dynamic Paging (shared BM25 top-3 pool) **28/45 (62.2%) @ 69 tok / 1,050 ms** vs Fixed-Page **21/45 (46.7%) @ 62 tok / 1,339 ms** (`p = 0.0391`) |
+| A100, `Qwen3-32B`, 30 books (`N=45`) | **Oracle vs Automatic:** Band-1 Oracle (known gold target) **39/45 (86.7%) @ 62 tok / 1,056 ms** vs Matched Band-2 Text-RAG (shared BM25 top-3 pool) **37/45 (82.2%) @ 968 tok / 1,599 ms**; Automatic Band-1 Dynamic Paging (shared BM25 top-3 pool) **28/45 (62.2%) @ 69 tok / 1,050 ms** vs Fixed-Page **21/45 (46.7%) @ 62 tok / 1,339 ms** (`p = 0.0391`) |
 | A100, `Qwen3-32B`, `OpticalDiff` (12 twin pairs) | **11/12 (91.7%, 0% stale)** vs Dual-SHARP **7/12 (58.3%, 33.3% stale)** (`p = 0.2188`; single SHARP latest `10/12`) |
 | A100, `Qwen3-32B`, `FoveaOS` 2-hop `<tool_call>` | **7/8 (87.5%)**, `8/8` hop-1 & hop-2, **0** spoiler / Band-2 leaks (`OCC-4B` `0/8` while `<tools>` stayed in Band-0) |
 | 30 books, RTX 4050 exam (`N=45`) | Dory 2.0 **36/45**, Qwen3-4B **33/45**, single-shot Qwen3-4B text RAG **16/45** (Auto systems could paginate) |

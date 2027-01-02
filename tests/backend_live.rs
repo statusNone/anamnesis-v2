@@ -95,7 +95,10 @@ fn dory_file_recall_and_supersession() -> Result<(), Box<dyn std::error::Error>>
         env::var_os("FOVEA_DORY_LIB"),
         env::var_os("FOVEA_DORY_GGUF"),
     ) {
-        (None, None) => return Ok(()),
+        (None, None) => {
+            eprintln!("[SKIPPED: missing model fixture] set FOVEA_DORY_LIB and FOVEA_DORY_GGUF");
+            return Ok(());
+        }
         (Some(l), Some(g)) => (l, g),
         _ => return Err("set both FOVEA_DORY_LIB and FOVEA_DORY_GGUF".into()),
     };

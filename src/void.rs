@@ -72,6 +72,12 @@ impl EpistemicVoidSignal {
         self
     }
 
+    /// Refine a signal with an externally computed identifier coverage fraction in `[0, 1]`.
+    pub fn with_identifier_coverage(mut self, coverage: f32) -> Self {
+        self.apply_identifier_coverage(coverage);
+        self
+    }
+
     pub(crate) fn verify_compounds(
         mut self,
         query: &str,
@@ -89,6 +95,7 @@ impl EpistemicVoidSignal {
                     query,
                     corpus,
                     Some(&String::from_utf8_lossy(&bytes)),
+                    true,
                 ));
             }
         }

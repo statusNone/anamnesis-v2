@@ -14,6 +14,7 @@ fn take<const N: usize>(r: &mut &[u8]) -> [u8; N] {
 #[test]
 fn replay_cpu_gate() {
     let Some(path) = std::env::var_os("ANAMNESIS_TEST_SCORE_ROWS") else {
+        eprintln!("[SKIPPED: missing score rows fixture] set ANAMNESIS_TEST_SCORE_ROWS");
         return;
     };
     assert_eq!(count_open_nvidia_fds(), 0);

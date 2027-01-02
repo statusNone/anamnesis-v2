@@ -41,7 +41,7 @@ while (($#)); do
 done
 case $download in ''|qwen3-0.6b|qwen3-4b) ;; *) die "unknown model $download" ;; esac
 if [[ $(uname -s) != Linux || $backend == metal ]]; then
-    die "unsupported platform/backend: fovea-kv v2.3.2 and anamnesis currently require Linux"
+    die "unsupported platform/backend: fovea-kv v2.4.0 and anamnesis currently require Linux"
 fi
 cuda_available() { [[ ${CUDA_VISIBLE_DEVICES-unset} != "" && ${CUDA_VISIBLE_DEVICES-unset} != NoDevFiles && -e /dev/nvidiactl ]] && command -v nvcc >/dev/null; }
 case $backend in
@@ -51,7 +51,7 @@ case $backend in
     *) die "unknown backend $backend" ;;
 esac
 if [[ -z $kv && -d $root/../fovea-kv ]]; then canonical "$root/../fovea-kv"; kv=$REPLY; fi
-echo "backend=$backend prefix=$prefix fovea-kv=${kv:-clone v2.3.2} download=${download:-none}"
+echo "backend=$backend prefix=$prefix fovea-kv=${kv:-clone v2.4.0} download=${download:-none}"
 if $dry; then exit 0; fi
 [[ ! $prefix =~ [[:cntrl:]] ]] || die "control character in prefix"
 mkdir -p -- "$prefix"
@@ -74,7 +74,7 @@ if [[ -z $kv ]]; then
     kv=$share/fovea-kv
     if [[ ! -d $kv ]]; then
         clone_dir=$(mktemp -d -- "$share/.fovea-kv.XXXXXX")
-        git clone --depth 1 --branch v2.3.2 https://github.com/statusNone/fovea-kv "$clone_dir"
+        git clone --depth 1 --branch v2.4.0 https://github.com/statusNone/fovea-kv "$clone_dir"
         mv -T -- "$clone_dir" "$kv"
         clone_dir=
     fi
@@ -89,7 +89,9 @@ if [[ -e $root/.git ]]; then
     if [[ -n $dirty ]]; then ANAMNESIS_BUILD_SHA+=-dirty; fi
 fi
 export ANAMNESIS_BUILD_SHA
-cmake -S "$kv" -B "$scratch/native" -DCMAKE_BUILD_TYPE=Release
+cuda_flag=OFF
+if [[ $backend == cuda ]]; then cuda_flag=ON; fi
+cmake -S "$kv" -B "$scratch/native" -DCMAKE_BUILD_TYPE=Release "-DFOVEA_KV_ENABLE_CUDA=$cuda_flag"
 cmake --build "$scratch/native" --parallel 2 --target fovea_kv
 mkdir "$scratch/app"
 cp "$root/Cargo.toml" "$root/build.rs" "$scratch/app/"

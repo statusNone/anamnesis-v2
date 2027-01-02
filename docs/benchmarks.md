@@ -183,7 +183,7 @@ Sealed live run on `NVIDIA A100-SXM4-40GB` (`sm_80`, `7.1300 / 18.00 CU`) valida
 | `closed_book` | Baseline (no retrieval) | 4/45 | 8.9% | [3.5%, 20.7%] | 62 | 0 | 1,382.018 | 0 |
 | `band1_fixed_page` | Automatic (BM25 top-3 pool) | 21/45 | 46.7% | [32.9%, 60.9%] | 62 | 298 | 1,339.13 | 0 |
 | `band1_dynamic_viewport_direct_paging` | Automatic (BM25 top-3 pool) | 28/45 | 62.2% | [47.6%, 74.9%] | 69 | 919 | 1,049.675 | 0 |
-| `matched_band2_text_rag` | Oracle (BM25 top-3 pool, full text) | 37/45 | 82.2% | [68.7%, 90.7%] | 968 | 0 | 1,599.428 | 0 |
+| `matched_band2_text_rag` | Matched Band-2 Text-RAG (shared BM25 top-3 pool, full text) | 37/45 | 82.2% | [68.7%, 90.7%] | 968 | 0 | 1,599.428 | 0 |
 | `band1_oracle` | Oracle (known gold target) | **39/45** | **86.7%** | [73.8%, 93.7%] | **62** | 887 | **1,056.081** | 0 |
 
 Comparing **Oracle vs Automatic** cleanly: `band1_oracle` (known gold book and anchor) beat `matched_band2_text_rag` (`39/45` vs `37/45`) with **15.6× fewer Band-2 prompt tokens** (`968 / 62`) and **1.51× lower median latency** (`1,599.428 / 1,056.081 ms`), whereas on the automatic shared BM25 top-3 pool, `band1_dynamic_viewport_direct_paging` (`28/45`) beat `band1_fixed_page` (`21/45`, McNemar `b=8, c=1, p=0.03906`) while trailing `matched_band2_text_rag` (`37/45`, `b=0, c=9, p=0.003906`).

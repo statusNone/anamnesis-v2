@@ -781,4 +781,14 @@ impl PackCatalog {
         hits.truncate(k);
         Ok(hits)
     }
+
+    /// Compute literal identifier coverage for `query` against `evidence` using
+    /// this catalog's aggregate document frequencies so rare corpus terms remain
+    /// discriminative on multi-document shelves without penalizing single-doc checks.
+    pub fn corpus_identifier_coverage(&self, query: &str, evidence: &str) -> f32 {
+        let doc_count = self.corpus.document_count();
+        let corpus = (doc_count > 0).then(|| self.corpus.query(query));
+        let bank = Bm25Index::from_single_text(evidence);
+        bank.identifier_coverage_with_text(0, query, corpus.as_ref(), Some(evidence), doc_count > 1)
+    }
 }

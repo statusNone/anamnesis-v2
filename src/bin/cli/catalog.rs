@@ -523,6 +523,46 @@ fn unit_f32_to_f16(v: &[f32; JEPA_DIM]) -> [u16; JEPA_DIM] {
     out
 }
 
+/// Dampen massive-activation sink coordinates in a raw hidden-state signature
+/// using stateless per-vector median/MAD `asinh` scaling when a single outlier
+/// dimension dominates the vector's L2 energy (`>= 25%`).
+fn dampen_outlier_dims(wsig: Vec<f32>) -> Vec<f32> {
+    let mut sorted: Vec<f32> = wsig.iter().copied().filter(|x| x.is_finite()).collect();
+    if sorted.len() < 16 {
+        return wsig;
+    }
+    let mut norm_sq = 0.0f64;
+    let mut max_sq = 0.0f64;
+    for &x in &sorted {
+        let sq = f64::from(x) * f64::from(x);
+        norm_sq += sq;
+        if sq > max_sq {
+            max_sq = sq;
+        }
+    }
+    if !(norm_sq > 1e-12 && max_sq / norm_sq >= 0.25) {
+        return wsig;
+    }
+    let mid = sorted.len() / 2;
+    sorted.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+    let med = sorted[mid];
+    let mut dev: Vec<f32> = sorted.iter().map(|&x| (x - med).abs()).collect();
+    dev.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+    let scale = dev[mid] * 1.4826;
+    if !(scale.is_finite() && scale > 1e-6) {
+        return wsig;
+    }
+    wsig.into_iter()
+        .map(|x| {
+            if x.is_finite() {
+                ((x - med) / scale).asinh()
+            } else {
+                0.0
+            }
+        })
+        .collect()
+}
+
 fn mean_wsig_text(kv: &mut FoveaKv, text: &str) -> Result<Vec<f32>> {
     let clean = if text.contains('\0') {
         std::borrow::Cow::Owned(text.replace('\0', " "))
@@ -534,7 +574,7 @@ fn mean_wsig_text(kv: &mut FoveaKv, text: &str) -> Result<Vec<f32>> {
         Ok(_) => {
             let sig = kv.pool_get_wsig(TEMP_WSIG_PAGE_ID);
             let _ = kv.pool_evict(TEMP_WSIG_PAGE_ID);
-            Ok(sig?)
+            Ok(dampen_outlier_dims(sig?))
         }
         Err(err) => {
             let _ = kv.pool_evict(TEMP_WSIG_PAGE_ID);
@@ -543,7 +583,9 @@ fn mean_wsig_text(kv: &mut FoveaKv, text: &str) -> Result<Vec<f32>> {
                 return Err(err.into());
             }
             if err.message.to_ascii_lowercase().contains("unsupport") {
-                Ok(kv.query_wsig(&ids[..ids.len().min(ANCHOR_WINDOW_TOKENS)])?)
+                Ok(dampen_outlier_dims(
+                    kv.query_wsig(&ids[..ids.len().min(ANCHOR_WINDOW_TOKENS)])?,
+                ))
             } else {
                 Err(err.into())
             }
@@ -1301,8 +1343,8 @@ impl Library {
                 }
                 Err(e) => return Err(e.into()),
             };
-            let cov = Bm25Index::standalone_identifier_coverage(q, &viewport.center_text);
-            let evidence = signal.with_identifier_text(q, &viewport.center_text);
+            let cov = catalog.corpus_identifier_coverage(q, &viewport.center_text);
+            let evidence = signal.with_identifier_coverage(cov);
             candidates.push((hit, cov, evidence));
         }
         candidates.sort_by(|(ha, ca, ea), (hb, cb, eb)| {
@@ -1338,16 +1380,19 @@ impl Library {
             best_sig,
         ))
     }
-    pub fn rank(&self, kv: &mut FoveaKv, q: &str) -> Result<(Vec<PackHit>, EpistemicVoidSignal)> {
-        Self::rank_in_with_mode(&self.catalog, kv, q, self.hybrid_lexical)
-    }
-
     pub fn refresh_stale_pointer(
         &mut self,
         kv: &mut FoveaKv,
         id: &PackPointerId,
     ) -> Result<Option<RefreshedPointer>> {
         let old_page_id = format!("{}_{}", id.pack_id, id.pointer_id.to_hex());
+        // Persistent .bank routing atlas leaves remain SHA-256 pinned until explicit `bank sync`;
+        // fail closed on on-disk tamper instead of silently refreshing them in RAM.
+        if self.bank_meta.contains_key(&id.pack_id) {
+            let _ = kv.pool_evict(&old_page_id);
+            self.mounted_pages.remove(&old_page_id);
+            return Ok(None);
+        }
         let pack = self
             .catalog
             .pack(&id.pack_id)
@@ -1456,14 +1501,11 @@ impl Library {
         anchor_map.insert(new_pid, anchors);
         let mut inserted_new = false;
         for rec in pack.index().records() {
-            if rec.pointer_id == id.pointer_id {
+            if rec.pointer_id == id.pointer_id || rec.pointer_id == new_pid {
                 if !inserted_new {
                     next_index.insert(new_rec.clone())?;
                     inserted_new = true;
                 }
-            } else if rec.pointer_id == new_pid {
-                next_index.insert(new_rec.clone())?;
-                inserted_new = true;
             } else {
                 next_index.insert(rec.clone())?;
             }
@@ -1475,12 +1517,13 @@ impl Library {
             next_index.set_live_anchors(Some(bank));
         }
         let sidecar = if matches!(mode, RetrievalMode::Bm25Only | RetrievalMode::Bm25Hybrid) {
-            let policy = self
-                .catalog
-                .pack(&id.pack_id)
-                .ok_or_else(|| Error::NotFound(id.pack_id.clone()))?
-                .policy();
-            Some(Bm25Sidecar::build(&next_index, policy)?)
+            Some(Bm25Sidecar::rebuild_replacing_pointer(
+                pack.index(),
+                &next_index,
+                id.pointer_id,
+                new_pid,
+                text,
+            )?)
         } else {
             None
         };
@@ -1639,7 +1682,7 @@ impl Library {
         if let Some(pin) = &self.pin {
             ids.push(pin.clone());
         }
-        if !signal.is_void(ADMIT_VOID_THRESHOLD) && signal.bm25_peak > 0.0 {
+        if !signal.is_void(ADMIT_VOID_THRESHOLD) {
             for hit in hits {
                 if !ids.contains(&hit.id) {
                     ids.push(hit.id);
@@ -1756,7 +1799,7 @@ impl Library {
     }
 
     pub fn mount_gated(
-        &self,
+        &mut self,
         kv: &mut FoveaKv,
         q: &str,
         delta: i32,
@@ -1813,6 +1856,7 @@ impl Library {
 
         let start = Instant::now();
         if gate.recall == RecallMode::Off {
+            self.evict_unwanted_pages(kv, &BTreeSet::new());
             return Ok(GatedMounts {
                 mount: Mounts {
                     skipped: true,
@@ -1835,15 +1879,62 @@ impl Library {
         let has_dimmer = caps & FOVEA_KV_CAP_NOPE_DIMMER != 0;
         let has_rope_bokeh = caps & FOVEA_KV_CAP_ROPE_BOKEH != 0;
         let mut void_score = 0.0f32;
+        let mut refreshed = Vec::new();
         if gate.recall == RecallMode::Auto && !permitted_ids.is_empty() {
             let (hits, signal) = if blocked_count == 0 {
-                self.rank(kv, q)?
+                let (h, s, r) = self.rank_with_refresh(kv, q)?;
+                refreshed.extend(r);
+                (h, s)
             } else {
-                let filtered = self.build_filtered_catalog(&permitted_ids)?;
-                Self::rank_in_with_mode(&filtered, kv, q, self.hybrid_lexical)?
+                let mut seen_stale = BTreeSet::new();
+                let mut result = None;
+                for _ in 0..MAX_REFRESH_PER_CALL {
+                    let filtered = self.build_filtered_catalog(&permitted_ids)?;
+                    match Self::rank_in_with_mode(&filtered, kv, q, self.hybrid_lexical) {
+                        Ok(v) => {
+                            result = Some(v);
+                            break;
+                        }
+                        Err(err) => {
+                            if let Some(stale) = err.downcast_ref::<StaleHitError>() {
+                                let stale_id = stale.id.clone();
+                                if !seen_stale.insert(stale_id.clone()) {
+                                    return Err(err);
+                                }
+                                if let Some(RefreshedPointer(new_id, rel, _, _)) =
+                                    self.refresh_stale_pointer(kv, &stale_id)?
+                                {
+                                    permitted_ids.remove(&stale_id);
+                                    permitted_ids.insert(new_id.clone());
+                                    if suppressed_ids.remove(&stale_id) {
+                                        suppressed_ids.insert(new_id.clone());
+                                    }
+                                    if planned_ids.remove(&stale_id) {
+                                        planned_ids.insert(new_id.clone());
+                                    }
+                                    for (pid, _, _) in &mut plan {
+                                        if *pid == stale_id {
+                                            *pid = new_id.clone();
+                                        }
+                                    }
+                                    refreshed.push(format!("{}:{rel}", stale_id.pack_id));
+                                    continue;
+                                }
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
+                match result {
+                    Some(v) => v,
+                    None => {
+                        let filtered = self.build_filtered_catalog(&permitted_ids)?;
+                        Self::rank_in_with_mode(&filtered, kv, q, self.hybrid_lexical)?
+                    }
+                }
             };
             void_score = signal.void_score;
-            if !signal.is_void(-0.15) && signal.bm25_peak > 0.0 {
+            if !signal.is_void(ADMIT_VOID_THRESHOLD) {
                 let mut auto_added = 0usize;
                 for hit in hits {
                     if auto_added >= 2 || plan.len() >= MAX_MOUNTS {
@@ -1867,19 +1958,40 @@ impl Library {
             }
         }
 
-        let mut metrics = Mounts {
-            void: void_score,
-            skipped: plan.is_empty(),
-            ..Default::default()
-        };
-        for (id, focus, beta) in plan {
-            let vp = self.materialize_viewport_bank(
+        let mut planned_pages = Vec::with_capacity(plan.len());
+        let mut wanted_ids = BTreeSet::new();
+        for (mut id, focus, beta) in plan {
+            let vp = match self.materialize_viewport_bank(
                 &self.catalog,
                 &id,
                 q,
                 None,
                 ViewportConfig::default(),
-            )?;
+            ) {
+                Ok(v) => v,
+                Err(err)
+                    if matches!(
+                        err.downcast_ref::<Error>(),
+                        Some(Error::PointerStale { .. })
+                    ) =>
+                {
+                    let Some(RefreshedPointer(new_id, rel, _, _)) =
+                        self.refresh_stale_pointer(kv, &id)?
+                    else {
+                        return Err(err);
+                    };
+                    refreshed.push(format!("{}:{rel}", new_id.pack_id));
+                    id = new_id;
+                    self.materialize_viewport_bank(
+                        &self.catalog,
+                        &id,
+                        q,
+                        None,
+                        ViewportConfig::default(),
+                    )?
+                }
+                Err(err) => return Err(err),
+            };
             let record = self
                 .catalog
                 .pack(&id.pack_id)
@@ -1887,7 +1999,23 @@ impl Library {
                 .ok_or("missing pointer")?;
             let page = format!("{}_{}", id.pack_id, id.pointer_id.to_hex());
             let formatted = format_record_page(record, &vp.center_text);
+            wanted_ids.insert(page.clone());
+            planned_pages.push((id, vp.state.rel_path, page, formatted, focus, beta));
+        }
+
+        self.evict_unwanted_pages(kv, &wanted_ids);
+        let mut metrics = Mounts {
+            void: void_score,
+            refreshed,
+            skipped: planned_pages.is_empty(),
+            ..Default::default()
+        };
+        for (id, rel_path, page, formatted, focus, beta) in planned_pages {
+            let digest = sha256_bytes(formatted.as_bytes());
+            let _ = kv.pool_evict(&page);
             let meta = kv.pool_encode_page(&page, &formatted)?;
+            self.mounted_pages
+                .insert(page.clone(), (digest, meta.n_tokens));
             let label = if let Some(b) = beta {
                 kv.pool_set_beta(&page, b)?;
                 format!("NoPE-{b}")
@@ -1903,9 +2031,7 @@ impl Library {
             };
             metrics.ids.push(page);
             metrics.saved += meta.n_tokens;
-            metrics
-                .pages
-                .push(format!("{}:{}@{label}", id.pack_id, vp.state.rel_path));
+            metrics.pages.push(format!("{}:{rel_path}@{label}", id.pack_id));
         }
         metrics.us = start.elapsed().as_micros();
         Ok(GatedMounts {
@@ -1914,13 +2040,26 @@ impl Library {
         })
     }
 
+    pub fn evict_unwanted_pages(&mut self, kv: &mut FoveaKv, wanted: &BTreeSet<String>) {
+        let to_evict: Vec<String> = self
+            .mounted_pages
+            .keys()
+            .filter(|pid| !wanted.contains(*pid))
+            .cloned()
+            .collect();
+        for old_pid in to_evict {
+            let _ = kv.pool_evict(&old_pid);
+            self.mounted_pages.remove(&old_pid);
+        }
+    }
+
     /// Plans up to `cfg.max_hops` deduplicated cross-session (`S1 -> S2 -> S3`) Band-1 viewports
     /// scored against the full (gate-filtered) corpus bank.
     ///
     /// Returns `Ok(None)` when explicit manual state owns the turn (pinned page in ungated mode,
     /// or non-`Auto` / explicit manual mounts in Loom gate mode).
     pub fn plan_direct_paging(
-        &self,
+        &mut self,
         kv: &mut FoveaKv,
         q: &str,
         cfg: &DirectPagingConfig,
@@ -1929,14 +2068,14 @@ impl Library {
         if gate.is_none() && self.pin.is_some() {
             return Ok(None);
         }
-        let (filtered_owned, report, total) = if let Some(g) = gate {
+        let (has_filter, report, mut permitted_ids) = if let Some(g) = gate {
             if g.recall != RecallMode::Auto || !g.mounts.is_empty() {
                 return Ok(None);
             }
             let entries = self.entries();
             let pack_names = self.pack_names();
             let mut available_pages = Vec::new();
-            let mut permitted_ids = BTreeSet::new();
+            let mut permitted = BTreeSet::new();
             let mut blocked_count = 0usize;
             for e in &entries {
                 if g.permits_in(e, &pack_names) {
@@ -1947,7 +2086,7 @@ impl Library {
                             .iter()
                             .find(|r| r.pointer_id.to_hex() == e.pointer_hex)
                         {
-                            permitted_ids.insert(PackPointerId {
+                            permitted.insert(PackPointerId {
                                 pack_id: e.pack_id.clone(),
                                 pointer_id: rec.pointer_id,
                             });
@@ -1967,17 +2106,20 @@ impl Library {
                 valid_mounts: Vec::new(),
                 blocked_mounts: Vec::new(),
             };
-            let filtered = if blocked_count == 0 {
-                None
-            } else {
-                Some(self.build_filtered_catalog(&permitted_ids)?)
-            };
-            (filtered, Some(rep), permitted_ids.len())
+            (blocked_count > 0, Some(rep), permitted)
         } else {
-            let count: usize = self.catalog.mounted_packs().map(|p| p.index().len()).sum();
-            (None, None, count)
+            let mut all = BTreeSet::new();
+            for p in self.catalog.mounted_packs() {
+                for r in p.index().records() {
+                    all.insert(PackPointerId {
+                        pack_id: p.id().to_owned(),
+                        pointer_id: r.pointer_id,
+                    });
+                }
+            }
+            (false, None, all)
         };
-        let active_catalog = filtered_owned.as_ref().unwrap_or(&self.catalog);
+        let total = permitted_ids.len();
         if total == 0 || q.trim().is_empty() {
             return Ok(Some(DirectPagingPlan {
                 hops: Vec::new(),
@@ -1998,160 +2140,233 @@ impl Library {
             }));
         };
         let bank_limit = total.min(65536);
-        // Check if active packs mix incomparable vector spaces (e.g. bank TextSketch512 +
-        // ephemeral --temp WsigProjected512); never compare raw cosines across different spaces.
-        let mut spaces = BTreeSet::new();
-        for p in active_catalog.mounted_packs() {
-            for r in p.index().records() {
-                if !matches!(r.state, PointerState::Stale { .. } | PointerState::Tombstoned) {
-                    spaces.insert((r.jepa_source_tag as u8, r.projector_fp));
+        let mut seen_stale = BTreeSet::new();
+        for _ in 0..MAX_REFRESH_PER_CALL {
+            let filtered_owned = if has_filter {
+                Some(self.build_filtered_catalog(&permitted_ids)?)
+            } else {
+                None
+            };
+            let active_catalog = filtered_owned.as_ref().unwrap_or(&self.catalog);
+            // Check if active packs mix incomparable vector spaces (e.g. bank TextSketch512 +
+            // ephemeral --temp WsigProjected512); never compare raw cosines across different spaces.
+            let mut spaces = BTreeSet::new();
+            for p in active_catalog.mounted_packs() {
+                for r in p.index().records() {
+                    if !matches!(r.state, PointerState::Stale { .. } | PointerState::Tombstoned) {
+                        spaces.insert((r.jepa_source_tag as u8, r.projector_fp));
+                    }
                 }
             }
-        }
-        let mixed_spaces = spaces.len() > 1;
-        let dense_hits = if mixed_spaces {
-            Vec::new()
-        } else {
-            active_catalog.search_packs_with_mode(
-                q,
-                None,
-                Some(&v),
-                None,
-                RetrievalMode::DenseOnly,
-                bank_limit,
-            )?
-        };
-        let (hits, use_z_score_field) = if !dense_hits.is_empty() {
-            (dense_hits, false)
-        } else if mixed_spaces {
-            // Incomparable vector spaces across mounted packs: rank strictly on shared
-            // catalog-wide BM25 postings (zero cross-space dense cosine mixing).
-            let bm25_only_hits = active_catalog.search_packs_with_mode(
-                q,
-                None,
-                None,
-                None,
-                RetrievalMode::Bm25Only,
-                bank_limit,
-            )?;
-            if !bm25_only_hits.is_empty() {
-                (bm25_only_hits, true)
+            let mixed_spaces = spaces.len() > 1;
+            let dense_hits = if mixed_spaces {
+                Vec::new()
             } else {
-                let key_hits = active_catalog.search_packs_with_mode(
-                    q,
-                    None,
-                    None,
-                    None,
-                    RetrievalMode::KeyA2Hybrid,
-                    bank_limit,
-                )?;
-                (key_hits, true)
-            }
-        } else {
-            // Projector-mismatch fallback: external packs built with a different projector_fp
-            // return 0 DenseOnly matches; fall back to lexical/hybrid scoring so they still page.
-            let bm25_hits = active_catalog.search_packs_with_mode(
-                q,
-                None,
-                Some(&v),
-                None,
-                RetrievalMode::Bm25Hybrid,
-                bank_limit,
-            )?;
-            if !bm25_hits.is_empty() {
-                (bm25_hits, true)
-            } else {
-                let key_hits = active_catalog.search_packs_with_mode(
+                active_catalog.search_packs_with_mode(
                     q,
                     None,
                     Some(&v),
                     None,
-                    RetrievalMode::KeyA2Hybrid,
+                    RetrievalMode::DenseOnly,
+                    bank_limit,
+                )?
+            };
+            let (hits, use_z_score_field) = if !dense_hits.is_empty() {
+                (dense_hits, false)
+            } else if mixed_spaces {
+                let bm25_only_hits = active_catalog.search_packs_with_mode(
+                    q,
+                    None,
+                    None,
+                    None,
+                    RetrievalMode::Bm25Only,
                     bank_limit,
                 )?;
-                (key_hits, true)
-            }
-        };
-        if should_delegate_single_doc(total, hits.len(), use_z_score_field) {
-            return Ok(None);
-        }
-        let (_, signal) = active_catalog.search_packs_with_void(q, Some(&v), None, None, 1)?;
-        let score_of = |h: &PackHit| {
-            if use_z_score_field {
-                h.z_score as f32
-            } else {
-                h.dense_score
-            }
-        };
-        let mut bank_scores: Vec<f32> = hits.iter().map(score_of).collect();
-        pad_sparse_bank_scores(&mut bank_scores, bank_limit, use_z_score_field);
-        let mut raw_candidates = Vec::with_capacity(hits.len());
-        let mut hit_records = Vec::with_capacity(hits.len());
-        for hit in &hits {
-            let Some(rec) = active_catalog
-                .pack(&hit.id.pack_id)
-                .and_then(|p| p.index().get(&hit.id.pointer_id))
-            else {
-                continue;
-            };
-            let session_id = session_id_for_record(&hit.id, rec);
-            raw_candidates.push(DirectPagingCandidate {
-                session_id,
-                excerpt: String::new(),
-                score: score_of(hit),
-                z_score: None,
-                date: record_date(rec),
-                line_span: None,
-            });
-            hit_records.push((&hit.id, rec));
-        }
-        let selected = select_direct_candidates(&raw_candidates, Some(&bank_scores), cfg);
-        let mut hops = Vec::with_capacity(selected.len());
-        for sel in selected {
-            let (id, rec) = hit_records[sel.source_index];
-            let vp = self.materialize_viewport_bank(
-                active_catalog,
-                id,
-                q,
-                None,
-                ViewportConfig::default(),
-            )?;
-            // A2-L1: normalize non-LocalFile spans (e.g. GitBlob with byte_start > 0)
-            // relative to resolved.bytes (0..slice_len) so tab mount & line_span match.
-            let (byte_start, byte_end, doc_len) =
-                if matches!(rec.source, SourceRef::LocalFile { .. }) {
-                    (
-                        vp.state.center_start as usize,
-                        vp.state.center_end as usize,
-                        vp.state.file_len as usize,
-                    )
+                if !bm25_only_hits.is_empty() {
+                    (bm25_only_hits, true)
                 } else {
-                    let slice_len = vp.state.center_end.saturating_sub(vp.state.center_start) as usize;
-                    (0, slice_len, slice_len)
+                    let key_hits = active_catalog.search_packs_with_mode(
+                        q,
+                        None,
+                        None,
+                        None,
+                        RetrievalMode::KeyA2Hybrid,
+                        bank_limit,
+                    )?;
+                    (key_hits, true)
+                }
+            } else {
+                let bm25_hits = active_catalog.search_packs_with_mode(
+                    q,
+                    None,
+                    Some(&v),
+                    None,
+                    RetrievalMode::Bm25Hybrid,
+                    bank_limit,
+                )?;
+                if !bm25_hits.is_empty() {
+                    (bm25_hits, true)
+                } else {
+                    let key_hits = active_catalog.search_packs_with_mode(
+                        q,
+                        None,
+                        Some(&v),
+                        None,
+                        RetrievalMode::KeyA2Hybrid,
+                        bank_limit,
+                    )?;
+                    (key_hits, true)
+                }
+            };
+            if should_delegate_single_doc(total, hits.len(), use_z_score_field) {
+                return Ok(None);
+            }
+            let (_, signal) = match active_catalog.search_packs_with_void(q, Some(&v), None, None, 1) {
+                Ok(res) => res,
+                Err(Error::PointerStale {
+                    pointer_id,
+                    old_sha256,
+                    observed_sha256,
+                }) => {
+                    let stale_id = active_catalog.mounted_packs().find_map(|p| {
+                        p.index()
+                            .records()
+                            .iter()
+                            .find(|r| r.pointer_id.to_hex() == pointer_id)
+                            .map(|r| PackPointerId {
+                                pack_id: p.id().to_owned(),
+                                pointer_id: r.pointer_id,
+                            })
+                    });
+                    if let Some(sid) = stale_id {
+                        if seen_stale.insert(sid.clone()) {
+                            if let Some(RefreshedPointer(new_id, _, _, _)) =
+                                self.refresh_stale_pointer(kv, &sid)?
+                            {
+                                permitted_ids.remove(&sid);
+                                permitted_ids.insert(new_id);
+                                continue;
+                            }
+                        }
+                    }
+                    return Err(Error::PointerStale {
+                        pointer_id,
+                        old_sha256,
+                        observed_sha256,
+                    }
+                    .into());
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let score_of = |h: &PackHit| {
+                if use_z_score_field {
+                    h.z_score as f32
+                } else {
+                    h.dense_score
+                }
+            };
+            let mut bank_scores: Vec<f32> = hits.iter().map(score_of).collect();
+            pad_sparse_bank_scores(&mut bank_scores, bank_limit, use_z_score_field);
+            let mut raw_candidates = Vec::with_capacity(hits.len());
+            let mut hit_records = Vec::with_capacity(hits.len());
+            for hit in &hits {
+                let Some(rec) = active_catalog
+                    .pack(&hit.id.pack_id)
+                    .and_then(|p| p.index().get(&hit.id.pointer_id))
+                else {
+                    continue;
                 };
-            let line_span =
-                read_local_line_span_with_meta(active_catalog, &self.bank_meta, id, byte_start, byte_end);
-            let page_id = format!("{}_{}", id.pack_id, id.pointer_id.to_hex());
-            hops.push(DirectPagingHopPlan {
-                id: id.clone(),
-                session_id: sel.session_id,
-                page_id,
-                rel_path: vp.state.rel_path,
-                excerpt: vp.center_text,
-                score: sel.score,
-                z_score: sel.z_score,
-                date: sel.date,
-                byte_start,
-                byte_end,
-                doc_len,
-                line_span,
-            });
+                let session_id = session_id_for_record(&hit.id, rec);
+                raw_candidates.push(DirectPagingCandidate {
+                    session_id,
+                    excerpt: String::new(),
+                    score: score_of(hit),
+                    z_score: None,
+                    date: record_date(rec),
+                    line_span: None,
+                });
+                hit_records.push((&hit.id, rec));
+            }
+            let selected = select_direct_candidates(&raw_candidates, Some(&bank_scores), cfg);
+            let mut hops = Vec::with_capacity(selected.len());
+            let mut refreshed_any = false;
+            for sel in selected {
+                let (id, rec) = hit_records[sel.source_index];
+                let vp = match self.materialize_viewport_bank(
+                    active_catalog,
+                    id,
+                    q,
+                    None,
+                    ViewportConfig::default(),
+                ) {
+                    Ok(v) => v,
+                    Err(err)
+                        if matches!(
+                            err.downcast_ref::<Error>(),
+                            Some(Error::PointerStale { .. })
+                        ) =>
+                    {
+                        let sid = id.clone();
+                        if !seen_stale.insert(sid.clone()) {
+                            return Err(err);
+                        }
+                        if let Some(RefreshedPointer(new_id, _, _, _)) =
+                            self.refresh_stale_pointer(kv, &sid)?
+                        {
+                            permitted_ids.remove(&sid);
+                            permitted_ids.insert(new_id);
+                            refreshed_any = true;
+                            break;
+                        }
+                        return Err(err);
+                    }
+                    Err(err) => return Err(err),
+                };
+                let (byte_start, byte_end, doc_len) =
+                    if matches!(rec.source, SourceRef::LocalFile { .. }) {
+                        (
+                            vp.state.center_start as usize,
+                            vp.state.center_end as usize,
+                            vp.state.file_len as usize,
+                        )
+                    } else {
+                        let slice_len =
+                            vp.state.center_end.saturating_sub(vp.state.center_start) as usize;
+                        (0, slice_len, slice_len)
+                    };
+                let line_span = read_local_line_span_with_meta(
+                    active_catalog,
+                    &self.bank_meta,
+                    id,
+                    byte_start,
+                    byte_end,
+                );
+                let page_id = format!("{}_{}", id.pack_id, id.pointer_id.to_hex());
+                hops.push(DirectPagingHopPlan {
+                    id: id.clone(),
+                    session_id: sel.session_id,
+                    page_id,
+                    rel_path: vp.state.rel_path,
+                    excerpt: vp.center_text,
+                    score: sel.score,
+                    z_score: sel.z_score,
+                    date: sel.date,
+                    byte_start,
+                    byte_end,
+                    doc_len,
+                    line_span,
+                });
+            }
+            if refreshed_any {
+                continue;
+            }
+            return Ok(Some(DirectPagingPlan {
+                hops,
+                void_score: signal.void_score,
+                report,
+            }));
         }
-        Ok(Some(DirectPagingPlan {
-            hops,
-            void_score: signal.void_score,
-            report,
-        }))
+        Err("exceeded stale-pointer refresh limit during direct paging".into())
     }
 }
 

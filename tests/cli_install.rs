@@ -75,3 +75,61 @@ fn both_models_verify_new_and_cached_files() -> std::io::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn cpu_backend_passes_cuda_off_and_targets_v240() -> std::io::Result<()> {
+    let scratch = std::env::temp_dir().join(format!("anamnesis-cpu-cmake-{}", std::process::id()));
+    fs::create_dir(&scratch)?;
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(scratch.clone());
+    let log = scratch.join("cmake.args");
+    stub(
+        &scratch,
+        "cmake",
+        &format!(
+            "if [[ $1 == --build ]]; then mkdir -p \"$2\"; touch \"$2/libfovea_kv.so\"; else printf '%s\\n' \"$@\" > \"{}\"; fi",
+            log.display()
+        ),
+    )?;
+    stub(
+        &scratch,
+        "cargo",
+        r#"mkdir -p "$CARGO_TARGET_DIR/release"; touch "$CARGO_TARGET_DIR/release/anamnesis""#,
+    )?;
+    let dry = Command::new("./install.sh")
+        .args(["--dry-run", "--backend", "cpu", "--fovea-kv", "/nonexistent-check-not-used"])
+        .output();
+    drop(dry);
+    let script = fs::read_to_string("install.sh")?;
+    assert!(
+        script.contains("--branch v2.4.0"),
+        "install.sh must clone fovea-kv v2.4.0"
+    );
+    assert!(
+        !script.contains("v2.3.2"),
+        "install.sh must not reference v2.3.2"
+    );
+    let out = Command::new("./install.sh")
+        .args(["--backend", "cpu", "--fovea-kv", "../fovea-kv", "--prefix"])
+        .arg(scratch.join("prefix"))
+        .env("XDG_CACHE_HOME", &scratch)
+        .env("PATH", format!("{}:/usr/bin:/bin", scratch.display()))
+        .output()?;
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let cmake_args = fs::read_to_string(&log)?;
+    assert!(
+        cmake_args.contains("-DFOVEA_KV_ENABLE_CUDA=OFF"),
+        "expected CUDA OFF flag in cmake args:\n{cmake_args}"
+    );
+    Ok(())
+}

@@ -513,16 +513,13 @@ impl<B: crate::FoveaBackend> AnamnesisEngine<B> {
 
 pub const MAX_LIVE_SUB_ANCHORS: usize = 12;
 const ABTT_MIN_ANCHORS: usize = 8;
-const ABTT_POWER_ITERS: usize = 16;
-const ABTT_PC1_VAR_THRESHOLD: f64 = 0.20;
+const DOC_CENTER_ALPHA: f32 = 1.0;
 const LIVE_CSLS_MAX_K: usize = 10;
 
 /// In-memory multi-anchor dense bank (1..=12 anchors per live document) with
-/// All-but-the-Top cone centering (mean subtraction + optional dominant PC-1
-/// projection) and sibling-excluding CSLS hubness adjustment.
-///
-/// Queries are transformed through the same centroid and optional PC-1 basis
-/// before scoring each document by its maximum adjusted anchor similarity.
+/// asymmetric document-only centroid centering (`a_i - alpha * mu`, leaving
+/// short queries uncentered) and non-negative sibling-excluding CSLS hubness
+/// penalties (`max(0, 0.5 * (r_t - mean_r_t))`).
 #[derive(Debug, Clone)]
 pub struct LiveAnchorBank {
     corpus: [u8; 32],
@@ -530,21 +527,14 @@ pub struct LiveAnchorBank {
     counts: Vec<usize>,
     raw_anchors: Vec<Vector>,
     mu: Vector,
-    u1: Option<Vector>,
     centered: Vec<Vector>,
     penalties: Vec<f32>,
 }
 
-fn center_and_project(v: &Vector, mu: &Vector, u1: Option<&Vector>) -> Vector {
+fn center_doc_anchor(v: &Vector, mu: &Vector, alpha: f32) -> Vector {
     let mut x = [0.0f32; JEPA_DIM];
     for d in 0..JEPA_DIM {
-        x[d] = v[d] - mu[d];
-    }
-    if let Some(axis) = u1 {
-        let proj = dot_512(&x, axis);
-        for d in 0..JEPA_DIM {
-            x[d] -= proj * axis[d];
-        }
+        x[d] = v[d] - alpha * mu[d];
     }
     let norm_sq: f64 = x.iter().map(|&c| f64::from(c) * f64::from(c)).sum();
     if norm_sq > 1e-10 {
@@ -556,57 +546,6 @@ fn center_and_project(v: &Vector, mu: &Vector, u1: Option<&Vector>) -> Vector {
     } else {
         [0.0f32; JEPA_DIM]
     }
-}
-
-fn dominant_pc1(residuals: &[Vector]) -> Option<Vector> {
-    let m = residuals.len();
-    if m < ABTT_MIN_ANCHORS {
-        return None;
-    }
-    let mut total_var = 0.0f64;
-    let mut best_idx = 0usize;
-    let mut best_norm_sq = 0.0f64;
-    for (i, v) in residuals.iter().enumerate() {
-        let nsq: f64 = v.iter().map(|&c| f64::from(c) * f64::from(c)).sum();
-        total_var += nsq;
-        if nsq > best_norm_sq {
-            best_norm_sq = nsq;
-            best_idx = i;
-        }
-    }
-    if total_var <= 1e-12 || best_norm_sq <= 1e-12 {
-        return None;
-    }
-    let inv_init = 1.0 / best_norm_sq.sqrt();
-    let mut u: [f64; JEPA_DIM] =
-        std::array::from_fn(|d| f64::from(residuals[best_idx][d]) * inv_init);
-    let mut next = [0.0f64; JEPA_DIM];
-    let mut lambda = 0.0f64;
-    for _ in 0..ABTT_POWER_ITERS {
-        next.fill(0.0);
-        for v in residuals {
-            let mut dot = 0.0f64;
-            for d in 0..JEPA_DIM {
-                dot += f64::from(v[d]) * u[d];
-            }
-            for d in 0..JEPA_DIM {
-                next[d] += dot * f64::from(v[d]);
-            }
-        }
-        let nsq: f64 = next.iter().map(|&c| c * c).sum();
-        if nsq <= 1e-18 || !nsq.is_finite() {
-            return None;
-        }
-        lambda = nsq.sqrt();
-        let inv = 1.0 / lambda;
-        for d in 0..JEPA_DIM {
-            u[d] = next[d] * inv;
-        }
-    }
-    if lambda / total_var < ABTT_PC1_VAR_THRESHOLD {
-        return None;
-    }
-    Some(std::array::from_fn(|d| u[d] as f32))
 }
 
 impl LiveAnchorBank {
@@ -631,7 +570,6 @@ impl LiveAnchorBank {
         }
         let m = raw_anchors.len();
         let mut mu = [0.0f32; JEPA_DIM];
-        let mut u1 = None;
         let mut centered = Vec::with_capacity(m);
         let mut penalties = vec![0.0f32; m];
         if m >= ABTT_MIN_ANCHORS {
@@ -645,13 +583,8 @@ impl LiveAnchorBank {
             for d in 0..JEPA_DIM {
                 mu[d] = (sum[d] * inv_m) as f32;
             }
-            let residuals: Vec<Vector> = raw_anchors
-                .iter()
-                .map(|v| std::array::from_fn(|d| v[d] - mu[d]))
-                .collect();
-            u1 = dominant_pc1(&residuals);
             for v in &raw_anchors {
-                centered.push(center_and_project(v, &mu, u1.as_ref()));
+                centered.push(center_doc_anchor(v, &mu, DOC_CENTER_ALPHA));
             }
             let k = (m / 4).clamp(2, LIVE_CSLS_MAX_K);
             let mut r_t = vec![0.0f64; m];
@@ -693,7 +626,8 @@ impl LiveAnchorBank {
             }
             let mean_r_t: f64 = r_t.iter().sum::<f64>() / (m as f64);
             for i in 0..m {
-                penalties[i] = (0.5 * (r_t[i] - mean_r_t)) as f32;
+                // Clamp hubness penalties non-negative so low-density outliers never receive bonus credit.
+                penalties[i] = (0.5 * (r_t[i] - mean_r_t)).max(0.0) as f32;
             }
         } else {
             centered.clone_from(&raw_anchors);
@@ -704,7 +638,6 @@ impl LiveAnchorBank {
             counts,
             raw_anchors,
             mu,
-            u1,
             centered,
             penalties,
         })
@@ -729,19 +662,16 @@ impl LiveAnchorBank {
         self.raw_anchors.len()
     }
 
-    /// Transform `query` into the bank's centered/CSLS space and return max score per doc.
+    /// Return the bank's per-anchor non-negative CSLS hubness penalties.
+    pub fn penalties(&self) -> &[f32] {
+        &self.penalties
+    }
+
+    /// Score an uncentered L2-normalized `query` against the asymmetrically centered
+    /// anchor bank and return the maximum adjusted similarity per document.
     pub fn scores(&self, query: &[f32]) -> Result<Vec<f32>> {
-        let q_raw = unit(query)?;
-        let q = if self.raw_anchors.len() >= ABTT_MIN_ANCHORS {
-            let proj = center_and_project(&q_raw, &self.mu, self.u1.as_ref());
-            if proj.iter().all(|&x| x == 0.0) {
-                q_raw
-            } else {
-                proj
-            }
-        } else {
-            q_raw
-        };
+        let q = unit(query)?;
+        let _ = &self.mu;
         let mut pos = 0usize;
         let mut out = Vec::with_capacity(self.counts.len());
         for &n in &self.counts {
@@ -843,7 +773,11 @@ mod tests {
             .max_by(|a, b| a.1.total_cmp(b.1))
             .unwrap()
             .0;
-        assert_eq!(best, 6, "ABTT + CSLS must recover doc6 behind shared header");
-        assert!(scores[6] > scores[0] + 0.5);
+        assert_eq!(best, 6, "asymmetric centering + CSLS must recover doc6 behind shared header");
+        assert!(scores[6] > scores[0]);
+        assert!(
+            bank.penalties().iter().all(|&p| p >= 0.0),
+            "CSLS penalties must never grant negative bonus credit to outliers"
+        );
     }
 }

@@ -207,8 +207,7 @@ pub fn execute(e: &mut Engine, c: &Config, cmd: &str, body: &J) -> Result<J> {
         "find" => {
             let q = string("query")?;
             let (hits, sig, refreshed) = e.lib.rank_with_refresh(&mut e.kv, q)?;
-            let skipped = e.lib.pin.is_none()
-                && (hits.is_empty() || sig.is_void(-0.15) || sig.bm25_peak <= 0.);
+            let skipped = e.lib.pin.is_none() && (hits.is_empty() || sig.is_void(-0.15));
             let mut rows = Vec::new();
             for h in hits {
                 let vp = e.lib.materialize_viewport_bank(

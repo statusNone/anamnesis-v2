@@ -211,6 +211,7 @@ pub fn walk(
             extra.push_str(&format!("backend_loops = {k}\n"));
         }
     }
+    format_retrieval_section(&mut extra, c.hybrid_lexical);
     if c.pagination_explicit {
         extra.push_str("\n# 3-hop cross-session direct-answer Band-1 pagination\n[pagination]\n");
         extra.push_str(&format!("enabled = {}\n", c.pagination_enabled));
@@ -302,6 +303,14 @@ default_index_dirs = {indexes}
     Ok(Some(Config::load(Some(path_str(&c.path)?))?))
 }
 
+fn format_retrieval_section(extra: &mut String, hybrid_lexical: bool) {
+    if hybrid_lexical {
+        extra.push_str(
+            "\n# Candidate retrieval mode (default: pure model-driven)\n[retrieval]\nhybrid_lexical = true\n",
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -313,6 +322,21 @@ mod tests {
         assert_eq!(parsed.default_model.as_deref(), Some("a\tb"));
         assert!(quoted("a\nb").is_err());
         assert!(quoted("a\0b").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn format_retrieval_section_preserves_hybrid_lexical() -> Result<()> {
+        let mut extra = String::new();
+        format_retrieval_section(&mut extra, true);
+        let parsed = super::super::toml::parse(&extra)?;
+        assert_eq!(
+            parsed.retrieval.and_then(|r| r.hybrid_lexical),
+            Some(true)
+        );
+        let mut off = String::new();
+        format_retrieval_section(&mut off, false);
+        assert!(off.is_empty());
         Ok(())
     }
 }

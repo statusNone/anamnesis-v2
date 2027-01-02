@@ -1148,7 +1148,6 @@ pub fn is_refusal_answer(text: &str) -> bool {
             | "not stated"
             | "not specified"
             | "not available"
-            | "none"
             | "n/a"
             | "no information"
             | "no information available"
@@ -1467,6 +1466,27 @@ impl ViewportTabSet {
         let tab = &mut self.tabs[pos];
         tab.byte_end = byte_end.min(tab.doc_len);
         tab.byte_start = byte_start.min(tab.byte_end);
+        tab.line_span = line_span;
+        Some(&self.tabs[pos])
+    }
+
+    /// Updates the active tab's document length, byte span, window size, and optional [`LineSpan`]
+    /// after an in-place source edit.
+    pub fn update_active_document(
+        &mut self,
+        doc_len: usize,
+        byte_start: usize,
+        byte_end: usize,
+        window_bytes: usize,
+        line_span: Option<LineSpan>,
+    ) -> Option<&TabCursor> {
+        let active_id = self.active.as_deref()?;
+        let pos = self.tabs.iter().position(|t| t.session_id == active_id)?;
+        let tab = &mut self.tabs[pos];
+        tab.doc_len = doc_len;
+        tab.byte_end = byte_end.min(doc_len);
+        tab.byte_start = byte_start.min(tab.byte_end);
+        tab.window_bytes = window_bytes.max(1);
         tab.line_span = line_span;
         Some(&self.tabs[pos])
     }

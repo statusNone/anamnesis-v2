@@ -236,6 +236,58 @@ pub struct RawCompletion {
 
 type RawHopMeta = (u32, u64, RawChoice, Vec<(String, Vec<StepLogprob>)>, String);
 
+fn adjust_tab_span_for_len(
+    cursor: &TabCursor,
+    bytes: &[u8],
+    did_refresh: bool,
+) -> (usize, usize, usize, Option<LineSpan>) {
+    let total = bytes.len();
+    let max_window = ViewportConfig::default()
+        .target_bytes
+        .max(cursor.window_bytes)
+        .max(1);
+    let (raw_start, raw_end, mut win) = if did_refresh && total != cursor.doc_len {
+        let covered_full = cursor.byte_start == 0 && cursor.byte_end >= cursor.doc_len;
+        let at_eof = cursor.byte_end >= cursor.doc_len;
+        if total == 0 {
+            (0, 0, cursor.window_bytes.max(1))
+        } else if total > cursor.doc_len && covered_full {
+            let end = total.min(ViewportConfig::default().target_bytes.max(1));
+            (0, end, end.max(1))
+        } else if total > cursor.doc_len && at_eof {
+            let start = cursor.byte_start.min(total.saturating_sub(1));
+            let end = total.min(start.saturating_add(max_window));
+            (start, end, cursor.window_bytes.max(end.saturating_sub(start)).max(1))
+        } else if total < cursor.doc_len {
+            let end = cursor.byte_end.min(total);
+            let start = if cursor.byte_start >= end {
+                end.saturating_sub(cursor.window_bytes.max(1))
+            } else {
+                cursor.byte_start
+            };
+            (start, end, cursor.window_bytes.max(1))
+        } else {
+            (cursor.byte_start, cursor.byte_end, cursor.window_bytes.max(1))
+        }
+    } else {
+        (cursor.byte_start, cursor.byte_end, cursor.window_bytes.max(1))
+    };
+    let (mut s, mut e) = snap_span_to_utf8_boundaries(bytes, raw_start, raw_end);
+    if (s >= e || e > total) && total > 0 {
+        let clamped_end = total.min(max_window);
+        (s, e) = snap_span_to_utf8_boundaries(bytes, 0, clamped_end);
+        if s >= e {
+            s = 0;
+            e = total;
+        }
+    }
+    if did_refresh && total > cursor.doc_len && cursor.byte_start == 0 && cursor.byte_end >= cursor.doc_len {
+        win = e.saturating_sub(s).max(1);
+    }
+    let line_span = compute_line_span(bytes, s, e);
+    (s, e, win, line_span)
+}
+
 impl Engine {
     pub fn backend_lib_display(&self) -> Option<&str> {
         self._backend_lib
@@ -771,6 +823,10 @@ impl Engine {
                 let swap_start = Instant::now();
                 self.clear_pool()?;
                 let meta = self.kv.pool_encode_page(&hop_plan.page_id, framed)?;
+                self.lib.mounted_pages.insert(
+                    hop_plan.page_id.clone(),
+                    (anamnesis_v2::sha256_bytes(framed.as_bytes()), meta.n_tokens),
+                );
                 self.kv
                     .pool_set_state(&hop_plan.page_id, PageMode::Sharp, 0)?;
                 let op_us = swap_start.elapsed().as_secs_f64() * 1_000_000.0;
@@ -939,7 +995,7 @@ impl Engine {
                         let mount_start = Instant::now();
                         let mut refreshed_pages = Vec::new();
                         let (framed, page_id, label, updated, effective_pin) =
-                            match self.prepare_verified_tab_slice(&active.session_id) {
+                            match self.prepare_verified_tab_slice(&active.session_id, false) {
                                 Ok(v) => v,
                                 Err(err)
                                     if matches!(
@@ -965,7 +1021,7 @@ impl Engine {
                                     self.tab_pointers
                                         .insert(active.session_id.clone(), new_id.clone());
                                     self.lib.pin = Some(new_id);
-                                    match self.prepare_verified_tab_slice(&active.session_id) {
+                                    match self.prepare_verified_tab_slice(&active.session_id, true) {
                                         Ok(v) => v,
                                         Err(e2) => {
                                             let _ = self.clear_pool();
@@ -1026,9 +1082,11 @@ impl Engine {
                         };
                         self.kv.pool_set_state(&page_id, PageMode::Sharp, 0)?;
                         let mount_us = mount_start.elapsed().as_micros();
-                        let _ = self.tabs.update_active_span(
+                        let _ = self.tabs.update_active_document(
+                            updated.doc_len,
                             updated.byte_start,
                             updated.byte_end,
+                            updated.window_bytes,
                             updated.line_span,
                         );
                         let mount = Mounts {
@@ -1255,6 +1313,10 @@ impl Engine {
                 self.clear_pool()?;
                 // Mount calm lowercase framed viewport directly without wrapper header.
                 let meta = self.kv.pool_encode_page(&hop_plan.page_id, framed)?;
+                self.lib.mounted_pages.insert(
+                    hop_plan.page_id.clone(),
+                    (anamnesis_v2::sha256_bytes(framed.as_bytes()), meta.n_tokens),
+                );
                 self.kv
                     .pool_set_state(&hop_plan.page_id, PageMode::Sharp, 0)?;
                 let op_us = swap_start.elapsed().as_secs_f64() * 1_000_000.0;
@@ -1379,21 +1441,66 @@ impl Engine {
     }
 
     pub fn record_pinned_tab(&mut self) -> Result<Option<TabCursor>> {
-        let Some(pin_id) = self.lib.pin.clone() else {
+        let Some(mut pin_id) = self.lib.pin.clone() else {
             return Ok(None);
+        };
+        let target_page = format!("{}_{}", pin_id.pack_id, pin_id.pointer_id.to_hex());
+        let mut wanted = std::collections::BTreeSet::new();
+        wanted.insert(target_page);
+        self.lib.evict_unwanted_pages(&mut self.kv, &wanted);
+        let bytes = match self.lib.read_verified_tab_bytes(&pin_id) {
+            Ok(b) => b,
+            Err(err)
+                if matches!(
+                    err.downcast_ref::<anamnesis_v2::Error>(),
+                    Some(anamnesis_v2::Error::PointerStale { .. })
+                ) =>
+            {
+                let Some(super::catalog::RefreshedPointer(new_id, _, _, _)) =
+                    self.lib.refresh_stale_pointer(&mut self.kv, &pin_id)?
+                else {
+                    return Err(err);
+                };
+                self.lib.pin = Some(new_id.clone());
+                pin_id = new_id;
+                let refreshed_page =
+                    format!("{}_{}", pin_id.pack_id, pin_id.pointer_id.to_hex());
+                wanted.clear();
+                wanted.insert(refreshed_page);
+                self.lib.evict_unwanted_pages(&mut self.kv, &wanted);
+                self.lib.read_verified_tab_bytes(&pin_id)?
+            }
+            Err(err) => return Err(err),
         };
         let Some((session_id, date, rel_path)) = self.lib.session_id_and_date(&pin_id) else {
             return Ok(None);
         };
-        if let Some(existing) = self.tabs.active().filter(|t| t.session_id == session_id) {
-            let _ = self.lib.read_verified_tab_bytes(&pin_id)?;
+        if let Some(existing) = self
+            .tabs
+            .active()
+            .filter(|t| t.session_id == session_id)
+            .cloned()
+        {
             self.tab_pointers.insert(session_id.clone(), pin_id);
-            return Ok(Some(existing.clone()));
+            let updated = if existing.doc_len != bytes.len() {
+                let (s, e, win, line_span) =
+                    adjust_tab_span_for_len(&existing, &bytes, true);
+                self.tabs
+                    .update_active_document(bytes.len(), s, e, win, line_span)
+                    .cloned()
+                    .unwrap_or(existing)
+            } else {
+                existing
+            };
+            return Ok(Some(updated));
         }
-        let vp = self
-            .lib
-            .materialize_viewport_bank(&self.lib.catalog, &pin_id, "", Some(0), ViewportConfig::default())?;
-        let bytes = self.lib.read_verified_tab_bytes(&pin_id)?;
+        let vp = self.lib.materialize_viewport_bank(
+            &self.lib.catalog,
+            &pin_id,
+            "",
+            Some(0),
+            ViewportConfig::default(),
+        )?;
         let is_local = self
             .lib
             .catalog
@@ -1412,7 +1519,16 @@ impl Engine {
         let line_span = compute_line_span(&bytes, byte_start, byte_end);
         self.tab_pointers.insert(session_id.clone(), pin_id);
         if let Some(existing) = self.tabs.switch_tab(&session_id).cloned() {
-            return Ok(Some(existing));
+            let updated = if existing.doc_len != bytes.len() {
+                let (s, e, win, ls) = adjust_tab_span_for_len(&existing, &bytes, true);
+                self.tabs
+                    .update_active_document(bytes.len(), s, e, win, ls)
+                    .cloned()
+                    .unwrap_or(existing)
+            } else {
+                existing
+            };
+            return Ok(Some(updated));
         }
         let cursor = TabCursor {
             session_id,
@@ -1435,6 +1551,7 @@ impl Engine {
     fn prepare_verified_tab_slice(
         &mut self,
         session_id: &str,
+        did_refresh: bool,
     ) -> Result<(String, String, String, TabCursor, PackPointerId)> {
         let cursor = self
             .tabs
@@ -1452,13 +1569,13 @@ impl Engine {
             }
         };
         let bytes = self.lib.read_verified_tab_bytes(&ptr_id)?;
-        let (s, e) = snap_span_to_utf8_boundaries(&bytes, cursor.byte_start, cursor.byte_end);
+        let (s, e, window_bytes, line_span) =
+            adjust_tab_span_for_len(&cursor, &bytes, did_refresh);
         if s >= e || e > bytes.len() {
             return Err("tab viewport span is empty or out of bounds".into());
         }
         let slice = std::str::from_utf8(&bytes[s..e])
             .map_err(|_| "tab viewport span is not valid UTF-8")?;
-        let line_span = compute_line_span(&bytes, s, e);
         let (z, tier, style) = match cursor
             .last_z_score
             .and_then(|z| ClosenessTier::from_z(z, self.opts.direct_paging_cfg.min_z).map(|t| (z, t)))
@@ -1485,6 +1602,7 @@ impl Engine {
             byte_start: s,
             byte_end: e,
             doc_len: bytes.len(),
+            window_bytes,
             line_span,
             ..cursor
         };
@@ -1493,17 +1611,49 @@ impl Engine {
 
     pub fn mount_tab_cursor(&mut self, session_id: &str) -> Result<TabCursor> {
         let (framed, page_id, label, updated, ptr_id) =
-            self.prepare_verified_tab_slice(session_id)?;
+            match self.prepare_verified_tab_slice(session_id, false) {
+                Ok(v) => v,
+                Err(err)
+                    if matches!(
+                        err.downcast_ref::<anamnesis_v2::Error>(),
+                        Some(anamnesis_v2::Error::PointerStale { .. })
+                    ) =>
+                {
+                    let Some(old_id) = self.tab_pointers.get(session_id).cloned() else {
+                        return Err(err);
+                    };
+                    let Some(super::catalog::RefreshedPointer(new_id, _, _, _)) =
+                        self.lib.refresh_stale_pointer(&mut self.kv, &old_id)?
+                    else {
+                        return Err(err);
+                    };
+                    self.tab_pointers
+                        .insert(session_id.to_owned(), new_id.clone());
+                    self.lib.pin = Some(new_id);
+                    self.prepare_verified_tab_slice(session_id, true)?
+                }
+                Err(err) => return Err(err),
+            };
         self.kv.stream_reset()?;
         self.clear_pool()?;
-        let _ = self.kv.pool_encode_page(&page_id, &framed)?;
+        let meta = self.kv.pool_encode_page(&page_id, &framed)?;
+        self.lib.mounted_pages.insert(
+            page_id.clone(),
+            (anamnesis_v2::sha256_bytes(framed.as_bytes()), meta.n_tokens),
+        );
         self.kv.pool_set_state(&page_id, PageMode::Sharp, 0)?;
         self.last_pages = vec![format!("{}:{label}@SHARP", ptr_id.pack_id)];
         self.last_paging = None;
         self.lib.pin = Some(ptr_id);
         let saved = self
             .tabs
-            .update_active_span(updated.byte_start, updated.byte_end, updated.line_span)
+            .update_active_document(
+                updated.doc_len,
+                updated.byte_start,
+                updated.byte_end,
+                updated.window_bytes,
+                updated.line_span,
+            )
             .cloned()
             .unwrap_or(updated);
         Ok(saved)

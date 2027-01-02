@@ -322,3 +322,288 @@ fn loom_gated_chat_auto_refreshes_after_edit() -> Result<()> {
     );
     Ok(())
 }
+
+fn spawn_loom_server(
+    s: &Sandbox,
+    model: &str,
+    shelf: &std::path::Path,
+    direct_paging: bool,
+) -> Result<(Child, u16)> {
+    let port = free_port()?;
+    let mut cmd = s.command();
+    let bind = format!("127.0.0.1:{port}");
+    cmd.args([
+        "serve",
+        "--loom",
+        "--model",
+        model,
+        "--index",
+        shelf.to_str().ok_or("utf8")?,
+        "--bind",
+        &bind,
+        "--threads",
+        "4",
+        "--max-tokens",
+        "24",
+    ]);
+    if direct_paging {
+        cmd.arg("--direct-paging");
+    }
+    let mut child = cmd
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    for _ in 0..120 {
+        if let Ok(mut st) = TcpStream::connect(("127.0.0.1", port)) {
+            let _ = st.write_all(
+                b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            );
+            let mut buf = String::new();
+            let _ = st.read_to_string(&mut buf);
+            if buf.contains("200 OK") {
+                return Ok((child, port));
+            }
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    Err("serve --loom did not become ready".into())
+}
+
+#[test]
+fn filtered_loom_gate_auto_refreshes_after_edit() -> Result<()> {
+    let Some(model) = model_06b() else {
+        return Ok(());
+    };
+    let s = Sandbox::new()?;
+    let shelf = s.0.join("shelf");
+    fs::create_dir(&shelf)?;
+    let alpha = shelf.join("alpha.txt");
+    let beta = shelf.join("beta.txt");
+    fs::write(&alpha, "Outpost Alpha beacon code is EMBER-1010.\n")?;
+    fs::write(&beta, "Outpost Beta memo. Daily notes only.\n")?;
+
+    let (mut child, port) = spawn_loom_server(&s, &model, &shelf, false)?;
+    fs::write(&alpha, "Outpost Alpha beacon code is COBALT-8080.\n")?;
+    let body = r#"{"model":"default","messages":[{"role":"user","content":"What is the Outpost Alpha beacon code? Reply with just the code."}],"max_tokens":24,"temperature":0,"anamnesis":{"recall":"auto","allow":["alpha.txt"],"trace":true}}"#;
+    let resp = http_post(port, "/v1/chat/completions", body);
+    let _ = child.kill();
+    let _ = child.wait();
+    let resp = resp?;
+    assert!(resp.contains("200 OK"), "unexpected HTTP status:\n{resp}");
+    assert!(
+        resp.contains("COBALT-8080"),
+        "expected refreshed code in filtered loom response:\n{resp}"
+    );
+    assert!(
+        resp.contains("\"refreshed_pages\":[\"pack1:alpha.txt\"]"),
+        "expected refreshed_pages populated:\n{resp}"
+    );
+    Ok(())
+}
+
+#[test]
+fn filtered_loom_direct_paging_auto_refreshes_after_edit() -> Result<()> {
+    let Some(model) = model_06b() else {
+        return Ok(());
+    };
+    let s = Sandbox::new()?;
+    let shelf = s.0.join("shelf");
+    fs::create_dir(&shelf)?;
+    let alpha = shelf.join("alpha.txt");
+    fs::write(&alpha, "Outpost Alpha beacon code is EMBER-1010.\n")?;
+    fs::write(
+        shelf.join("beta.txt"),
+        "Outpost Beta harbor schedule and cargo inventory notes.\n",
+    )?;
+    fs::write(
+        shelf.join("gamma.txt"),
+        "Outpost Gamma weather observations and pressure chart.\n",
+    )?;
+    fs::write(
+        shelf.join("delta.txt"),
+        "Outpost Delta turbine maintenance checklist.\n",
+    )?;
+    fs::write(
+        shelf.join("epsilon.txt"),
+        "Outpost Epsilon kitchen supply manifest.\n",
+    )?;
+
+    let (mut child, port) = spawn_loom_server(&s, &model, &shelf, true)?;
+    fs::write(&alpha, "Outpost Alpha beacon code is PERIDOT-9292.\n")?;
+    let body = r#"{"model":"default","messages":[{"role":"user","content":"What is the Outpost Alpha beacon code? Reply with just the code."}],"max_tokens":24,"temperature":0,"anamnesis":{"recall":"auto","allow":["alpha.txt","beta.txt","gamma.txt"],"trace":true}}"#;
+    let resp = http_post(port, "/v1/chat/completions", body);
+    let _ = child.kill();
+    let _ = child.wait();
+    let resp = resp?;
+    assert!(resp.contains("200 OK"), "unexpected HTTP status:\n{resp}");
+    assert!(
+        resp.contains("PERIDOT-9292"),
+        "expected refreshed code in filtered direct-paging response:\n{resp}"
+    );
+    assert!(
+        resp.contains("\"refreshed_pages\":[\"pack1:alpha.txt\"]"),
+        "expected refreshed_pages populated under direct paging:\n{resp}"
+    );
+    Ok(())
+}
+
+#[test]
+fn tab_navigation_survives_find_refresh() -> Result<()> {
+    let Some(model) = model_06b() else {
+        return Ok(());
+    };
+    let s = Sandbox::new()?;
+    let shelf = s.0.join("shelf");
+    fs::create_dir(&shelf)?;
+    let doc_a = shelf.join("doc_a.txt");
+    let doc_b = shelf.join("doc_b.txt");
+    let padding = "Routine inspection log line confirming nominal operation.\n".repeat(40);
+    fs::write(
+        &doc_a,
+        format!("Header log block ALPHA.\n{padding}Archive A beacon code is AMBER-1234.\n"),
+    )?;
+    fs::write(
+        &doc_b,
+        "Archive B memo. Daily schedule notes only.\n",
+    )?;
+
+    let (mut child, mut stdin, mut stdout, mut stderr) = spawn_repl(&s, &model, &shelf)?;
+    send_line(&mut stdin, "/mount doc_a.txt")?;
+    let _ = read_until(&mut stdout, "doc_a.txt")?;
+    // Edit doc_a.txt (different length & hash), trigger /find refresh, then exercise /down, /up, /mount b, /back.
+    fs::write(
+        &doc_a,
+        format!("Header log block UPDATED.\n{padding}Archive A beacon code is ONYX-7788.\nTail extra line.\n"),
+    )?;
+    send_line(&mut stdin, "/find Header log block")?;
+    let find_out = read_until(&mut stdout, "[0..")?;
+    assert!(
+        find_out.contains("refreshed") && find_out.contains("pack1:doc_a.txt"),
+        "expected /find refresh of doc_a.txt:\n{find_out}"
+    );
+    send_line(&mut stdin, "/down 100")?;
+    let down_out = read_until(&mut stdout, "● SHARP doc_a.txt")?;
+    assert!(down_out.contains("[100.."), "expected /down 100 to pan: {down_out}");
+    send_line(&mut stdin, "/up 100")?;
+    let up_out = read_until(&mut stdout, "● SHARP doc_a.txt")?;
+    assert!(up_out.contains("[0.."), "expected /up 100 to pan back to start: {up_out}");
+    send_line(&mut stdin, "/mount doc_b.txt")?;
+    let _ = read_until(&mut stdout, "doc_b.txt")?;
+    send_line(&mut stdin, "/back")?;
+    let _ = read_until(&mut stdout, "● SHARP doc_a.txt")?;
+    // Pan to the tail window so the refreshed beacon code sits inside the active viewport.
+    send_line(&mut stdin, "/down 1200")?;
+    let _ = read_until(&mut stdout, "● SHARP doc_a.txt")?;
+    send_line(
+        &mut stdin,
+        "What is the Archive A beacon code? Reply with just the code.",
+    )?;
+    let _ = read_until(&mut stderr, "[band1]")?;
+    send_line(&mut stdin, "/quit")?;
+    drop(stdin);
+    let mut rest = String::new();
+    stdout.read_to_string(&mut rest)?;
+    let mut err_buf = String::new();
+    stderr.read_to_string(&mut err_buf)?;
+    assert!(child.wait()?.success(), "rest:\n{rest}\nstderr:\n{err_buf}");
+    assert!(
+        !err_buf.contains("NotFound"),
+        "tab_pointers desync triggered NotFound:\nstderr:\n{err_buf}\nstdout:\n{rest}"
+    );
+    assert!(
+        rest.contains("ONYX-7788"),
+        "expected refreshed doc_a content served after /down /up /back:\n{rest}\nstderr:\n{err_buf}"
+    );
+    Ok(())
+}
+
+#[test]
+fn bulk_ten_file_edit_refreshes_in_single_find() -> Result<()> {
+    let Some(model) = model_06b() else {
+        return Ok(());
+    };
+    let s = Sandbox::new()?;
+    let shelf = s.0.join("shelf");
+    fs::create_dir(&shelf)?;
+    for i in 0..10 {
+        fs::write(
+            shelf.join(format!("f{i:02}.txt")),
+            format!("Module M{i:02} calibration register value is OLD-{i:02}00.\n"),
+        )?;
+    }
+
+    let (mut child, mut stdin, mut stdout, mut stderr) = spawn_repl(&s, &model, &shelf)?;
+    send_line(&mut stdin, "/find Module M07 calibration register")?;
+    let _ = read_until(&mut stdout, "pack1:f07.txt")?;
+
+    // Edit ALL 10 files simultaneously (> old MAX_REFRESH_PER_CALL = 8).
+    for i in 0..10 {
+        fs::write(
+            shelf.join(format!("f{i:02}.txt")),
+            format!("Module M{i:02} calibration register value is NEW-{i:02}99.\n"),
+        )?;
+    }
+
+    send_line(&mut stdin, "/find Module M07 calibration register")?;
+    let out = read_until(&mut stdout, "pack1:f07.txt")?;
+    send_line(&mut stdin, "/quit")?;
+    drop(stdin);
+    let mut err_buf = String::new();
+    stderr.read_to_string(&mut err_buf)?;
+    assert!(child.wait()?.success());
+    assert!(
+        !err_buf.contains("PointerStale"),
+        "bulk 10-file edit should refresh in a single /find:\nstderr:\n{err_buf}\nstdout:\n{out}"
+    );
+    assert!(out.contains("refreshed"), "expected refresh notice:\n{out}");
+    Ok(())
+}
+
+#[test]
+fn deleted_sibling_does_not_abort_valid_find_but_direct_query_fails_closed() -> Result<()> {
+    let Some(model) = model_06b() else {
+        return Ok(());
+    };
+    let s = Sandbox::new()?;
+    let shelf = s.0.join("shelf");
+    fs::create_dir(&shelf)?;
+    let alpha = shelf.join("alpha.txt");
+    let dead = shelf.join("dead.txt");
+    fs::write(&alpha, "Facility Alpha coolant valve code is QUARTZ-1111.\n")?;
+    fs::write(&dead, "Facility Dead sector beacon code is PHANTOM-9999.\n")?;
+
+    let (mut child, mut stdin, mut stdout, mut stderr) = spawn_repl(&s, &model, &shelf)?;
+    send_line(&mut stdin, "/find Facility Alpha coolant valve code")?;
+    let _ = read_until(&mut stdout, "pack1:alpha.txt")?;
+
+    // Edit alpha.txt AND delete unrelated sibling dead.txt.
+    fs::write(&alpha, "Facility Alpha coolant valve code is TOPAZ-3333.\n")?;
+    fs::remove_file(&dead)?;
+
+    send_line(&mut stdin, "/find Facility Alpha coolant valve code")?;
+    let valid_out = read_until(&mut stdout, "pack1:alpha.txt")?;
+    assert!(
+        valid_out.contains("refreshed"),
+        "expected alpha refreshed cleanly:\n{valid_out}"
+    );
+
+    // Direct query for deleted dead.txt MUST still fail closed with SourceMissing and 0 leaks.
+    send_line(&mut stdin, "/find Facility Dead sector beacon code")?;
+    let err_line = read_until(&mut stderr, "error:")?;
+    send_line(&mut stdin, "/quit")?;
+    drop(stdin);
+    let mut rest = String::new();
+    stdout.read_to_string(&mut rest)?;
+    assert!(child.wait()?.success());
+    assert!(
+        err_line.contains("SourceMissing"),
+        "expected SourceMissing on direct query for deleted file:\n{err_line}"
+    );
+    assert!(
+        !rest.contains("PHANTOM-9999"),
+        "deleted file secret leaked:\n{rest}"
+    );
+    Ok(())
+}

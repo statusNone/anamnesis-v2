@@ -46,7 +46,7 @@ fi
 kv=$(cd -- "${FOVEA_KV_DIR:-"$root/../fovea-kv"}" && pwd)
 build=$kv/build
 if [[ ! -f $build/libfovea_kv.so || ! -x $build/fovea-calibrate ]]; then
-    cmake -S "$kv" -B "$build" -DCMAKE_BUILD_TYPE=Release
+    cmake -S "$kv" -B "$build" -DCMAKE_BUILD_TYPE=Release -DFOVEA_KV_ENABLE_CUDA=OFF
     cmake --build "$build" --parallel 2 --target fovea_kv fovea-calibrate
 fi
 export FOVEA_KV_LIB_DIR=$build LD_LIBRARY_PATH="$build${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"

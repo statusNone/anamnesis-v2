@@ -391,6 +391,8 @@ impl Bm25Index {
     }
 }
 
+type PerDocCounts = (BTreeMap<crate::PointerId, usize>, Vec<BTreeMap<u64, usize>>);
+
 #[derive(Debug, Clone)]
 pub struct Bm25Sidecar {
     corpus: [u8; 32],
@@ -427,16 +429,9 @@ impl Bm25Sidecar {
         }
     }
 
-    /// Incrementally rebuild a sidecar in memory from `old_index`'s existing BM25
-    /// postings, substituting `new_text` for `replaced_old_id` -> `new_id` inside
-    /// `next_index` without touching unrelated sibling files on disk.
-    pub fn rebuild_replacing_pointer(
+    fn extract_per_doc_counts(
         old_index: &PointerIndex,
-        next_index: &PointerIndex,
-        replaced_old_id: crate::PointerId,
-        new_id: crate::PointerId,
-        new_text: &str,
-    ) -> Result<Self> {
+    ) -> Result<PerDocCounts> {
         let old_bm25 = old_index.bm25_index();
         let old_live_ord: BTreeMap<crate::PointerId, usize> = old_index
             .live()
@@ -455,6 +450,37 @@ impl Bm25Sidecar {
                 *entry.entry(hash).or_default() += tf;
             }
         }
+        Ok((old_live_ord, per_doc))
+    }
+
+    /// Build a filtered subset sidecar purely in memory from `old_index`'s existing
+    /// BM25 postings for the active records present in `next_index` (zero disk reads).
+    pub fn rebuild_subset(old_index: &PointerIndex, next_index: &PointerIndex) -> Result<Self> {
+        let (old_live_ord, per_doc) = Self::extract_per_doc_counts(old_index)?;
+        let mut stats = Bm25Index::default();
+        for rec in next_index.live() {
+            let ord = old_live_ord.get(&rec.pointer_id).ok_or_else(|| {
+                Error::InvalidArg("unexpected live pointer during subset BM25 rebuild".into())
+            })?;
+            stats.push(per_doc[*ord].clone());
+        }
+        Ok(Self {
+            corpus: next_index.corpus_digest(),
+            stats: Arc::new(stats.finish()),
+        })
+    }
+
+    /// Incrementally rebuild a sidecar in memory from `old_index`'s existing BM25
+    /// postings, substituting `new_text` for `replaced_old_id` -> `new_id` inside
+    /// `next_index` without touching unrelated sibling files on disk.
+    pub fn rebuild_replacing_pointer(
+        old_index: &PointerIndex,
+        next_index: &PointerIndex,
+        replaced_old_id: crate::PointerId,
+        new_id: crate::PointerId,
+        new_text: &str,
+    ) -> Result<Self> {
+        let (old_live_ord, per_doc) = Self::extract_per_doc_counts(old_index)?;
         let replacement = frequencies(new_text);
         let mut stats = Bm25Index::default();
         for rec in next_index.live() {

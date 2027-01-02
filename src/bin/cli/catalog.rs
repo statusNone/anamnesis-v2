@@ -18,7 +18,19 @@ const SHORTLIST_K: usize = 8;
 const DISPLAY_TOP_K: usize = 4;
 const ADMIT_VOID_THRESHOLD: f32 = -0.15;
 const TEMP_WSIG_PAGE_ID: &str = "__anamnesis_wsig_tmp";
-const MAX_REFRESH_PER_CALL: usize = 8;
+const MAX_REFRESH_PER_CALL: usize = 64;
+
+fn is_unreadable_sibling_err(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::SourceMissing { .. }
+            | Error::NotRegularFile { .. }
+            | Error::PathOutsideAllowedRoot { .. }
+    ) || matches!(
+        err,
+        Error::Io { detail, .. } if detail.to_ascii_lowercase().contains("permission denied")
+    )
+}
 const NOPE_BETA_ERR: &str = "NoPE -beta dimming requires a dimmer-capable backend such as dory2; the loaded backend lacks FOVEA_KV_CAP_NOPE_DIMMER";
 const BOKEH_CAP_ERR: &str =
     "BOKEH focus requires FOVEA_KV_CAP_ROPE_BOKEH or FOVEA_KV_CAP_NOPE_DIMMER";
@@ -365,6 +377,7 @@ pub(super) fn pad_sparse_bank_scores(
 pub struct DirectPagingPlan {
     pub hops: Vec<DirectPagingHopPlan>,
     pub void_score: f32,
+    pub refreshed: Vec<String>,
     pub report: Option<GateReport>,
 }
 
@@ -1327,6 +1340,7 @@ impl Library {
         };
         // Verify local identifiers within the bounded shortlist.
         let mut candidates = Vec::with_capacity(hits.len());
+        let mut first_broken_err: Option<Error> = None;
         for hit in hits {
             let viewport = match catalog.materialize_viewport(
                 &hit.id,
@@ -1341,11 +1355,22 @@ impl Library {
                         source,
                     }));
                 }
+                Err(source) if is_unreadable_sibling_err(&source) => {
+                    if first_broken_err.is_none() {
+                        first_broken_err = Some(source);
+                    }
+                    continue;
+                }
                 Err(e) => return Err(e.into()),
             };
             let cov = catalog.corpus_identifier_coverage(q, &viewport.center_text);
             let evidence = signal.with_identifier_coverage(cov);
             candidates.push((hit, cov, evidence));
+        }
+        if candidates.is_empty() {
+            if let Some(err) = first_broken_err {
+                return Err(err.into());
+            }
         }
         candidates.sort_by(|(ha, ca, ea), (hb, cb, eb)| {
             cb.total_cmp(ca)
@@ -1368,11 +1393,17 @@ impl Library {
                 best_sig = recomputed;
             }
         }
-        if !should_admit_candidate(best_cov, &best_sig, dense_z, dense_margin)
-            && best_sig.void_score < ADMIT_VOID_THRESHOLD
-        {
-            best_sig.void_score = 0.0_f32.max(ADMIT_VOID_THRESHOLD + 0.5);
-            best_sig.presence_score = -best_sig.void_score;
+        let admitted = should_admit_candidate(best_cov, &best_sig, dense_z, dense_margin);
+        if !admitted {
+            // If a shortlisted sibling failed verification and no surviving candidate matched
+            // the query, fail closed with the broken sibling's error rather than silently skipping.
+            if let Some(err) = first_broken_err {
+                return Err(err.into());
+            }
+            if best_sig.void_score < ADMIT_VOID_THRESHOLD {
+                best_sig.void_score = 0.0_f32.max(ADMIT_VOID_THRESHOLD + 0.5);
+                best_sig.presence_score = -best_sig.void_score;
+            }
         }
         candidates.truncate(DISPLAY_TOP_K);
         Ok((
@@ -1556,6 +1587,14 @@ impl Library {
         )))
     }
 
+    fn max_refresh_budget(&self) -> usize {
+        self.catalog
+            .mounted_packs()
+            .map(|p| p.index().len())
+            .sum::<usize>()
+            .clamp(32, MAX_REFRESH_PER_CALL)
+    }
+
     pub fn rank_with_refresh(
         &mut self,
         kv: &mut FoveaKv,
@@ -1563,7 +1602,8 @@ impl Library {
     ) -> Result<(Vec<PackHit>, EpistemicVoidSignal, Vec<String>)> {
         let mut refreshed = Vec::new();
         let mut seen_stale = BTreeSet::new();
-        for _ in 0..MAX_REFRESH_PER_CALL {
+        let budget = self.max_refresh_budget();
+        for _ in 0..budget {
             match Self::rank_in_with_mode(&self.catalog, kv, q, self.hybrid_lexical) {
                 Ok((hits, sig)) => return Ok((hits, sig, refreshed)),
                 Err(err) => {
@@ -1792,7 +1832,28 @@ impl Library {
                 if let Some(bank) = build_live_anchor_bank(&idx, &sub_anchors)? {
                     idx.set_live_anchors(Some(bank));
                 }
-                filtered.mount_live_index(pack.id().to_owned(), root, idx)?;
+                let mode = if pack.has_lexical() {
+                    RetrievalMode::Bm25Hybrid
+                } else {
+                    RetrievalMode::DenseOnly
+                };
+                // Filter the BM25 sidecar purely in memory so filtered Loom gates never
+                // abort on stale sibling/permitted files before the refresh retry loops run.
+                let sidecar = if pack.has_lexical() {
+                    Some(Bm25Sidecar::rebuild_subset(pack.index(), &idx)?)
+                } else {
+                    None
+                };
+                filtered.mount_preloaded_pack(
+                    pack.id().to_owned(),
+                    ROOT_WORKSPACE.into(),
+                    root,
+                    idx,
+                    sidecar,
+                    pack.card().tags.clone(),
+                    pack.card().description.clone(),
+                    mode,
+                )?;
             }
         }
         Ok(filtered)
@@ -1888,7 +1949,8 @@ impl Library {
             } else {
                 let mut seen_stale = BTreeSet::new();
                 let mut result = None;
-                for _ in 0..MAX_REFRESH_PER_CALL {
+                let budget = self.max_refresh_budget();
+                for _ in 0..budget {
                     let filtered = self.build_filtered_catalog(&permitted_ids)?;
                     match Self::rank_in_with_mode(&filtered, kv, q, self.hybrid_lexical) {
                         Ok(v) => {
@@ -2124,6 +2186,7 @@ impl Library {
             return Ok(Some(DirectPagingPlan {
                 hops: Vec::new(),
                 void_score: 0.0,
+                refreshed: Vec::new(),
                 report,
             }));
         }
@@ -2136,12 +2199,15 @@ impl Library {
             return Ok(Some(DirectPagingPlan {
                 hops: Vec::new(),
                 void_score: 0.0,
+                refreshed: Vec::new(),
                 report,
             }));
         };
         let bank_limit = total.min(65536);
         let mut seen_stale = BTreeSet::new();
-        for _ in 0..MAX_REFRESH_PER_CALL {
+        let mut refreshed = Vec::new();
+        let budget = self.max_refresh_budget();
+        for _ in 0..budget {
             let filtered_owned = if has_filter {
                 Some(self.build_filtered_catalog(&permitted_ids)?)
             } else {
@@ -2240,9 +2306,10 @@ impl Library {
                     });
                     if let Some(sid) = stale_id {
                         if seen_stale.insert(sid.clone()) {
-                            if let Some(RefreshedPointer(new_id, _, _, _)) =
+                            if let Some(RefreshedPointer(new_id, rel, _, _)) =
                                 self.refresh_stale_pointer(kv, &sid)?
                             {
+                                refreshed.push(format!("{}:{rel}", sid.pack_id));
                                 permitted_ids.remove(&sid);
                                 permitted_ids.insert(new_id);
                                 continue;
@@ -2310,9 +2377,10 @@ impl Library {
                         if !seen_stale.insert(sid.clone()) {
                             return Err(err);
                         }
-                        if let Some(RefreshedPointer(new_id, _, _, _)) =
+                        if let Some(RefreshedPointer(new_id, rel, _, _)) =
                             self.refresh_stale_pointer(kv, &sid)?
                         {
+                            refreshed.push(format!("{}:{rel}", sid.pack_id));
                             permitted_ids.remove(&sid);
                             permitted_ids.insert(new_id);
                             refreshed_any = true;
@@ -2363,6 +2431,7 @@ impl Library {
             return Ok(Some(DirectPagingPlan {
                 hops,
                 void_score: signal.void_score,
+                refreshed,
                 report,
             }));
         }

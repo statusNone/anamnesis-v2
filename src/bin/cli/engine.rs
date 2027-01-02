@@ -790,6 +790,7 @@ impl Engine {
                 completion_tokens: tokens,
                 mount: Mounts {
                     void: plan.void_score,
+                    refreshed: plan.refreshed,
                     skipped: true,
                     ..Default::default()
                 },
@@ -916,6 +917,7 @@ impl Engine {
                 Vec::new()
             },
             saved: if outcome.answered { win_saved } else { 0 },
+            refreshed: plan.refreshed,
             us: total_op_us.round().max(0.0) as u128,
             void: plan.void_score,
             skipped: false,
@@ -991,11 +993,25 @@ impl Engine {
         if gate.is_none() {
             if let Some(pin_id) = self.lib.pin.clone() {
                 if let Some(active) = self.tabs.active().cloned() {
-                    if self.tab_pointers.get(&active.session_id) == Some(&pin_id) {
+                    // Re-sync stale cached tab pointer if /find refreshed the file earlier.
+                    let synced = match self.tab_pointers.get(&active.session_id).cloned() {
+                        Some(cached) if self.lib.catalog.pack(&cached.pack_id).and_then(|p| p.index().get(&cached.pointer_id)).is_some() => {
+                            (Some(cached), false)
+                        }
+                        cached => match self.lib.resolve_mount_entry(&active.session_id) {
+                            Ok((_, current)) => {
+                                let changed = cached.as_ref() != Some(&current);
+                                self.tab_pointers.insert(active.session_id.clone(), current.clone());
+                                (Some(current), changed)
+                            }
+                            Err(_) => (cached, false),
+                        },
+                    };
+                    if synced.0.as_ref() == Some(&pin_id) {
                         let mount_start = Instant::now();
                         let mut refreshed_pages = Vec::new();
                         let (framed, page_id, label, updated, effective_pin) =
-                            match self.prepare_verified_tab_slice(&active.session_id, false) {
+                            match self.prepare_verified_tab_slice(&active.session_id, synced.1) {
                                 Ok(v) => v,
                                 Err(err)
                                     if matches!(
@@ -1281,6 +1297,7 @@ impl Engine {
                     text: final_text,
                     mount: Mounts {
                         void: plan.void_score,
+                        refreshed: plan.refreshed,
                         skipped: true,
                         ..Default::default()
                     },
@@ -1403,6 +1420,7 @@ impl Engine {
                 Vec::new()
             },
             saved: if outcome.answered { *win_saved } else { 0 },
+            refreshed: plan.refreshed,
             us: total_op_us.round().max(0.0) as u128,
             void: plan.void_score,
             skipped: false,
@@ -1546,6 +1564,27 @@ impl Engine {
         Ok(Some(saved))
     }
 
+    fn resolve_tab_pointer(&mut self, session_id: &str) -> Result<(PackPointerId, bool)> {
+        let cached = self.tab_pointers.get(session_id).cloned();
+        let live_in_catalog = cached.as_ref().is_some_and(|id| {
+            self.lib
+                .catalog
+                .pack(&id.pack_id)
+                .and_then(|p| p.index().get(&id.pointer_id))
+                .is_some()
+        });
+        if live_in_catalog {
+            if let Some(id) = cached {
+                return Ok((id, false));
+            }
+        }
+        let (_, current) = self.lib.resolve_mount_entry(session_id)?;
+        let changed = cached.as_ref() != Some(&current);
+        self.tab_pointers
+            .insert(session_id.to_owned(), current.clone());
+        Ok((current, changed))
+    }
+
     /// Reads, SHA-256 verifies (`A1-H1`), UTF-8 snaps, and frames a bookmarked tab slice
     /// without mutating Band-1 KV or tab state.
     fn prepare_verified_tab_slice(
@@ -1560,17 +1599,30 @@ impl Engine {
             .find(|t| t.session_id == session_id)
             .cloned()
             .ok_or_else(|| format!("unknown tab {session_id:?}"))?;
-        let ptr_id = match self.tab_pointers.get(session_id).cloned() {
-            Some(id) => id,
-            None => {
-                let (_, id) = self.lib.resolve_mount_entry(session_id)?;
-                self.tab_pointers.insert(session_id.to_owned(), id.clone());
-                id
+        let (mut ptr_id, ptr_changed) = self.resolve_tab_pointer(session_id)?;
+        let mut effective_did_refresh = did_refresh || ptr_changed;
+        let bytes = match self.lib.read_verified_tab_bytes(&ptr_id) {
+            Ok(b) => b,
+            Err(err)
+                if matches!(
+                    err.downcast_ref::<anamnesis_v2::Error>(),
+                    Some(anamnesis_v2::Error::NotFound(_))
+                ) =>
+            {
+                let (_, current) = self.lib.resolve_mount_entry(session_id)?;
+                if current == ptr_id {
+                    return Err(err);
+                }
+                self.tab_pointers
+                    .insert(session_id.to_owned(), current.clone());
+                ptr_id = current;
+                effective_did_refresh = true;
+                self.lib.read_verified_tab_bytes(&ptr_id)?
             }
+            Err(err) => return Err(err),
         };
-        let bytes = self.lib.read_verified_tab_bytes(&ptr_id)?;
         let (s, e, window_bytes, line_span) =
-            adjust_tab_span_for_len(&cursor, &bytes, did_refresh);
+            adjust_tab_span_for_len(&cursor, &bytes, effective_did_refresh);
         if s >= e || e > bytes.len() {
             return Err("tab viewport span is empty or out of bounds".into());
         }

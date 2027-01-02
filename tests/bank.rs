@@ -191,11 +191,14 @@ fn dag_dedup_transitive_include_exclude_and_cycle_rejection() -> Result<()> {
         .arg(&corrupt_path)
         .arg("INSERT INTO edges (parent_id, child_id, mode, ord) VALUES ('c1', 'c2', 'include', 1);")
         .status()?;
-    if st.success() {
-        let cb2 = Bank::open_readonly(&corrupt_path)?;
-        let err = cb2.resolve_dag("c1").unwrap_err();
-        assert!(err.to_string().contains("cycle"), "corrupted read err={err}");
-    }
+    assert!(
+        st.success(),
+        "sqlite3 failed to inject cycle into {}",
+        corrupt_path.display()
+    );
+    let cb2 = Bank::open_readonly(&corrupt_path)?;
+    let err = cb2.resolve_dag("c1").unwrap_err();
+    assert!(err.to_string().contains("cycle"), "corrupted read err={err}");
 
     Ok(())
 }
@@ -625,6 +628,178 @@ fn relocation_check_unique_in_scope_out_of_scope_ambiguous_and_symlink() -> Resu
     )?
     .is_none());
 
+    Ok(())
+}
+
+#[test]
+fn resized_file_sync_keeps_single_pointer_and_remounts_cleanly() -> Result<()> {
+    let tmp = TempDir::new("resize")?;
+    let docs = tmp.0.join("docs");
+    fs::create_dir_all(&docs)?;
+    let f = docs.join("note.md");
+    let v1 = "Initial 47-byte routing note for resize test!!\n";
+    assert_eq!(v1.len(), 47);
+    fs::write(&f, v1)?;
+
+    let bank_path = tmp.0.join("resize.bank");
+    let bank = Bank::open_or_create(&bank_path)?;
+    bank.add_fs_leaf("docs", &docs, &[])?;
+    let r1 = bank.sync_bank("docs")?;
+    assert_eq!(r1.added, 1);
+    assert_eq!(r1.doc_count, 1);
+
+    // Append 21 bytes (total length 68).
+    thread::sleep(Duration::from_millis(15));
+    let v2 = format!("{v1}Extra 21 bytes here!\n");
+    assert_eq!(v2.len(), 68);
+    fs::write(&f, &v2)?;
+
+    let r2 = bank.sync_bank("docs")?;
+    assert_eq!(r2.updated, 1);
+    assert_eq!(r2.doc_count, 1);
+
+    let ptrs = bank.list_pointers("docs")?;
+    assert_eq!(ptrs.len(), 1, "expected strictly 1 pointer row, got {ptrs:?}");
+    assert_eq!(ptrs[0].byte_start, 0);
+    assert_eq!(ptrs[0].byte_end, 68);
+    assert_eq!(ptrs[0].size_bytes, 68);
+
+    // Remount into PackCatalog cleanly with zero BM25 sidecar corpus mismatch.
+    let (_node, mount_root, index, sidecar) = bank.load_leaf_pack_parts("docs")?;
+    let mut catalog = anamnesis_v2::PackCatalog::new();
+    catalog.mount_preloaded_pack(
+        "docs".into(),
+        ROOT_WORKSPACE.into(),
+        &mount_root,
+        index,
+        sidecar,
+        vec!["fs".into()],
+        Some("bank:docs".into()),
+        anamnesis_v2::RetrievalMode::Bm25Hybrid,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn remove_single_file_leaf_clears_scope_meta() -> Result<()> {
+    let tmp = TempDir::new("single-scope")?;
+    let single_dir = tmp.0.join("single");
+    let full_dir = tmp.0.join("full");
+    fs::create_dir_all(&single_dir)?;
+    fs::create_dir_all(&full_dir)?;
+    let one = single_dir.join("only.md");
+    fs::write(&one, "single scoped document alpha beta gamma\n")?;
+    fs::write(full_dir.join("a.md"), "first dir document delta epsilon\n")?;
+    fs::write(full_dir.join("b.md"), "second dir document zeta eta theta\n")?;
+
+    let bank_path = tmp.0.join("scope.bank");
+    let bank = Bank::open_or_create(&bank_path)?;
+    bank.sync_single_file_leaf("foo", &one)?;
+    assert_eq!(bank.list_pointers("foo")?.len(), 1);
+
+    assert!(bank.remove_node("foo")?);
+    bank.add_fs_leaf("foo", &full_dir, &[])?;
+    let r = bank.sync_bank("foo")?;
+    assert_eq!(r.doc_count, 2, "stale single_file scope hid directory files: {r:?}");
+    assert_eq!(bank.list_pointers("foo")?.len(), 2);
+
+    // Also verify overwriting a live single-file leaf directly with add_fs_leaf clears scope meta.
+    bank.sync_single_file_leaf("bar", &one)?;
+    assert_eq!(bank.list_pointers("bar")?.len(), 1);
+    bank.add_fs_leaf("bar", &full_dir, &[])?;
+    let r2 = bank.sync_bank("bar")?;
+    assert_eq!(r2.doc_count, 2, "add_fs_leaf did not clear single_file scope: {r2:?}");
+    Ok(())
+}
+
+#[test]
+fn foreign_delete_mode_db_is_bit_identical_on_rejection() -> Result<()> {
+    let tmp = TempDir::new("foreign-ro")?;
+    let foreign = tmp.0.join("foreign.db");
+    let st = Command::new("sqlite3")
+        .arg(&foreign)
+        .arg("PRAGMA journal_mode=DELETE; CREATE TABLE t(x TEXT); INSERT INTO t VALUES ('keep');")
+        .status()?;
+    assert!(st.success(), "failed to create foreign sqlite db");
+
+    let before_bytes = fs::read(&foreign)?;
+    let before_sha = anamnesis_v2::sha256_bytes(&before_bytes);
+
+    assert!(Bank::open_existing(&foreign).is_err());
+    assert!(Bank::open_or_create(&foreign).is_err());
+    assert!(Bank::open_readonly(&foreign).is_err());
+
+    let out = Command::new(env!("CARGO_BIN_EXE_anamnesis"))
+        .env("CUDA_VISIBLE_DEVICES", "")
+        .args(["bank", "sync", "--bank-file", foreign.to_str().ok_or("foreign")?])
+        .output()?;
+    assert!(!out.status.success());
+
+    let after_bytes = fs::read(&foreign)?;
+    let after_sha = anamnesis_v2::sha256_bytes(&after_bytes);
+    assert_eq!(
+        before_sha, after_sha,
+        "foreign DB bytes were mutated when rejected!"
+    );
+    assert!(!PathBuf::from(format!("{}-wal", foreign.display())).exists());
+    assert!(!PathBuf::from(format!("{}-shm", foreign.display())).exists());
+    Ok(())
+}
+
+#[test]
+fn relocation_wide_dir_bounds_enumerated_entries() -> Result<()> {
+    let tmp = TempDir::new("wide-reloc")?;
+    let wide = tmp.0.join("wide");
+    fs::create_dir_all(&wide)?;
+    for i in 0..2200usize {
+        fs::write(wide.join(format!("f_{i:04}.txt")), "x\n")?;
+    }
+    let missing_sha = anamnesis_v2::sha256_bytes(b"definitely-missing-content-needle");
+    let (found, visited) = anamnesis_v2::find_relocated_file_in_scope_counted(
+        &wide,
+        &[],
+        33,
+        &missing_sha,
+        anamnesis_v2::BANK_RELOCATE_MAX_ENTRIES,
+    )?;
+    assert!(found.is_none());
+    assert_eq!(
+        visited,
+        anamnesis_v2::BANK_RELOCATE_MAX_ENTRIES,
+        "must stop enumerating at max_entries={}",
+        anamnesis_v2::BANK_RELOCATE_MAX_ENTRIES
+    );
+    Ok(())
+}
+
+#[test]
+fn corrupt_pointer_rel_path_fails_closed_on_load() -> Result<()> {
+    let tmp = TempDir::new("bad-rel")?;
+    let docs = tmp.0.join("docs");
+    fs::create_dir_all(&docs)?;
+    let bank_path = tmp.0.join("badrel.bank");
+    let bank = Bank::open_or_create(&bank_path)?;
+    bank.add_fs_leaf("docs", &docs, &[])?;
+    drop(bank);
+
+    let zeros_hex = "0".repeat(64);
+    let st = Command::new("sqlite3")
+        .arg(&bank_path)
+        .arg(format!(
+            "INSERT INTO pointers \
+             (bank_id, rel_path, byte_start, byte_end, line_start, line_end, total_lines, mtime_ns, size_bytes, sha256_hex, vec_f16, doc_len_tokens, updated_at) \
+             VALUES ('docs', '../escape.txt', 0, 10, 1, 1, 1, 0, 10, '{zeros_hex}', zeroblob(1024), 1, 0);"
+        ))
+        .status()?;
+    assert!(st.success(), "failed to inject bad rel_path");
+
+    let bank2 = Bank::open_readonly(&bank_path)?;
+    let err = bank2.list_pointers("docs").unwrap_err();
+    assert!(
+        matches!(err, Error::CorruptFormat(_)) && err.to_string().contains("rel_path"),
+        "expected CorruptFormat on ../escape.txt, got: {err}"
+    );
+    assert!(bank2.load_leaf_pack_parts("docs").is_err());
     Ok(())
 }
 

@@ -396,7 +396,7 @@ fn bank_relocated_file_resolves_and_outside_move_fails_closed_e2e() -> Result<()
     assert!(!alpha_orig.exists());
     assert!(alpha_moved.is_file());
 
-    // Move alpha_renamed.txt outside approved root -> fail closed!
+    // Move alpha_renamed.txt outside approved root -> fail closed with exact HTTP 400 + SourceMissing!
     fs::rename(&alpha_moved, outside_dir.join("alpha_gone.txt"))?;
     let r_gone = post(
         &addr,
@@ -404,8 +404,12 @@ fn bank_relocated_file_resolves_and_outside_move_fails_closed_e2e() -> Result<()
         r#"{"model":"mock","messages":[{"role":"user","content":"AAAAAAAAK"}],"temperature":0}"#,
     )?;
     assert!(
-        !r_gone.starts_with("HTTP/1.1 200 "),
-        "out-of-scope move must fail closed: {r_gone}"
+        r_gone.starts_with("HTTP/1.1 400 ") || r_gone.starts_with("HTTP/1.1 500 "),
+        "out-of-scope move must fail closed with error status: {r_gone}"
+    );
+    assert!(
+        r_gone.contains("SourceMissing"),
+        "expected SourceMissing payload on out-of-scope move: {r_gone}"
     );
 
     stop_server(srv)?;
@@ -574,5 +578,151 @@ fn bank_unified_live_ingest_placement_persistence_and_temp_flag_e2e() -> Result<
         "temp ingest canary prose leaked into anamnesis.bank!"
     );
 
+    Ok(())
+}
+
+#[test]
+fn persistent_dir_ingest_preserves_exclude_globs_e2e() -> Result<()> {
+    let root = TempDir::new("keep-globs-e2e")?;
+    let so = compile_mock_so(&root.0)?;
+    let so_s = so.to_str().ok_or("so")?;
+
+    let docs = root.0.join("docs");
+    fs::create_dir_all(&docs)?;
+    fs::write(docs.join("keep.md"), "GGGGGGGGK keep this document in bank\n")?;
+    fs::write(docs.join("drop.tmp"), "TMP_EXCLUDED_CANARY_449911\n")?;
+
+    let bank_path = root.0.join("globs.bank");
+    let bank = Bank::open_or_create(&bank_path)?;
+    bank.add_fs_leaf("docs", &docs, &["*.tmp".to_owned()])?;
+    bank.sync_bank("docs")?;
+    drop(bank);
+
+    let cfg = root.0.join("config.toml");
+    fs::write(&cfg, "model_dirs = []\n")?;
+    let selector = format!("{}#docs", bank_path.display());
+
+    let (srv, addr, _) = start_server(
+        &cfg,
+        &[
+            "--model",
+            "mock",
+            "--backend-lib",
+            so_s,
+            "--bank",
+            &selector,
+            "--loom",
+            "--direct-paging",
+        ],
+    )?;
+
+    let body = format!(r#"{{"path":"{}"}}"#, docs.display());
+    let resp = post(&addr, "/v1/anamnesis/ingest", &body)?;
+    assert!(resp.starts_with("HTTP/1.1 200 "), "ingest failed: {resp}");
+    assert!(resp.contains("\"bank_id\":\"docs\""), "{resp}");
+    stop_server(srv)?;
+
+    let reloaded = Bank::open_readonly(&bank_path)?;
+    let node = reloaded.get_node("docs")?.ok_or("missing docs node")?;
+    assert_eq!(
+        node.exclude_globs,
+        vec!["*.tmp".to_owned()],
+        "persistent dir ingest wiped exclude_globs!"
+    );
+    let rels: Vec<String> = reloaded
+        .list_pointers("docs")?
+        .into_iter()
+        .map(|p| p.rel_path)
+        .collect();
+    assert_eq!(rels, vec!["keep.md"]);
+    Ok(())
+}
+
+#[test]
+fn legacy_pack_flag_backcompat_e2e() -> Result<()> {
+    use anamnesis_v2::{
+        extract_key_a2, sha256_bytes, text_to_jepa512_sketch, BirthRole, Bm25Sidecar,
+        JepaSourceTag, PointerId, PointerIndex, PointerRecord, PointerState, RootPolicy,
+        SourceRef, DETERMINISTIC_PROJECTOR_FP, ROOT_WORKSPACE,
+    };
+
+    let root = TempDir::new("legacy-pack-e2e")?;
+    let so = compile_mock_so(&root.0)?;
+    let so_s = so.to_str().ok_or("so")?;
+
+    let pack_dir = root.0.join("legacy_pack");
+    fs::create_dir_all(&pack_dir)?;
+    let b1 = b"LLLLLLLLK legacy pack alpha entry\n";
+    let b2 = b"MMMMMMMMK legacy pack beta entry\n";
+    fs::write(pack_dir.join("l1.txt"), b1)?;
+    fs::write(pack_dir.join("l2.txt"), b2)?;
+
+    let mut policy = RootPolicy::new();
+    policy.register_root(ROOT_WORKSPACE, &pack_dir)?;
+    let mut idx = PointerIndex::new();
+    for (name, bytes) in [("l1.txt", &b1[..]), ("l2.txt", &b2[..])] {
+        let hash = sha256_bytes(bytes);
+        let text = std::str::from_utf8(bytes)?;
+        let src = SourceRef::LocalFile {
+            whole_file: true,
+            root_id: ROOT_WORKSPACE.into(),
+            rel_path: name.into(),
+            byte_start: 0,
+            byte_end: bytes.len() as u64,
+            expected_sha256: hash,
+        };
+        let pid = PointerId::derive(&src, BirthRole::External);
+        idx.insert(PointerRecord {
+            pointer_id: pid,
+            source: src,
+            birth_role: BirthRole::External,
+            source_sha256: hash,
+            stat_hint: Some(policy.stat_regular_under_root(ROOT_WORKSPACE, name)?),
+            created_at_ns: 0,
+            created_step: 0,
+            last_access_step: 0,
+            access_count: 0,
+            peak_gaze_mass: 0.0,
+            jepa_source_tag: JepaSourceTag::TextSketch512,
+            projector_fp: DETERMINISTIC_PROJECTOR_FP,
+            jepa_512: text_to_jepa512_sketch(text),
+            key_a2: extract_key_a2(text),
+            state: PointerState::ColdDormant,
+        })?;
+    }
+    let anmp_path = pack_dir.join("pointers.anmp");
+    idx.save_atomic_under_root(&policy, ROOT_WORKSPACE, "pointers.anmp")?;
+    Bm25Sidecar::build(&idx, &policy)?.save_atomic_under_root(
+        &policy,
+        ROOT_WORKSPACE,
+        "terms.anmb",
+    )?;
+
+    let cfg = root.0.join("config.toml");
+    fs::write(&cfg, "model_dirs = []\n")?;
+    let (srv, addr, _) = start_server(
+        &cfg,
+        &[
+            "--model",
+            "mock",
+            "--backend-lib",
+            so_s,
+            "--pack",
+            anmp_path.to_str().ok_or("anmp")?,
+            "--loom",
+            "--direct-paging",
+        ],
+    )?;
+
+    let r = post(
+        &addr,
+        "/v1/chat/completions",
+        r#"{"model":"mock","messages":[{"role":"user","content":"LLLLLLLLK"}],"temperature":0}"#,
+    )?;
+    assert!(
+        r.starts_with("HTTP/1.1 200 ") && r.contains("pack1:l1.txt@SHARP"),
+        "legacy --pack mount failed: {r}"
+    );
+    stop_server(srv)?;
     Ok(())
 }

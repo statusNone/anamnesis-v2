@@ -18,7 +18,7 @@ use crate::index::PointerIndex;
 use crate::jepa::DETERMINISTIC_PROJECTOR_FP;
 use crate::pointer::{BirthRole, PointerId, PointerRecord, PointerState, SourceRef};
 use crate::posix_io::{
-    validate_bare_filename, RootPolicy, StatHint, ROOT_WORKSPACE,
+    validate_bare_filename, validate_rel_path, RootPolicy, StatHint, ROOT_WORKSPACE,
 };
 use crate::semantic::{terms, text_to_jepa512_sketch, JepaSourceTag, JEPA_DIM};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1041,8 +1041,10 @@ impl Bank {
             path: path.to_path_buf(),
             routing_dim: BANK_DEFAULT_DIM,
         };
-        bank.set_pragmas(false)?;
+        // Verify identity strictly BEFORE executing any write-mutating PRAGMA (e.g. journal_mode=WAL)!
+        bank.exec_pragma_busy_timeout()?;
         bank.verify_identity()?;
+        bank.set_pragmas(false)?;
         bank.routing_dim = bank.load_routing_dim()?;
         Ok(bank)
     }
@@ -1132,9 +1134,9 @@ impl Bank {
         if !needs_init {
             // Fail closed BEFORE running any DDL/PRAGMA writes on an unrelated file!
             bank.verify_identity()?;
-        }
-        bank.set_pragmas(needs_init)?;
-        if needs_init {
+            bank.set_pragmas(false)?;
+        } else {
+            bank.set_pragmas(false)?;
             bank.init_schema()?;
             let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
         }
@@ -1210,64 +1212,76 @@ impl Bank {
     }
 
     fn init_schema(&self) -> Result<()> {
-        self.exec_sql(
-            "CREATE TABLE IF NOT EXISTS meta (\
-                key TEXT PRIMARY KEY,\
-                value TEXT NOT NULL\
-             );\
-             CREATE TABLE IF NOT EXISTS banks (\
-                id TEXT PRIMARY KEY,\
-                kind TEXT NOT NULL CHECK(kind IN ('fs','session','group')),\
-                root_path TEXT,\
-                exclude_globs TEXT NOT NULL DEFAULT '',\
-                centroid_f16 BLOB,\
-                mu_cos REAL,\
-                sigma_cos REAL,\
-                p10_cos REAL,\
-                doc_count INTEGER NOT NULL DEFAULT 0,\
-                created_at INTEGER NOT NULL,\
-                updated_at INTEGER NOT NULL\
-             );\
-             CREATE TABLE IF NOT EXISTS edges (\
-                parent_id TEXT NOT NULL REFERENCES banks(id) ON DELETE CASCADE,\
-                child_id TEXT NOT NULL REFERENCES banks(id) ON DELETE CASCADE,\
-                mode TEXT NOT NULL CHECK(mode IN ('include','exclude')),\
-                ord INTEGER NOT NULL DEFAULT 0,\
-                PRIMARY KEY (parent_id, child_id)\
-             );\
-             CREATE TABLE IF NOT EXISTS pointers (\
-                bank_id TEXT NOT NULL REFERENCES banks(id) ON DELETE CASCADE,\
-                rel_path TEXT NOT NULL,\
-                byte_start INTEGER NOT NULL DEFAULT 0,\
-                byte_end INTEGER NOT NULL,\
-                line_start INTEGER NOT NULL DEFAULT 1,\
-                line_end INTEGER NOT NULL DEFAULT 1,\
-                total_lines INTEGER NOT NULL DEFAULT 1,\
-                mtime_ns INTEGER NOT NULL,\
-                size_bytes INTEGER NOT NULL,\
-                sha256_hex TEXT NOT NULL,\
-                vec_f16 BLOB NOT NULL,\
-                doc_len_tokens INTEGER NOT NULL,\
-                updated_at INTEGER NOT NULL,\
-                PRIMARY KEY (bank_id, rel_path, byte_start, byte_end)\
-             );\
-             CREATE TABLE IF NOT EXISTS term_blobs (\
-                bank_id TEXT PRIMARY KEY REFERENCES banks(id) ON DELETE CASCADE,\
-                anmb_blob BLOB NOT NULL,\
-                doc_count INTEGER NOT NULL,\
-                updated_at INTEGER NOT NULL\
-             );",
-        )?;
-        let now = now_unix_s().to_string();
-        let fp_hex = hex_encode(&DETERMINISTIC_PROJECTOR_FP);
-        let dim_s = BANK_DEFAULT_DIM.to_string();
-        let ver_s = BANK_USER_VERSION.to_string();
-        self.set_meta("schema_version", &ver_s)?;
-        self.set_meta("routing_dim", &dim_s)?;
-        self.set_meta("projector_fp", &fp_hex)?;
-        self.set_meta("created_at", &now)?;
-        self.set_meta("updated_at", &now)?;
-        Ok(())
+        self.with_immediate_tx(|| {
+            self.exec_sql(
+                "CREATE TABLE IF NOT EXISTS meta (\
+                    key TEXT PRIMARY KEY,\
+                    value TEXT NOT NULL\
+                 );\
+                 CREATE TABLE IF NOT EXISTS banks (\
+                    id TEXT PRIMARY KEY,\
+                    kind TEXT NOT NULL CHECK(kind IN ('fs','session','group')),\
+                    root_path TEXT,\
+                    exclude_globs TEXT NOT NULL DEFAULT '',\
+                    centroid_f16 BLOB,\
+                    mu_cos REAL,\
+                    sigma_cos REAL,\
+                    p10_cos REAL,\
+                    doc_count INTEGER NOT NULL DEFAULT 0,\
+                    created_at INTEGER NOT NULL,\
+                    updated_at INTEGER NOT NULL\
+                 );\
+                 CREATE TABLE IF NOT EXISTS edges (\
+                    parent_id TEXT NOT NULL REFERENCES banks(id) ON DELETE CASCADE,\
+                    child_id TEXT NOT NULL REFERENCES banks(id) ON DELETE CASCADE,\
+                    mode TEXT NOT NULL CHECK(mode IN ('include','exclude')),\
+                    ord INTEGER NOT NULL DEFAULT 0,\
+                    PRIMARY KEY (parent_id, child_id)\
+                 );\
+                 CREATE TABLE IF NOT EXISTS pointers (\
+                    bank_id TEXT NOT NULL REFERENCES banks(id) ON DELETE CASCADE,\
+                    rel_path TEXT NOT NULL,\
+                    byte_start INTEGER NOT NULL DEFAULT 0,\
+                    byte_end INTEGER NOT NULL,\
+                    line_start INTEGER NOT NULL DEFAULT 1,\
+                    line_end INTEGER NOT NULL DEFAULT 1,\
+                    total_lines INTEGER NOT NULL DEFAULT 1,\
+                    mtime_ns INTEGER NOT NULL,\
+                    size_bytes INTEGER NOT NULL,\
+                    sha256_hex TEXT NOT NULL,\
+                    vec_f16 BLOB NOT NULL,\
+                    doc_len_tokens INTEGER NOT NULL,\
+                    updated_at INTEGER NOT NULL,\
+                    PRIMARY KEY (bank_id, rel_path, byte_start, byte_end)\
+                 );\
+                 CREATE TABLE IF NOT EXISTS term_blobs (\
+                    bank_id TEXT PRIMARY KEY REFERENCES banks(id) ON DELETE CASCADE,\
+                    anmb_blob BLOB NOT NULL,\
+                    doc_count INTEGER NOT NULL,\
+                    updated_at INTEGER NOT NULL\
+                 );",
+            )?;
+            let id_sql = format!(
+                "PRAGMA application_id = {BANK_APP_ID}; PRAGMA user_version = {BANK_USER_VERSION};"
+            );
+            self.exec_sql(&id_sql)?;
+            let now = now_unix_s().to_string();
+            let fp_hex = hex_encode(&DETERMINISTIC_PROJECTOR_FP);
+            let dim_s = BANK_DEFAULT_DIM.to_string();
+            let ver_s = BANK_USER_VERSION.to_string();
+            self.set_meta("schema_version", &ver_s)?;
+            self.set_meta("routing_dim", &dim_s)?;
+            self.set_meta("projector_fp", &fp_hex)?;
+            self.set_meta("created_at", &now)?;
+            self.set_meta("updated_at", &now)?;
+            Ok(())
+        })
+    }
+
+    fn delete_meta(&self, key: &str) -> Result<()> {
+        let guard = self.prepare("DELETE FROM meta WHERE key = ?1;")?;
+        bind_text(guard.0, 1, key)?;
+        self.step_done(guard.0)
     }
 
     fn set_meta(&self, key: &str, value: &str) -> Result<()> {
@@ -1313,15 +1327,41 @@ impl Bank {
         Ok(dim)
     }
 
-    /// Registers or updates an `fs` leaf pointing at an existing canonicalized directory.
+    /// Registers or updates an `fs` leaf pointing at an existing canonicalized directory,
+    /// explicitly replacing its `exclude_globs` list and clearing any stale single-file scope.
     pub fn add_fs_leaf(
         &self,
         id: &str,
         dir_path: impl AsRef<Path>,
         exclude_globs: &[String],
     ) -> Result<BankNode> {
+        self.add_or_refresh_fs_leaf(id, dir_path, Some(exclude_globs))
+    }
+
+    /// Registers or refreshes an `fs` leaf directory.
+    ///
+    /// - `exclude_globs = Some(globs)`: replaces the leaf's stored `exclude_globs`.
+    /// - `exclude_globs = None`: preserves existing `exclude_globs` on conflict (or defaults to
+    ///   empty for a brand-new leaf).
+    ///
+    /// Always clears any stale `single_file:<id>` scope key atomically.
+    pub fn add_or_refresh_fs_leaf(
+        &self,
+        id: &str,
+        dir_path: impl AsRef<Path>,
+        exclude_globs: Option<&[String]>,
+    ) -> Result<BankNode> {
+        self.upsert_fs_leaf_inner(id, dir_path.as_ref(), exclude_globs, None)
+    }
+
+    fn upsert_fs_leaf_inner(
+        &self,
+        id: &str,
+        dir: &Path,
+        exclude_globs: Option<&[String]>,
+        single_file_scope: Option<&str>,
+    ) -> Result<BankNode> {
         validate_bank_id(id)?;
-        let dir = dir_path.as_ref();
         let canon = fs::canonicalize(dir).map_err(|e| Error::Io {
             context: format!("canonicalize fs leaf dir {}", dir.display()),
             detail: e.to_string(),
@@ -1335,11 +1375,16 @@ impl Bank {
         let canon_str = canon
             .to_str()
             .ok_or_else(|| Error::InvalidArg("fs leaf dir must be valid UTF-8".into()))?;
-        let mut clean_globs = Vec::with_capacity(exclude_globs.len());
-        for g in exclude_globs {
-            clean_globs.push(validate_glob(g)?);
-        }
-        let globs_str = encode_globs(&clean_globs);
+        let globs_opt = match exclude_globs {
+            Some(list) => {
+                let mut clean_globs = Vec::with_capacity(list.len());
+                for g in list {
+                    clean_globs.push(validate_glob(g)?);
+                }
+                Some(encode_globs(&clean_globs))
+            }
+            None => None,
+        };
         let now = now_unix_s();
 
         self.with_immediate_tx(|| {
@@ -1351,19 +1396,41 @@ impl Bank {
                     )));
                 }
             }
-            let guard = self.prepare(
-                "INSERT INTO banks (id, kind, root_path, exclude_globs, doc_count, created_at, updated_at) \
-                 VALUES (?1, 'fs', ?2, ?3, 0, ?4, ?4) \
-                 ON CONFLICT(id) DO UPDATE SET \
-                   root_path = excluded.root_path, \
-                   exclude_globs = excluded.exclude_globs, \
-                   updated_at = excluded.updated_at;",
-            )?;
-            bind_text(guard.0, 1, id)?;
-            bind_text(guard.0, 2, canon_str)?;
-            bind_text(guard.0, 3, &globs_str)?;
-            self.check_rc(unsafe { sqlite3_bind_int64(guard.0, 4, now) })?;
-            self.step_done(guard.0)?;
+            match globs_opt {
+                Some(ref globs_str) => {
+                    let guard = self.prepare(
+                        "INSERT INTO banks (id, kind, root_path, exclude_globs, doc_count, created_at, updated_at) \
+                         VALUES (?1, 'fs', ?2, ?3, 0, ?4, ?4) \
+                         ON CONFLICT(id) DO UPDATE SET \
+                           root_path = excluded.root_path, \
+                           exclude_globs = excluded.exclude_globs, \
+                           updated_at = excluded.updated_at;",
+                    )?;
+                    bind_text(guard.0, 1, id)?;
+                    bind_text(guard.0, 2, canon_str)?;
+                    bind_text(guard.0, 3, globs_str)?;
+                    self.check_rc(unsafe { sqlite3_bind_int64(guard.0, 4, now) })?;
+                    self.step_done(guard.0)?;
+                }
+                None => {
+                    let guard = self.prepare(
+                        "INSERT INTO banks (id, kind, root_path, exclude_globs, doc_count, created_at, updated_at) \
+                         VALUES (?1, 'fs', ?2, '', 0, ?3, ?3) \
+                         ON CONFLICT(id) DO UPDATE SET \
+                           root_path = excluded.root_path, \
+                           updated_at = excluded.updated_at;",
+                    )?;
+                    bind_text(guard.0, 1, id)?;
+                    bind_text(guard.0, 2, canon_str)?;
+                    self.check_rc(unsafe { sqlite3_bind_int64(guard.0, 3, now) })?;
+                    self.step_done(guard.0)?;
+                }
+            }
+            let scope_key = format!("single_file:{id}");
+            match single_file_scope {
+                Some(fname) => self.set_meta(&scope_key, fname)?,
+                None => self.delete_meta(&scope_key)?,
+            }
             self.touch_updated_at()?;
             self.get_node_inner(id)?
                 .ok_or_else(|| Error::NotFound(id.to_owned()))
@@ -1550,7 +1617,7 @@ impl Bank {
         })
     }
 
-    /// Removes a node and cascades its edges/pointers/term_blobs.
+    /// Removes a node and cascades its edges/pointers/term_blobs (plus any single-file scope meta).
     /// **NEVER deletes any user file on disk.**
     pub fn remove_node(&self, id: &str) -> Result<bool> {
         validate_bank_id(id)?;
@@ -1559,6 +1626,7 @@ impl Bank {
             bind_text(guard.0, 1, id)?;
             self.step_done(guard.0)?;
             let changed = unsafe { sqlite3_changes(self.db) } > 0;
+            self.delete_meta(&format!("single_file:{id}"))?;
             if changed {
                 self.touch_updated_at()?;
             }
@@ -1641,9 +1709,15 @@ impl Bank {
                 SQLITE_ROW => {
                     let raw_vec = read_col_blob(guard.0, 10)?;
                     let vec_f16 = decode_f16_vec(&raw_vec, self.routing_dim)?;
+                    let rel_path = read_col_string(guard.0, 1)?;
+                    validate_rel_path(&rel_path).map_err(|_| {
+                        Error::CorruptFormat(format!(
+                            "unsafe rel_path stored in bank pointers for {bank_id:?}: {rel_path:?}"
+                        ))
+                    })?;
                     out.push(BankPointer {
                         bank_id: read_col_string(guard.0, 0)?,
-                        rel_path: read_col_string(guard.0, 1)?,
+                        rel_path,
                         byte_start: u64::try_from(unsafe { sqlite3_column_int64(guard.0, 2) })
                             .map_err(|_| Error::CorruptFormat("negative byte_start".into()))?,
                         byte_end: u64::try_from(unsafe { sqlite3_column_int64(guard.0, 3) })
@@ -1868,8 +1942,11 @@ impl Bank {
 
         let existing_rows = self.list_pointers(&node.id)?;
         let mut existing_by_rel: BTreeMap<String, BankPointer> = BTreeMap::new();
+        let mut duplicate_rels: BTreeSet<String> = BTreeSet::new();
         for row in existing_rows {
-            existing_by_rel.insert(row.rel_path.clone(), row);
+            if existing_by_rel.insert(row.rel_path.clone(), row.clone()).is_some() {
+                duplicate_rels.insert(row.rel_path);
+            }
         }
 
         // Check if this leaf is scoped to a single ingested file (via meta key).
@@ -2010,10 +2087,12 @@ impl Bank {
             .collect();
         let deleted = deleted_keys.len();
 
+        let has_dup_rels = !duplicate_rels.is_empty();
         let has_blob = self.load_term_blob(&node.id)?.is_some();
         let need_rebuild = added > 0
             || updated > 0
             || deleted > 0
+            || has_dup_rels
             || (final_ptrs.is_empty() && has_blob)
             || (!final_ptrs.is_empty() && !has_blob);
 
@@ -2061,9 +2140,18 @@ impl Bank {
         if need_rebuild {
             self.with_immediate_tx(|| {
                 for del in &deleted_keys {
-                    self.delete_pointer_row(del)?;
+                    self.delete_pointers_for_rel(&node.id, &del.rel_path)?;
+                }
+                for dup_rel in &duplicate_rels {
+                    if let Some(keep) = final_ptrs.iter().find(|p| &p.rel_path == dup_rel) {
+                        self.delete_pointers_for_rel(&node.id, dup_rel)?;
+                        self.upsert_pointer_row(keep)?;
+                    }
                 }
                 for ptr in &upserts {
+                    // Delete any prior span(s) for the same rel_path (e.g. resized whole file)
+                    // so FS leaves keep strictly one pointer row per file!
+                    self.delete_pointers_for_rel(&node.id, &ptr.rel_path)?;
                     self.upsert_pointer_row(ptr)?;
                 }
                 self.update_node_geometry(
@@ -2759,8 +2847,7 @@ impl Bank {
                 path.display()
             )));
         }
-        self.add_fs_leaf(id, parent, &[])?;
-        self.set_meta(&format!("single_file:{id}"), fname)?;
+        self.upsert_fs_leaf_inner(id, parent, Some(&[]), Some(fname))?;
         self.sync_bank(id)
     }
 
@@ -2919,6 +3006,14 @@ impl Bank {
                 .push((e.ord, e.child_id, e.mode));
         }
         Ok(adj)
+    }
+
+    fn delete_pointers_for_rel(&self, bank_id: &str, rel_path: &str) -> Result<()> {
+        let guard =
+            self.prepare("DELETE FROM pointers WHERE bank_id = ?1 AND rel_path = ?2;")?;
+        bind_text(guard.0, 1, bank_id)?;
+        bind_text(guard.0, 2, rel_path)?;
+        self.step_done(guard.0)
     }
 
     fn delete_pointer_row(&self, ptr: &BankPointer) -> Result<()> {
@@ -3467,10 +3562,14 @@ impl TreeCtx<'_> {
     }
 }
 
+/// Verified relocated file match: `(rel_path, verified_bytes, stat_hint)`.
+pub type RelocatedFile = (String, Vec<u8>, StatHint);
+
 /// Strictly read-only, `O_NOFOLLOW`-confined relocation check inside an approved FS leaf root.
 ///
 /// When a recorded `rel_path` returns `ENOENT` (moved/renamed), walks strictly inside `root_path`
-/// (honoring `exclude_globs` and default VCS/dotfile skips, capped at `max_entries` visited entries):
+/// (honoring `exclude_globs` and default VCS/dotfile skips, capped at `max_entries` visited entries
+/// **during directory enumeration** — never collecting unbounded directory entries into memory):
 /// - Pre-filters by exact `expected_size` before reading/hashing any file.
 /// - Verifies exact `expected_sha256` via confined FD (`O_NOFOLLOW` + regular file).
 /// - Returns `Ok(Some((rel_path, bytes, stat_hint)))` ONLY on a **unique** exact match.
@@ -3482,9 +3581,28 @@ pub fn find_relocated_file_in_scope(
     expected_size: u64,
     expected_sha256: &[u8; 32],
     max_entries: usize,
-) -> Result<Option<(String, Vec<u8>, StatHint)>> {
+) -> Result<Option<RelocatedFile>> {
+    Ok(find_relocated_file_in_scope_counted(
+        root_path,
+        exclude_globs,
+        expected_size,
+        expected_sha256,
+        max_entries,
+    )?
+    .0)
+}
+
+/// Same as `find_relocated_file_in_scope`, also returning the exact count of directory entries
+/// enumerated (guaranteed `<= max_entries` when `max_entries` triggers, or `max_entries` max).
+pub fn find_relocated_file_in_scope_counted(
+    root_path: &Path,
+    exclude_globs: &[String],
+    expected_size: u64,
+    expected_sha256: &[u8; 32],
+    max_entries: usize,
+) -> Result<(Option<RelocatedFile>, usize)> {
     if !root_path.is_dir() || max_entries == 0 || expected_size > BANK_MAX_FILE_CAP {
-        return Ok(None);
+        return Ok((None, 0));
     }
     let policy = RootPolicy::pack_scope(ROOT_WORKSPACE, root_path)?;
     let canon_root = policy
@@ -3501,17 +3619,14 @@ pub fn find_relocated_file_in_scope(
             Ok(e) => e,
             Err(_) => continue,
         };
-        let mut items = Vec::new();
-        for entry in entries.flatten() {
-            items.push(entry);
-        }
-        items.sort_by_key(|e| e.file_name());
-        for entry in items {
-            visited = visited.saturating_add(1);
-            if visited > max_entries {
+        // Stream directly from read_dir without buffering unbounded directory entries into a Vec.
+        for entry_res in entries {
+            if visited >= max_entries {
                 // Safety cap reached before completing exhaustive check: fail closed!
-                return Ok(None);
+                return Ok((None, visited));
             }
+            visited = visited.saturating_add(1);
+            let Ok(entry) = entry_res else { continue };
             let os_name = entry.file_name();
             let Some(name) = os_name.to_str() else { continue };
             if name.starts_with('.') || matches!(name, "target" | "node_modules" | "__pycache__") {
@@ -3554,14 +3669,14 @@ pub fn find_relocated_file_in_scope(
             if sha256_bytes(&bytes) == *expected_sha256 {
                 if unique_match.is_some() {
                     // Ambiguous duplicate content in scope: fail closed!
-                    return Ok(None);
+                    return Ok((None, visited));
                 }
                 unique_match = Some((rel_str.to_owned(), bytes, hint));
             }
         }
     }
 
-    Ok(unique_match)
+    Ok((unique_match, visited))
 }
 
 #[cfg(test)]

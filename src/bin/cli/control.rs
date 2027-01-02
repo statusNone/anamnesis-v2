@@ -311,7 +311,8 @@ pub fn execute(e: &mut Engine, c: &Config, cmd: &str, body: &J) -> Result<J> {
             let report = if is_single_file {
                 bank.sync_single_file_leaf(&leaf_id, &path)?
             } else {
-                bank.add_fs_leaf(&leaf_id, &path, &[])?;
+                // Preserve existing exclude_globs when refreshing an already-registered directory leaf.
+                bank.add_or_refresh_fs_leaf(&leaf_id, &path, None)?;
                 bank.sync_bank(&leaf_id)?
             };
 

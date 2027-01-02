@@ -142,6 +142,53 @@ fn gate_payload(mut args: impl Iterator<Item = String>) -> Result<J> {
     }
     Ok(J::obj(fields))
 }
+fn ingest_payload(cmd: &str, mut args: impl Iterator<Item = String>) -> Result<J> {
+    let mut path: Option<String> = None;
+    let mut bank: Option<String> = None;
+    let mut temp = false;
+    let mut after_sep = false;
+    while let Some(arg) = args.next() {
+        if !after_sep {
+            match arg.as_str() {
+                "--" => {
+                    after_sep = true;
+                    continue;
+                }
+                "--temp" => {
+                    temp = true;
+                    continue;
+                }
+                "--bank" => {
+                    let v = args.next().ok_or("missing value for --bank")?;
+                    if bank.replace(v).is_some() {
+                        return Err("duplicate --bank".into());
+                    }
+                    continue;
+                }
+                _ if arg.starts_with("--") => {
+                    return Err(format!(
+                        "unexpected option {arg} for ctl {cmd} (expected --bank <name>, --temp, or --)"
+                    )
+                    .into());
+                }
+                _ => {}
+            }
+        }
+        if path.replace(arg).is_some() {
+            return Err(format!("invalid command or arguments: {cmd} (see --help)").into());
+        }
+    }
+    let target = path.ok_or_else(|| format!("invalid command or arguments: {cmd} (see --help)"))?;
+    let key = if cmd == "index" { "dir" } else { "path" };
+    let mut fields = vec![(key.into(), J::str(target))];
+    if let Some(b) = bank {
+        fields.push(("bank".into(), J::str(b)));
+    }
+    if temp {
+        fields.push(("temp".into(), J::Bool(true)));
+    }
+    Ok(J::obj(fields))
+}
 pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     let mut url = env::var("ANAMNESIS_URL").unwrap_or_else(|_| "http://127.0.0.1:8080".into());
     let mut json = false;
@@ -161,6 +208,8 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     };
     let (method, value) = if cmd == "gate" {
         ("POST", gate_payload(args)?)
+    } else if matches!(cmd.as_str(), "ingest" | "index") {
+        ("POST", ingest_payload(&cmd, args)?)
     } else {
         let mut operands = Vec::new();
         for arg in args.by_ref() {

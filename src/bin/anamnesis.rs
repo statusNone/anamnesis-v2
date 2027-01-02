@@ -41,7 +41,7 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HELP: &str = "anamnesis setup [--config <path>] [--no-color]  Guide configuration
 anamnesis ctl [--url http://host:port] [--json] [--no-color] <command> [--] [arguments]
-  status | packs | models | find <query> | ingest <path> | index <dir>
+  status | packs | models | find <query> | ingest <path> [--bank <name>] [--temp] | index <dir> [--bank <name>] [--temp]
   mount <target> | unmount | tap on|off [socket] | python on|off | system <prompt> | model <name>
   gate [--model <m>] [--recall <mode>] [--allow <p>] [--deny <p>] [--mount <s>]
 anamnesis models [--config <path>] [--no-color] [--paths]

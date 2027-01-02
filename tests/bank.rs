@@ -542,5 +542,91 @@ fn cli_bank_commands_and_config_roundtrip() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn relocation_check_unique_in_scope_out_of_scope_ambiguous_and_symlink() -> Result<()> {
+    let tmp = TempDir::new("reloc")?;
+    let root = tmp.0.join("approved");
+    let outside = tmp.0.join("outside");
+    let nested = root.join("sub/dir");
+    fs::create_dir_all(&nested)?;
+    fs::create_dir_all(&outside)?;
+
+    let body = b"Unique relocated beacon content: PHOENIX-9911-DELTA.\n";
+    let sha = anamnesis_v2::sha256_bytes(body);
+    let orig = root.join("beacon.md");
+    fs::write(&orig, body)?;
+
+    // Move inside approved root -> unique exact (size, sha256) match found.
+    let moved = nested.join("beacon_renamed.md");
+    fs::rename(&orig, &moved)?;
+    let found = anamnesis_v2::find_relocated_file_in_scope(
+        &root,
+        &["*.tmp".to_owned()],
+        body.len() as u64,
+        &sha,
+        anamnesis_v2::BANK_RELOCATE_MAX_ENTRIES,
+    )?;
+    let (rel, bytes, _hint) = found.ok_or("expected unique relocated match")?;
+    assert_eq!(rel, "sub/dir/beacon_renamed.md");
+    assert_eq!(bytes.as_slice(), body);
+
+    // Same-size modified content -> SHA-256 mismatch -> None.
+    let wrong_body = b"Unique relocated beacon content: PHOENIX-9911-WRONG.\n";
+    assert_eq!(wrong_body.len(), body.len());
+    fs::write(&moved, wrong_body)?;
+    assert!(anamnesis_v2::find_relocated_file_in_scope(
+        &root,
+        &[],
+        body.len() as u64,
+        &sha,
+        anamnesis_v2::BANK_RELOCATE_MAX_ENTRIES,
+    )?
+    .is_none());
+
+    // Ambiguous duplicate exact copies inside approved root -> None (fail closed).
+    fs::write(&moved, body)?;
+    let dup = root.join("copy_of_beacon.md");
+    fs::write(&dup, body)?;
+    assert!(anamnesis_v2::find_relocated_file_in_scope(
+        &root,
+        &[],
+        body.len() as u64,
+        &sha,
+        anamnesis_v2::BANK_RELOCATE_MAX_ENTRIES,
+    )?
+    .is_none());
+
+    // Excluded by glob -> ignored cleanly, leaving the other copy unique.
+    let tmp_dup = root.join("copy_of_beacon.tmp");
+    fs::rename(&dup, &tmp_dup)?;
+    let found2 = anamnesis_v2::find_relocated_file_in_scope(
+        &root,
+        &["*.tmp".to_owned()],
+        body.len() as u64,
+        &sha,
+        anamnesis_v2::BANK_RELOCATE_MAX_ENTRIES,
+    )?;
+    assert_eq!(
+        found2.map(|(r, _, _)| r).as_deref(),
+        Some("sub/dir/beacon_renamed.md")
+    );
+    fs::remove_file(&tmp_dup)?;
+
+    // Move outside approved root + drop a symlink inside root pointing to it -> None (O_NOFOLLOW!).
+    let ext_file = outside.join("beacon_ext.md");
+    fs::rename(&moved, &ext_file)?;
+    symlink(&ext_file, root.join("sym_beacon.md"))?;
+    assert!(anamnesis_v2::find_relocated_file_in_scope(
+        &root,
+        &[],
+        body.len() as u64,
+        &sha,
+        anamnesis_v2::BANK_RELOCATE_MAX_ENTRIES,
+    )?
+    .is_none());
+
+    Ok(())
+}
+
 #[allow(dead_code)]
 fn _check_path_unused(_: &Path) {}

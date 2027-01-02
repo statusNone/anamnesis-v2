@@ -352,6 +352,24 @@ impl Engine {
         for sel in &opts.banks {
             lib.bank_selector(sel, opts.bank_file.as_deref())?;
         }
+        // If no explicit --bank-file / [bank].file was set, derive active bank_file from
+        // the first `--bank <file.bank[#node]>` selector so live `ctl ingest` unifies cleanly.
+        let mut opts = opts;
+        if opts.bank_file.is_none() {
+            for sel in &opts.banks {
+                let s = sel.trim();
+                if s.ends_with(".bank") || s.contains(".bank#") {
+                    let f = match s.split_once(".bank#") {
+                        Some((prefix, _)) => format!("{prefix}.bank"),
+                        None => s.to_owned(),
+                    };
+                    if let Ok(expanded) = super::config::expand(&f) {
+                        opts.bank_file = Some(expanded);
+                        break;
+                    }
+                }
+            }
+        }
         let tap = opts
             .tap
             .as_ref()
@@ -1252,8 +1270,7 @@ impl Engine {
         }
         let vp = self
             .lib
-            .catalog
-            .materialize_viewport(&pin_id, "", Some(0), ViewportConfig::default())?;
+            .materialize_viewport_bank(&self.lib.catalog, &pin_id, "", Some(0), ViewportConfig::default())?;
         let bytes = self.lib.read_verified_tab_bytes(&pin_id)?;
         let is_local = self
             .lib

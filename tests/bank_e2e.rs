@@ -330,3 +330,249 @@ fn bank_session_leaf_and_legacy_pack_backcompat_e2e() -> Result<()> {
     stop_server(srv)?;
     Ok(())
 }
+
+#[test]
+fn bank_relocated_file_resolves_and_outside_move_fails_closed_e2e() -> Result<()> {
+    let root = TempDir::new("reloc-e2e")?;
+    let so = compile_mock_so(&root.0)?;
+    let so_s = so.to_str().ok_or("so")?;
+
+    let alpha_dir = root.0.join("alpha");
+    let beta_dir = root.0.join("beta");
+    let outside_dir = root.0.join("outside");
+    let nested = alpha_dir.join("moved");
+    fs::create_dir_all(&nested)?;
+    fs::create_dir_all(&beta_dir)?;
+    fs::create_dir_all(&outside_dir)?;
+
+    let alpha_orig = alpha_dir.join("alpha.txt");
+    let alpha_content = "line one\nAAAAAAAAK unique relocated alpha beacon\nline three\n";
+    fs::write(&alpha_orig, alpha_content)?;
+    fs::write(beta_dir.join("beta.txt"), "BBBBBBBBK other beta record\n")?;
+
+    let bank_path = root.0.join("reloc.bank");
+    let bank = Bank::open_or_create(&bank_path)?;
+    bank.add_fs_leaf("alpha", &alpha_dir, &[])?;
+    bank.add_fs_leaf("beta", &beta_dir, &[])?;
+    bank.set_group("work", &["alpha", "beta"], &[])?;
+    bank.sync_all()?;
+    drop(bank);
+
+    let cfg = root.0.join("config.toml");
+    fs::write(&cfg, "model_dirs = []\n")?;
+    let selector = format!("{}#work", bank_path.display());
+
+    let (srv, addr, _) = start_server(
+        &cfg,
+        &[
+            "--model",
+            "mock",
+            "--backend-lib",
+            so_s,
+            "--bank",
+            &selector,
+            "--loom",
+            "--direct-paging",
+        ],
+    )?;
+
+    // Move alpha.txt inside its approved root -> read-only relocation check must resolve cleanly!
+    let alpha_moved = nested.join("alpha_renamed.txt");
+    fs::rename(&alpha_orig, &alpha_moved)?;
+    let r_moved = post(
+        &addr,
+        "/v1/chat/completions",
+        r#"{"model":"mock","messages":[{"role":"user","content":"AAAAAAAAK"}],"temperature":0}"#,
+    )?;
+    assert!(
+        r_moved.starts_with("HTTP/1.1 200 "),
+        "relocated in-scope file should resolve: {r_moved}"
+    );
+    assert!(
+        r_moved.contains("alpha_renamed.txt"),
+        "expected relocated path in header/page: {r_moved}"
+    );
+    // FS must remain untouched (original path still gone, moved file intact).
+    assert!(!alpha_orig.exists());
+    assert!(alpha_moved.is_file());
+
+    // Move alpha_renamed.txt outside approved root -> fail closed!
+    fs::rename(&alpha_moved, outside_dir.join("alpha_gone.txt"))?;
+    let r_gone = post(
+        &addr,
+        "/v1/chat/completions",
+        r#"{"model":"mock","messages":[{"role":"user","content":"AAAAAAAAK"}],"temperature":0}"#,
+    )?;
+    assert!(
+        !r_gone.starts_with("HTTP/1.1 200 "),
+        "out-of-scope move must fail closed: {r_gone}"
+    );
+
+    stop_server(srv)?;
+    Ok(())
+}
+
+#[test]
+fn bank_unified_live_ingest_placement_persistence_and_temp_flag_e2e() -> Result<()> {
+    let root = TempDir::new("ingest-e2e")?;
+    let so = compile_mock_so(&root.0)?;
+    let so_s = so.to_str().ok_or("so")?;
+
+    let existing_dir = root.0.join("existing");
+    let extra_dir = root.0.join("newleaf");
+    let temp_dir = root.0.join("ephemeral");
+    fs::create_dir_all(&existing_dir)?;
+    fs::create_dir_all(&extra_dir)?;
+    fs::create_dir_all(&temp_dir)?;
+
+    fs::write(
+        existing_dir.join("e1.md"),
+        "rust borrow checker compiler lifetime ownership memory safety",
+    )?;
+    fs::write(
+        existing_dir.join("e2.md"),
+        "rust trait generics compiler monomorphization borrow safety",
+    )?;
+    fs::write(
+        existing_dir.join("e3.md"),
+        "rust cargo workspace crate dependencies compiler testing",
+    )?;
+
+    let persist_canary = "CANARY_INGEST_PERSIST_NO_PROSE_771122";
+    let persist_file = extra_dir.join("persist_note.md");
+    fs::write(
+        &persist_file,
+        format!("PPPPPPPPK rust borrow checker compiler lifetime\n{persist_canary}\n"),
+    )?;
+
+    let temp_canary = "CANARY_INGEST_TEMP_EPHEMERAL_884455";
+    let temp_file = temp_dir.join("temp_note.md");
+    fs::write(
+        &temp_file,
+        format!("TTTTTTTTK ephemeral scratch note\n{temp_canary}\n"),
+    )?;
+
+    let bank_path = root.0.join("live.bank");
+    let bank = Bank::open_or_create(&bank_path)?;
+    bank.add_fs_leaf("rust", &existing_dir, &[])?;
+    bank.sync_all()?;
+    drop(bank);
+
+    let cfg = root.0.join("config.toml");
+    fs::write(&cfg, "model_dirs = []\n")?;
+    let selector = format!("{}#rust", bank_path.display());
+
+    let (srv, addr, _) = start_server(
+        &cfg,
+        &[
+            "--model",
+            "mock",
+            "--backend-lib",
+            so_s,
+            "--bank",
+            &selector,
+            "--loom",
+            "--direct-paging",
+        ],
+    )?;
+
+    // 1. Default persistent ingest via `ctl ingest` unifies with anamnesis.bank + returns placement.
+    let bin = env!("CARGO_BIN_EXE_anamnesis");
+    let url = format!("http://{addr}");
+    let out_persist = Command::new(bin)
+        .env("CUDA_VISIBLE_DEVICES", "")
+        .args([
+            "ctl",
+            "--url",
+            &url,
+            "--json",
+            "ingest",
+            persist_file.to_str().ok_or("persist_file")?,
+            "--bank",
+            "persisted",
+        ])
+        .output()?;
+    let body_persist = String::from_utf8_lossy(&out_persist.stdout);
+    assert!(
+        out_persist.status.success(),
+        "ctl ingest failed: {} {}",
+        body_persist,
+        String::from_utf8_lossy(&out_persist.stderr)
+    );
+    assert!(body_persist.contains("\"temp\":false"), "{body_persist}");
+    assert!(body_persist.contains("\"bank_id\":\"persisted\""), "{body_persist}");
+    assert!(body_persist.contains("\"placement\":{"), "{body_persist}");
+    assert!(body_persist.contains("\"verdict\":\"fits_existing\""), "{body_persist}");
+    assert!(body_persist.contains("\"rust\""), "{body_persist}");
+
+    // Immediately routable into Band-1 on the very next turn!
+    let r_persist = post(
+        &addr,
+        "/v1/chat/completions",
+        r#"{"model":"mock","messages":[{"role":"user","content":"PPPPPPPPK"}],"temperature":0}"#,
+    )?;
+    assert!(
+        r_persist.starts_with("HTTP/1.1 200 ") && r_persist.contains("persisted:persist_note.md@SHARP"),
+        "newly ingested leaf not immediately routable: {r_persist}"
+    );
+
+    // 2. Temporary ingest via `ctl ingest --temp` mounts strictly in RAM (ZERO writes to .bank!).
+    let out_temp = Command::new(bin)
+        .env("CUDA_VISIBLE_DEVICES", "")
+        .args([
+            "ctl",
+            "--url",
+            &url,
+            "--json",
+            "ingest",
+            temp_dir.to_str().ok_or("temp_dir")?,
+            "--temp",
+        ])
+        .output()?;
+    let body_temp = String::from_utf8_lossy(&out_temp.stdout);
+    assert!(
+        out_temp.status.success(),
+        "ctl ingest --temp failed: {} {}",
+        body_temp,
+        String::from_utf8_lossy(&out_temp.stderr)
+    );
+    assert!(body_temp.contains("\"temp\":true"), "{body_temp}");
+
+    // Temp doc IS routable while server is alive.
+    let r_temp = post(
+        &addr,
+        "/v1/chat/completions",
+        r#"{"model":"mock","messages":[{"role":"user","content":"TTTTTTTTK"}],"temperature":0}"#,
+    )?;
+    assert!(
+        r_temp.starts_with("HTTP/1.1 200 ") && r_temp.contains("temp_note.md@SHARP"),
+        "temp ingest not routable while alive: {r_temp}"
+    );
+
+    stop_server(srv)?;
+
+    // 3. Reload anamnesis.bank: `persisted` survives, `ephemeral`/`temp_note.md` is ABSENT, ZERO prose canary!
+    let reloaded = Bank::open_readonly(&bank_path)?;
+    let node_ids: Vec<String> = reloaded.list_nodes()?.into_iter().map(|n| n.id).collect();
+    assert!(node_ids.contains(&"rust".to_owned()), "nodes={node_ids:?}");
+    assert!(node_ids.contains(&"persisted".to_owned()), "nodes={node_ids:?}");
+    assert_eq!(node_ids.len(), 2, "temp ingest polluted bank! nodes={node_ids:?}");
+    assert_eq!(reloaded.list_pointers("persisted")?.len(), 1);
+    drop(reloaded);
+
+    let mut raw_db = fs::read(&bank_path)?;
+    let wal_path = PathBuf::from(format!("{}-wal", bank_path.display()));
+    if wal_path.exists() {
+        raw_db.extend(fs::read(&wal_path)?);
+    }
+    assert!(
+        !raw_db.windows(persist_canary.len()).any(|w| w == persist_canary.as_bytes()),
+        "persistent ingest canary prose leaked into anamnesis.bank!"
+    );
+    assert!(
+        !raw_db.windows(temp_canary.len()).any(|w| w == temp_canary.as_bytes()),
+        "temp ingest canary prose leaked into anamnesis.bank!"
+    );
+
+    Ok(())
+}

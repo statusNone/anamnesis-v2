@@ -156,7 +156,7 @@ anamnesis bank export
 anamnesis repl --bank work --session core-chat
 ```
 
-Configure defaults in `config.toml` under `[bank]` (`file = "..."`, `default = "..."`), or mount any node directly with `--bank <file.bank>#<node>` (while `--pack <path>` remains supported).
+Configure defaults in `config.toml` under `[bank]` (`file = "..."`, `default = "..."`), or mount any node directly with `--bank <file.bank>#<node>` (while `--pack <path>` remains supported). When a bank is active, `anamnesis ctl ingest <path> [--bank <name>]` persists routing pointers and placement metadata into `.bank` without copying user files; pass `--temp` to mount strictly in ephemeral RAM with zero writes to `.bank`.
 
 ## Open physics frontiers
 

@@ -45,6 +45,8 @@ pub const BANK_DEFAULT_DIM: usize = JEPA_DIM;
 pub const BANK_MAX_FILE_CAP: u64 = 1 << 20;
 /// Maximum session `.jsonl` file size read during sync (64 MiB).
 pub const BANK_MAX_SESSION_CAP: u64 = 64 * 1024 * 1024;
+/// Maximum filesystem entries inspected during a read-only in-scope relocation check.
+pub const BANK_RELOCATE_MAX_ENTRIES: usize = 2048;
 /// Maximum length of a bank node ID.
 pub const MAX_BANK_ID_LEN: usize = 64;
 
@@ -1870,48 +1872,63 @@ impl Bank {
             existing_by_rel.insert(row.rel_path.clone(), row);
         }
 
+        // Check if this leaf is scoped to a single ingested file (via meta key).
+        let single_file_scope = self.get_meta(&format!("single_file:{}", node.id))?;
+
         // Walk directory without following symlinks.
         let mut rel_files = Vec::new();
-        let mut dirs = vec![canon_root.clone()];
-        while let Some(dir) = dirs.pop() {
-            let entries = match fs::read_dir(&dir) {
-                Ok(e) => e,
-                Err(_) if dir != canon_root => continue,
-                Err(e) => {
-                    return Err(Error::Io {
-                        context: format!("read_dir {}", dir.display()),
-                        detail: e.to_string(),
-                    });
-                }
-            };
-            let mut items = Vec::new();
-            for entry in entries.flatten() {
-                items.push(entry);
-            }
-            items.sort_by_key(|e| e.file_name());
-            for entry in items {
-                let os_name = entry.file_name();
-                let Some(name) = os_name.to_str() else { continue };
-                if name.starts_with('.')
-                    || matches!(name, "target" | "node_modules" | "__pycache__")
+        if let Some(ref only_name) = single_file_scope {
+            let path = canon_root.join(only_name);
+            if let Ok(meta) = fs::symlink_metadata(&path) {
+                if !meta.file_type().is_symlink()
+                    && meta.file_type().is_file()
+                    && meta.len() <= BANK_MAX_FILE_CAP
                 {
-                    continue;
+                    rel_files.push((only_name.clone(), meta));
                 }
-                let path = entry.path();
-                let Ok(meta) = fs::symlink_metadata(&path) else { continue };
-                // Strictly never follow symlinks.
-                if meta.file_type().is_symlink() {
-                    continue;
+            }
+        } else {
+            let mut dirs = vec![canon_root.clone()];
+            while let Some(dir) = dirs.pop() {
+                let entries = match fs::read_dir(&dir) {
+                    Ok(e) => e,
+                    Err(_) if dir != canon_root => continue,
+                    Err(e) => {
+                        return Err(Error::Io {
+                            context: format!("read_dir {}", dir.display()),
+                            detail: e.to_string(),
+                        });
+                    }
+                };
+                let mut items = Vec::new();
+                for entry in entries.flatten() {
+                    items.push(entry);
                 }
-                let Ok(rel) = path.strip_prefix(&canon_root) else { continue };
-                let Some(rel_str) = rel.to_str() else { continue };
-                if matches_exclude_glob(rel_str, name, &node.exclude_globs) {
-                    continue;
-                }
-                if meta.file_type().is_dir() {
-                    dirs.push(path);
-                } else if meta.file_type().is_file() && meta.len() <= BANK_MAX_FILE_CAP {
-                    rel_files.push((rel_str.to_owned(), meta));
+                items.sort_by_key(|e| e.file_name());
+                for entry in items {
+                    let os_name = entry.file_name();
+                    let Some(name) = os_name.to_str() else { continue };
+                    if name.starts_with('.')
+                        || matches!(name, "target" | "node_modules" | "__pycache__")
+                    {
+                        continue;
+                    }
+                    let path = entry.path();
+                    let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+                    // Strictly never follow symlinks.
+                    if meta.file_type().is_symlink() {
+                        continue;
+                    }
+                    let Ok(rel) = path.strip_prefix(&canon_root) else { continue };
+                    let Some(rel_str) = rel.to_str() else { continue };
+                    if matches_exclude_glob(rel_str, name, &node.exclude_globs) {
+                        continue;
+                    }
+                    if meta.file_type().is_dir() {
+                        dirs.push(path);
+                    } else if meta.file_type().is_file() && meta.len() <= BANK_MAX_FILE_CAP {
+                        rel_files.push((rel_str.to_owned(), meta));
+                    }
                 }
             }
         }
@@ -2312,11 +2329,27 @@ impl Bank {
 
     /// Zero-training placement of a text snippet against all populated leaves (never mutates disk).
     pub fn place_content(&self, text: &str) -> Result<PlacementReport> {
+        self.place_content_excluding(text, &[])
+    }
+
+    /// Zero-training placement excluding specific leaf IDs (e.g. a newly ingested leaf
+    /// measuring affinity against all pre-existing leaves).
+    pub fn place_content_excluding(
+        &self,
+        text: &str,
+        exclude_ids: &[&str],
+    ) -> Result<PlacementReport> {
+        let excluded: BTreeSet<&str> = exclude_ids.iter().copied().collect();
         let query_vec = text_to_jepa512_sketch(text);
         let leaves: Vec<BankNode> = self
             .list_nodes()?
             .into_iter()
-            .filter(|n| n.kind.is_leaf() && n.doc_count > 0 && n.centroid_f16.is_some())
+            .filter(|n| {
+                n.kind.is_leaf()
+                    && n.doc_count > 0
+                    && n.centroid_f16.is_some()
+                    && !excluded.contains(n.id.as_str())
+            })
             .collect();
 
         if leaves.is_empty() {
@@ -2685,6 +2718,144 @@ impl Bank {
     /// Generates a safe, collision-free `PackCatalog` identifier for a resolved bank leaf.
     pub fn safe_pack_id(leaf_id: &str, used: &mut BTreeSet<String>) -> String {
         safe_pack_id_for_leaf(leaf_id, used)
+    }
+
+    /// Registers and syncs a single regular UTF-8 file as an `fs` leaf scoped strictly to that
+    /// filename (never pulling in unrelated sibling files). Read-only on the user filesystem.
+    pub fn sync_single_file_leaf(
+        &self,
+        id: &str,
+        file_path: impl AsRef<Path>,
+    ) -> Result<SyncReport> {
+        validate_bank_id(id)?;
+        let path = file_path.as_ref();
+        let meta = check_regular_non_symlink(path, "ingest file")?;
+        if meta.len() > BANK_MAX_FILE_CAP {
+            return Err(Error::InvalidArg(format!(
+                "file {} exceeds cap {} bytes",
+                path.display(),
+                BANK_MAX_FILE_CAP
+            )));
+        }
+        let abs = std::path::absolute(path).map_err(|e| Error::Io {
+            context: format!("absolute path {}", path.display()),
+            detail: e.to_string(),
+        })?;
+        let parent = abs
+            .parent()
+            .ok_or_else(|| Error::InvalidArg("file needs a parent directory".into()))?;
+        let fname = abs
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| Error::InvalidArg("filename must be valid UTF-8".into()))?;
+        validate_bare_filename(fname)?;
+        // Validate readable valid UTF-8 text before registering the node.
+        let policy = RootPolicy::pack_scope(ROOT_WORKSPACE, parent)?;
+        let (bytes, _) =
+            policy.read_all_under_root_bounded(ROOT_WORKSPACE, fname, BANK_MAX_FILE_CAP)?;
+        if is_valid_text(&bytes).is_none() {
+            return Err(Error::InvalidArg(format!(
+                "expected non-empty UTF-8 text file: {}",
+                path.display()
+            )));
+        }
+        self.add_fs_leaf(id, parent, &[])?;
+        self.set_meta(&format!("single_file:{id}"), fname)?;
+        self.sync_bank(id)
+    }
+
+    /// Returns sorted group IDs that directly include any of the provided leaf IDs.
+    pub fn list_parent_groups_for(&self, leaf_ids: &[String]) -> Result<Vec<String>> {
+        let targets: BTreeSet<&str> = leaf_ids.iter().map(String::as_str).collect();
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut groups = BTreeSet::new();
+        for e in self.list_edges()? {
+            if e.mode == EdgeMode::Include && targets.contains(e.child_id.as_str()) {
+                groups.insert(e.parent_id);
+            }
+        }
+        Ok(groups.into_iter().collect())
+    }
+
+    /// Derives a sanitized, collision-free leaf ID from a filesystem directory or file path.
+    /// Reuses an existing `fs` leaf ID if it already points at the exact same canonical directory
+    /// (and, for single files, the exact same scoped filename).
+    pub fn derive_leaf_id_for_path(
+        &self,
+        path: &Path,
+        is_single_file: bool,
+    ) -> Result<String> {
+        let nodes = self.list_nodes()?;
+        let abs = std::path::absolute(path).map_err(|e| Error::Io {
+            context: format!("absolute path {}", path.display()),
+            detail: e.to_string(),
+        })?;
+        let (target_dir, single_name) = if is_single_file {
+            let parent = abs
+                .parent()
+                .ok_or_else(|| Error::InvalidArg("file needs parent directory".into()))?;
+            let fname = abs
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| Error::InvalidArg("filename must be valid UTF-8".into()))?;
+            (fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()), Some(fname.to_owned()))
+        } else {
+            (fs::canonicalize(&abs).unwrap_or_else(|_| abs.clone()), None)
+        };
+
+        for n in &nodes {
+            if n.kind == BankKind::Fs && n.root_path.as_deref() == Some(target_dir.as_path()) {
+                let meta_name = self.get_meta(&format!("single_file:{}", n.id))?;
+                if meta_name == single_name {
+                    return Ok(n.id.clone());
+                }
+            }
+        }
+
+        let raw_stem = if is_single_file {
+            abs.file_stem()
+                .or_else(|| abs.file_name())
+                .and_then(|s| s.to_str())
+                .unwrap_or("ingested")
+        } else {
+            abs.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("ingested")
+        };
+        let mut clean: String = raw_stem
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        while clean.starts_with('.') || clean.starts_with('-') {
+            clean.remove(0);
+        }
+        if clean.is_empty() {
+            clean = "ingested".into();
+        }
+        let max_base = MAX_BANK_ID_LEN.saturating_sub(8);
+        if clean.len() > max_base {
+            clean.truncate(max_base);
+        }
+        let existing: BTreeSet<&str> = nodes.iter().map(|n| n.id.as_str()).collect();
+        if !existing.contains(clean.as_str()) {
+            return Ok(clean);
+        }
+        let mut suffix = 2usize;
+        loop {
+            let cand = format!("{clean}_{suffix}");
+            if !existing.contains(cand.as_str()) {
+                return Ok(cand);
+            }
+            suffix += 1;
+        }
     }
 
     // ---- Internal SQLite helpers ----
@@ -3294,6 +3465,103 @@ impl TreeCtx<'_> {
         }
         Ok(())
     }
+}
+
+/// Strictly read-only, `O_NOFOLLOW`-confined relocation check inside an approved FS leaf root.
+///
+/// When a recorded `rel_path` returns `ENOENT` (moved/renamed), walks strictly inside `root_path`
+/// (honoring `exclude_globs` and default VCS/dotfile skips, capped at `max_entries` visited entries):
+/// - Pre-filters by exact `expected_size` before reading/hashing any file.
+/// - Verifies exact `expected_sha256` via confined FD (`O_NOFOLLOW` + regular file).
+/// - Returns `Ok(Some((rel_path, bytes, stat_hint)))` ONLY on a **unique** exact match.
+/// - Returns `Ok(None)` on 0 matches, >=2 ambiguous matches, or hitting `max_entries` before finishing
+///   (fail closed — never guesses!).
+pub fn find_relocated_file_in_scope(
+    root_path: &Path,
+    exclude_globs: &[String],
+    expected_size: u64,
+    expected_sha256: &[u8; 32],
+    max_entries: usize,
+) -> Result<Option<(String, Vec<u8>, StatHint)>> {
+    if !root_path.is_dir() || max_entries == 0 || expected_size > BANK_MAX_FILE_CAP {
+        return Ok(None);
+    }
+    let policy = RootPolicy::pack_scope(ROOT_WORKSPACE, root_path)?;
+    let canon_root = policy
+        .root_path(ROOT_WORKSPACE)
+        .ok_or_else(|| Error::NotFound("pack scope root missing".into()))?
+        .to_path_buf();
+
+    let mut visited = 0usize;
+    let mut dirs = vec![canon_root.clone()];
+    let mut unique_match: Option<(String, Vec<u8>, StatHint)> = None;
+
+    while let Some(dir) = dirs.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let mut items = Vec::new();
+        for entry in entries.flatten() {
+            items.push(entry);
+        }
+        items.sort_by_key(|e| e.file_name());
+        for entry in items {
+            visited = visited.saturating_add(1);
+            if visited > max_entries {
+                // Safety cap reached before completing exhaustive check: fail closed!
+                return Ok(None);
+            }
+            let os_name = entry.file_name();
+            let Some(name) = os_name.to_str() else { continue };
+            if name.starts_with('.') || matches!(name, "target" | "node_modules" | "__pycache__") {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+            // Strictly never follow symlinks.
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let Ok(rel) = path.strip_prefix(&canon_root) else { continue };
+            let Some(rel_str) = rel.to_str() else { continue };
+            if matches_exclude_glob(rel_str, name, exclude_globs) {
+                continue;
+            }
+            if meta.file_type().is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            if !meta.file_type().is_file() || meta.len() != expected_size {
+                continue;
+            }
+            let (bytes, hint) = match policy.read_all_under_root_bounded(
+                ROOT_WORKSPACE,
+                rel_str,
+                expected_size,
+            ) {
+                Ok(v) => v,
+                Err(Error::NotRegularFile { .. } | Error::SourceMissing { .. }) => continue,
+                Err(Error::InvalidArg(_)) => continue,
+                Err(Error::Io { detail, .. })
+                    if detail.contains("Permission denied")
+                        || detail.contains("Operation not permitted") =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            if sha256_bytes(&bytes) == *expected_sha256 {
+                if unique_match.is_some() {
+                    // Ambiguous duplicate content in scope: fail closed!
+                    return Ok(None);
+                }
+                unique_match = Some((rel_str.to_owned(), bytes, hint));
+            }
+        }
+    }
+
+    Ok(unique_match)
 }
 
 #[cfg(test)]

@@ -5,7 +5,9 @@ use super::{
     json::JsonValue as J,
     scratch, tap, Result, DEFAULT_TAP_DGRAM_SOCKET,
 };
-use anamnesis_v2::{PackPointerId, SourceRef, ViewportConfig};
+use anamnesis_v2::{
+    validate_bank_id, Bank, PackPointerId, PlacementReport, SourceRef, ViewportConfig,
+};
 use std::path::Path;
 
 pub fn obj<const N: usize>(fields: [(&str, J); N]) -> J {
@@ -37,8 +39,8 @@ pub fn execute(e: &mut Engine, c: &Config, cmd: &str, body: &J) -> Result<J> {
         "mount" => &["target"],
         "model" => &["model"],
         "system" => &["prompt"],
-        "index" => &["dir"],
-        "ingest" => &["path"],
+        "index" => &["dir", "bank", "temp"],
+        "ingest" => &["path", "bank", "temp"],
         "find" => &["query"],
         "tap" => &["enabled", "socket"],
         "python" => &["enabled"],
@@ -208,7 +210,8 @@ pub fn execute(e: &mut Engine, c: &Config, cmd: &str, body: &J) -> Result<J> {
                 && (hits.is_empty() || sig.is_void(-0.15) || sig.bm25_peak <= 0.);
             let mut rows = Vec::new();
             for h in hits {
-                let vp = e.lib.catalog.materialize_viewport(
+                let vp = e.lib.materialize_viewport_bank(
+                    &e.lib.catalog,
                     &h.id,
                     q,
                     None,
@@ -246,17 +249,94 @@ pub fn execute(e: &mut Engine, c: &Config, cmd: &str, body: &J) -> Result<J> {
         "ingest" | "index" => {
             let dir = cmd == "index";
             let path = expand(string(if dir { "dir" } else { "path" })?)?;
-            let before = e.lib.count();
-            e.lib.ingest(&mut e.kv, &path, dir)?;
+            let is_temp = match body.get("temp") {
+                None => false,
+                Some(v) => v.as_bool().ok_or("expected boolean temp")?,
+            };
+            let explicit_bank = if body.get("bank").is_some() {
+                let b = string("bank")?;
+                validate_bank_id(b)?;
+                Some(b.to_owned())
+            } else {
+                None
+            };
             let source = path.to_string_lossy().into_owned();
-            e.sources.push((path, dir));
-            obj([
-                ("source", J::str(source)),
-                ("ingested_files", J::uint((e.lib.count() - before) as u64)),
-                ("indexed_docs", J::uint(e.lib.count() as u64)),
+            let before = e.lib.count();
+
+            // Addendum #3: `--temp` mounts strictly in ephemeral RAM (zero writes to .bank!).
+            if is_temp || e.opts.bank_file.is_none() {
+                e.lib.ingest(&mut e.kv, &path, dir)?;
+                e.sources.push((path, dir));
+                let mut fields = vec![
+                    ("source".into(), J::str(source)),
+                    (
+                        "ingested_files".into(),
+                        J::uint((e.lib.count() - before) as u64),
+                    ),
+                    ("indexed_docs".into(), J::uint(e.lib.count() as u64)),
+                    (
+                        "pack_id".into(),
+                        J::str(format!("pack{}", e.lib.catalog.mounted_packs().count())),
+                    ),
+                ];
+                if is_temp {
+                    fields.push(("temp".into(), J::Bool(true)));
+                }
+                return Ok(J::obj(fields));
+            }
+
+            // Addendum #2: bank-backed persistent ingestion (strictly read-only on FS).
+            let bank_path = e
+                .opts
+                .bank_file
+                .clone()
+                .ok_or("missing active bank_file")?;
+            let ty = std::fs::symlink_metadata(&path)?.file_type();
+            if ty.is_symlink() {
+                return Err("expected a regular file or directory (symlink rejected)".into());
+            }
+            if dir && !ty.is_dir() {
+                return Err("expected a directory".into());
+            }
+            if !dir && !ty.is_dir() && !ty.is_file() {
+                return Err("expected a regular file or directory".into());
+            }
+            let is_single_file = !dir && ty.is_file();
+
+            let bank = Bank::open_or_create(&bank_path)?;
+            let leaf_id = match explicit_bank {
+                Some(id) => id,
+                None => bank.derive_leaf_id_for_path(&path, is_single_file)?,
+            };
+            let report = if is_single_file {
+                bank.sync_single_file_leaf(&leaf_id, &path)?
+            } else {
+                bank.add_fs_leaf(&leaf_id, &path, &[])?;
+                bank.sync_bank(&leaf_id)?
+            };
+
+            // Sample text strictly read-only to compute zero-training placement against other leaves.
+            let sample_text = collect_sample_text_for_leaf(&bank, &leaf_id, 16 * 1024)?;
+            let placement = bank.place_content_excluding(&sample_text, &[&leaf_id])?;
+            let parent_groups = bank.list_parent_groups_for(&placement.matching_nodes)?;
+            drop(bank);
+
+            let (pack_id, _doc_count) = e.lib.mount_bank_leaf_refresh(&bank_path, &leaf_id)?;
+            let ingested = report.added.saturating_add(report.updated);
+            J::obj(vec![
+                ("source".into(), J::str(source)),
+                ("ingested_files".into(), J::uint(ingested as u64)),
+                ("indexed_docs".into(), J::uint(e.lib.count() as u64)),
+                ("pack_id".into(), J::str(pack_id)),
+                ("temp".into(), J::Bool(false)),
+                ("bank_id".into(), J::str(&leaf_id)),
                 (
-                    "pack_id",
-                    J::str(format!("pack{}", e.lib.catalog.mounted_packs().count())),
+                    "bank_file".into(),
+                    J::str(bank_path.to_string_lossy()),
+                ),
+                (
+                    "placement".into(),
+                    placement_json(&placement, &parent_groups),
                 ),
             ])
         }
@@ -331,4 +411,71 @@ pub fn execute(e: &mut Engine, c: &Config, cmd: &str, body: &J) -> Result<J> {
         }
         _ => return Err("unknown control command".into()),
     })
+}
+
+fn collect_sample_text_for_leaf(bank: &Bank, leaf_id: &str, max_bytes: usize) -> Result<String> {
+    let Some(node) = bank.get_node(leaf_id)? else {
+        return Ok(String::new());
+    };
+    let Some(root) = node.root_path.as_deref() else {
+        return Ok(String::new());
+    };
+    let mut policy = anamnesis_v2::RootPolicy::new();
+    policy.register_root(anamnesis_v2::ROOT_WORKSPACE, root)?;
+    let ptrs = bank.list_pointers(leaf_id)?;
+    let mut out = String::new();
+    for p in ptrs {
+        if out.len() >= max_bytes {
+            break;
+        }
+        let budget = max_bytes.saturating_sub(out.len()) as u64;
+        if let Ok((bytes, _)) = policy.read_all_under_root_bounded(
+            anamnesis_v2::ROOT_WORKSPACE,
+            &p.rel_path,
+            anamnesis_v2::BANK_MAX_FILE_CAP,
+        ) {
+            let slice_len = (bytes.len() as u64).min(budget) as usize;
+            let s = String::from_utf8_lossy(&bytes[..slice_len]);
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&s);
+        }
+    }
+    Ok(out)
+}
+
+fn placement_json(report: &PlacementReport, parent_groups: &[String]) -> J {
+    let matches = report.matching_nodes.iter().map(J::str).collect();
+    let groups = parent_groups.iter().map(J::str).collect();
+    let scores = report
+        .scores
+        .iter()
+        .map(|s| {
+            J::obj(vec![
+                ("bank_id".into(), J::str(&s.bank_id)),
+                ("centroid_cos".into(), J::num(f64::from(s.centroid_cos))),
+                ("max_ptr_cos".into(), J::num(f64::from(s.max_ptr_cos))),
+                ("bm25_overlap".into(), J::num(f64::from(s.bm25_overlap))),
+                (
+                    "z_score".into(),
+                    s.z_score
+                        .map(|z| J::num(f64::from(z)))
+                        .unwrap_or(J::Null),
+                ),
+                ("fit".into(), J::str(s.fit.as_str())),
+                ("fits".into(), J::Bool(s.fits)),
+            ])
+        })
+        .collect();
+    J::obj(vec![
+        ("verdict".into(), J::str(report.verdict.as_str())),
+        ("matches".into(), J::arr(matches)),
+        ("parent_groups".into(), J::arr(groups)),
+        (
+            "recommended_action".into(),
+            J::str(&report.recommended_action),
+        ),
+        ("scores".into(), J::arr(scores)),
+    ])
 }

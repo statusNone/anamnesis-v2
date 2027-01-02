@@ -70,11 +70,19 @@ fn apply_secondary_focus(
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct BankMountMeta {
+    pub root_path: PathBuf,
+    pub exclude_globs: Vec<String>,
+    pub kind: BankKind,
+}
+
 #[derive(Default)]
 pub struct Library {
     pub catalog: PackCatalog,
     pub pin: Option<PackPointerId>,
     pub pack_roots: BTreeMap<String, PathBuf>,
+    pub bank_meta: BTreeMap<String, BankMountMeta>,
 }
 #[derive(Default)]
 pub struct Mounts {
@@ -242,13 +250,90 @@ fn format_record_page(record: &PointerRecord, text: &str) -> String {
     }
 }
 
-fn read_local_line_span(
+fn is_source_missing_err(err: &(dyn std::error::Error + 'static)) -> bool {
+    matches!(err.downcast_ref::<Error>(), Some(Error::SourceMissing { .. }))
+}
+
+fn try_relocate_bank_file(
     catalog: &PackCatalog,
+    bank_meta: &BTreeMap<String, BankMountMeta>,
+    id: &PackPointerId,
+) -> Option<(String, Vec<u8>)> {
+    let meta = bank_meta.get(&id.pack_id)?;
+    if meta.kind != BankKind::Fs {
+        return None;
+    }
+    let rec = catalog.pack(&id.pack_id)?.index().get(&id.pointer_id)?;
+    let SourceRef::LocalFile {
+        whole_file: true,
+        byte_start,
+        byte_end,
+        expected_sha256,
+        ..
+    } = &rec.source
+    else {
+        return None;
+    };
+    let expected_size = byte_end.checked_sub(*byte_start)?;
+    let (new_rel, bytes, _hint) = find_relocated_file_in_scope(
+        &meta.root_path,
+        &meta.exclude_globs,
+        expected_size,
+        expected_sha256,
+        BANK_RELOCATE_MAX_ENTRIES,
+    )
+    .ok()??;
+    Some((new_rel, bytes))
+}
+
+fn build_relocated_viewport(
+    rec: &PointerRecord,
+    new_rel: String,
+    bytes: &[u8],
+    cfg: ViewportConfig,
+) -> Result<MaterializedViewport> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| Error::InvalidArg("relocated file is not valid UTF-8".into()))?;
+    let total = bytes.len();
+    let max_span = cfg.target_bytes.min(total);
+    let (s, e) = snap_span_to_utf8_boundaries(bytes, 0, max_span);
+    let excerpt = String::from_utf8_lossy(&bytes[s..e]).into_owned();
+    let root_id = match &rec.source {
+        SourceRef::LocalFile { root_id, .. } => root_id.clone(),
+        _ => ROOT_WORKSPACE.into(),
+    };
+    Ok(MaterializedViewport {
+        state: ViewportState {
+            pointer_id: rec.pointer_id,
+            root_id,
+            rel_path: new_rel,
+            file_len: total as u64,
+            anchor_byte: s as u64,
+            center_start: s as u64,
+            center_end: e as u64,
+        },
+        center_text: excerpt,
+        has_left: s > 0,
+        has_right: e < text.len(),
+        left_flank: None,
+        right_flank: None,
+    })
+}
+
+fn read_local_line_span_with_meta(
+    catalog: &PackCatalog,
+    bank_meta: &BTreeMap<String, BankMountMeta>,
     id: &PackPointerId,
     byte_start: usize,
     byte_end: usize,
 ) -> Option<LineSpan> {
-    let bytes = read_verified_tab_bytes_in(catalog, id).ok()?;
+    let bytes = match read_verified_tab_bytes_in(catalog, id) {
+        Ok(b) => b,
+        Err(e) if is_source_missing_err(e.as_ref()) => {
+            try_relocate_bank_file(catalog, bank_meta, id)?.1
+        }
+        Err(_) => return None,
+    };
     compute_line_span(&bytes, byte_start, byte_end)
 }
 
@@ -507,10 +592,78 @@ impl Library {
                 Some(format!("bank:{}", node.id)),
                 mode,
             )?;
-            self.pack_roots.insert(pack_id.clone(), mount_root);
+            self.pack_roots.insert(pack_id.clone(), mount_root.clone());
+            self.bank_meta.insert(
+                pack_id.clone(),
+                BankMountMeta {
+                    root_path: mount_root,
+                    exclude_globs: node.exclude_globs,
+                    kind: node.kind,
+                },
+            );
             mounted.push(pack_id);
         }
         Ok(mounted)
+    }
+
+    /// Refreshes (or newly mounts) a single leaf from `bank_path` into the in-memory `PackCatalog`
+    /// once (zero hot-path SQL), returning `(pack_id, doc_count)`.
+    pub fn mount_bank_leaf_refresh(
+        &mut self,
+        bank_path: &Path,
+        leaf_id: &str,
+    ) -> Result<(String, usize)> {
+        let bank = Bank::open_readonly(bank_path)?;
+        let (node, mount_root, index, sidecar) = bank.load_leaf_pack_parts(leaf_id)?;
+        if !mount_root.is_dir() {
+            return Err(Error::SourceMissing {
+                pointer_id: node.id.clone(),
+                detail: format!("bank leaf root directory missing: {}", mount_root.display()),
+            }
+            .into());
+        }
+        let doc_count = index.len();
+        let existing_pid = self
+            .catalog
+            .mounted_packs()
+            .find(|p| p.card().description.as_deref() == Some(&format!("bank:{}", node.id)))
+            .map(|p| p.id().to_owned());
+        let pack_id = if let Some(pid) = existing_pid {
+            let _ = self.catalog.unmount_pack(&pid);
+            pid
+        } else {
+            let mut used_ids: BTreeSet<String> = self
+                .catalog
+                .mounted_packs()
+                .map(|p| p.id().to_owned())
+                .collect();
+            Bank::safe_pack_id(&node.id, &mut used_ids)
+        };
+        let mode = if sidecar.is_some() {
+            RetrievalMode::Bm25Hybrid
+        } else {
+            RetrievalMode::DenseOnly
+        };
+        self.catalog.mount_preloaded_pack(
+            pack_id.clone(),
+            ROOT_WORKSPACE.into(),
+            &mount_root,
+            index,
+            sidecar,
+            vec![node.kind.as_str().to_owned()],
+            Some(format!("bank:{}", node.id)),
+            mode,
+        )?;
+        self.pack_roots.insert(pack_id.clone(), mount_root.clone());
+        self.bank_meta.insert(
+            pack_id.clone(),
+            BankMountMeta {
+                root_path: mount_root,
+                exclude_globs: node.exclude_globs,
+                kind: node.kind,
+            },
+        );
+        Ok((pack_id, doc_count))
     }
     pub fn index(&mut self, kv: &mut FoveaKv, root: &Path) -> Result<()> {
         require_wsig(kv)?;
@@ -850,7 +1003,49 @@ impl Library {
         Self::rank_in(&self.catalog, kv, q)
     }
     pub fn read_verified_tab_bytes(&self, id: &PackPointerId) -> Result<Vec<u8>> {
-        read_verified_tab_bytes_in(&self.catalog, id)
+        match read_verified_tab_bytes_in(&self.catalog, id) {
+            Ok(b) => Ok(b),
+            Err(e) if is_source_missing_err(e.as_ref()) => {
+                if let Some((_new_rel, bytes)) =
+                    try_relocate_bank_file(&self.catalog, &self.bank_meta, id)
+                {
+                    Ok(bytes)
+                } else {
+                    Err(e)
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Materializes a Band-1 viewport, falling back to a strictly read-only, `O_NOFOLLOW`-confined
+    /// in-scope `(size, sha256)` relocation check if a bank FS leaf file returns `ENOENT`.
+    pub fn materialize_viewport_bank(
+        &self,
+        catalog: &PackCatalog,
+        id: &PackPointerId,
+        q: &str,
+        hint: Option<u64>,
+        cfg: ViewportConfig,
+    ) -> Result<MaterializedViewport> {
+        match catalog.materialize_viewport(id, q, hint, cfg) {
+            Ok(vp) => Ok(vp),
+            Err(Error::SourceMissing { .. }) => {
+                let Some((new_rel, bytes)) =
+                    try_relocate_bank_file(catalog, &self.bank_meta, id)
+                else {
+                    return catalog
+                        .materialize_viewport(id, q, hint, cfg)
+                        .map_err(Into::into);
+                };
+                let rec = catalog
+                    .pack(&id.pack_id)
+                    .and_then(|p| p.index().get(&id.pointer_id))
+                    .ok_or("missing pointer")?;
+                build_relocated_viewport(rec, new_rel, &bytes, cfg)
+            }
+            Err(e) => Err(e.into()),
+        }
     }
     pub fn session_id_and_date(&self, id: &PackPointerId) -> Option<(String, Option<String>, String)> {
         let rec = self
@@ -920,9 +1115,8 @@ impl Library {
         };
         let caps = kv.backend_caps();
         for (i, id) in ids.iter().take(2).enumerate() {
-            let vp = self
-                .catalog
-                .materialize_viewport(id, q, None, ViewportConfig::default())?;
+            let vp =
+                self.materialize_viewport_bank(&self.catalog, id, q, None, ViewportConfig::default())?;
             let record = self
                 .catalog
                 .pack(&id.pack_id)
@@ -1090,9 +1284,13 @@ impl Library {
             ..Default::default()
         };
         for (id, focus, beta) in plan {
-            let vp = self
-                .catalog
-                .materialize_viewport(&id, q, None, ViewportConfig::default())?;
+            let vp = self.materialize_viewport_bank(
+                &self.catalog,
+                &id,
+                q,
+                None,
+                ViewportConfig::default(),
+            )?;
             let record = self
                 .catalog
                 .pack(&id.pack_id)
@@ -1211,16 +1409,55 @@ impl Library {
             }));
         };
         let bank_limit = total.min(65536);
-        let dense_hits = active_catalog.search_packs_with_mode(
-            q,
-            None,
-            Some(&v),
-            None,
-            RetrievalMode::DenseOnly,
-            bank_limit,
-        )?;
+        // Check if active packs mix incomparable vector spaces (e.g. bank TextSketch512 +
+        // ephemeral --temp WsigProjected512); never compare raw cosines across different spaces.
+        let mut spaces = BTreeSet::new();
+        for p in active_catalog.mounted_packs() {
+            for r in p.index().records() {
+                if !matches!(r.state, PointerState::Stale { .. } | PointerState::Tombstoned) {
+                    spaces.insert((r.jepa_source_tag as u8, r.projector_fp));
+                }
+            }
+        }
+        let mixed_spaces = spaces.len() > 1;
+        let dense_hits = if mixed_spaces {
+            Vec::new()
+        } else {
+            active_catalog.search_packs_with_mode(
+                q,
+                None,
+                Some(&v),
+                None,
+                RetrievalMode::DenseOnly,
+                bank_limit,
+            )?
+        };
         let (hits, use_z_score_field) = if !dense_hits.is_empty() {
             (dense_hits, false)
+        } else if mixed_spaces {
+            // Incomparable vector spaces across mounted packs: rank strictly on shared
+            // catalog-wide BM25 postings (zero cross-space dense cosine mixing).
+            let bm25_only_hits = active_catalog.search_packs_with_mode(
+                q,
+                None,
+                None,
+                None,
+                RetrievalMode::Bm25Only,
+                bank_limit,
+            )?;
+            if !bm25_only_hits.is_empty() {
+                (bm25_only_hits, true)
+            } else {
+                let key_hits = active_catalog.search_packs_with_mode(
+                    q,
+                    None,
+                    None,
+                    None,
+                    RetrievalMode::KeyA2Hybrid,
+                    bank_limit,
+                )?;
+                (key_hits, true)
+            }
         } else {
             // Projector-mismatch fallback: external packs built with a different projector_fp
             // return 0 DenseOnly matches; fall back to lexical/hybrid scoring so they still page.
@@ -1283,7 +1520,13 @@ impl Library {
         let mut hops = Vec::with_capacity(selected.len());
         for sel in selected {
             let (id, rec) = hit_records[sel.source_index];
-            let vp = active_catalog.materialize_viewport(id, q, None, ViewportConfig::default())?;
+            let vp = self.materialize_viewport_bank(
+                active_catalog,
+                id,
+                q,
+                None,
+                ViewportConfig::default(),
+            )?;
             // A2-L1: normalize non-LocalFile spans (e.g. GitBlob with byte_start > 0)
             // relative to resolved.bytes (0..slice_len) so tab mount & line_span match.
             let (byte_start, byte_end, doc_len) =
@@ -1297,7 +1540,8 @@ impl Library {
                     let slice_len = vp.state.center_end.saturating_sub(vp.state.center_start) as usize;
                     (0, slice_len, slice_len)
                 };
-            let line_span = read_local_line_span(active_catalog, id, byte_start, byte_end);
+            let line_span =
+                read_local_line_span_with_meta(active_catalog, &self.bank_meta, id, byte_start, byte_end);
             let page_id = format!("{}_{}", id.pack_id, id.pointer_id.to_hex());
             hops.push(DirectPagingHopPlan {
                 id: id.clone(),

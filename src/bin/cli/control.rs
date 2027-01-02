@@ -233,6 +233,13 @@ pub fn execute(e: &mut Engine, c: &Config, cmd: &str, body: &J) -> Result<J> {
             let q = string("query")?;
             let (hits, sig, refreshed) = e.lib.rank_with_refresh(&mut e.kv, q)?;
             let skipped = e.lib.pin.is_none() && (hits.is_empty() || sig.is_void(-0.15));
+            let telem_mount = super::catalog::Mounts {
+                pages: hits.iter().take(1).map(|h| pointer(e, &h.id)).collect(),
+                void: sig.void_score,
+                skipped,
+                ..Default::default()
+            };
+            e.record_state_telemetry(&telem_mount);
             let mut rows = Vec::new();
             for h in hits {
                 let vp = e.lib.materialize_viewport_bank(
@@ -352,6 +359,7 @@ pub fn execute(e: &mut Engine, c: &Config, cmd: &str, body: &J) -> Result<J> {
             drop(bank);
 
             let (pack_id, _doc_count) = e.lib.mount_bank_leaf_refresh(&bank_path, &leaf_id)?;
+            e.refresh_compass_landmarks();
             let ingested = report.added.saturating_add(report.updated);
             J::obj(vec![
                 ("source".into(), J::str(source)),

@@ -177,6 +177,38 @@ impl Bm25Index {
     pub fn term_hash_set(&self) -> std::collections::BTreeSet<u64> {
         self.postings.keys().copied().collect()
     }
+
+    /// Returns up to `top_k` highest-IDF term hashes occurring in the specified `doc_indices`.
+    /// Enables basin-scoped `KeyA2` concept sets without storing raw prose in `anamnesis.bank`.
+    pub fn doc_top_idf_hashes(
+        &self,
+        doc_indices: &[usize],
+        top_k: usize,
+    ) -> std::collections::BTreeSet<u64> {
+        if doc_indices.is_empty() || top_k == 0 || self.lengths.is_empty() {
+            return std::collections::BTreeSet::new();
+        }
+        let doc_set: std::collections::BTreeSet<usize> = doc_indices.iter().copied().collect();
+        let n_docs = self.lengths.len() as f64;
+        let mut scored: Vec<(f64, u64)> = Vec::new();
+        for (&hash, list) in &self.postings {
+            let mut local_tf = 0usize;
+            for &(doc, tf) in list {
+                if doc_set.contains(&doc) {
+                    local_tf = local_tf.saturating_add(tf);
+                }
+            }
+            if local_tf == 0 {
+                continue;
+            }
+            let df = list.len() as f64;
+            let idf = ((n_docs - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.0);
+            let weight = idf * (1.0 + (local_tf as f64).ln());
+            scored.push((weight, hash));
+        }
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        scored.into_iter().take(top_k).map(|(_, h)| h).collect()
+    }
     pub(crate) fn signature_terms(&self, limit: usize) -> Vec<(u64, f64)> {
         let mut terms: Vec<_> = self.postings.keys().map(|&h| (h, self.idf(h))).collect();
         terms.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
@@ -346,6 +378,7 @@ impl Bm25Index {
             let is_proper_noun = !at_sentence_start
                 && raw.len() >= 2
                 && raw.as_bytes()[0].is_ascii_uppercase()
+                && raw.bytes().any(|b| b.is_ascii_lowercase())
                 && !matches!(raw, "The" | "An")
                 && df <= 2;
             if has_snake_case
@@ -731,6 +764,13 @@ fn is_snake_case(raw: &str) -> bool {
 
 fn is_allcaps_acronym(raw: &str) -> bool {
     let bytes = raw.as_bytes();
+    let has_digit_or_underscore = bytes.iter().any(|b| b.is_ascii_digit() || *b == b'_');
+    // Require length >= 3 for pure alphabetic acronyms so everyday 2-letter words
+    // like "OK", "US", "ID" do not trigger false structural-ID skips; 2-char tokens
+    // containing a digit or underscore (e.g. "V2", "A1", "X_") remain enforced.
+    if bytes.len() < 3 && !has_digit_or_underscore {
+        return false;
+    }
     let upper_count = bytes.iter().filter(|b| b.is_ascii_uppercase()).count();
     upper_count >= 2
         && bytes

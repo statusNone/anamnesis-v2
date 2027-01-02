@@ -16,14 +16,21 @@ struct fovea_kv_compass_s {
     int32_t  proj_dim;
     int32_t  max_landmarks;
     int32_t  n_active;
+    int32_t  wpk_loaded;
     float    ema_alpha;
     float    lambda_hub;
     uint64_t seq;
+    uint16_t *wpk_f16;
+    float    *wpk_bias;
     uint16_t *centroids_f16;
     uint32_t *ids;
     uint8_t  *kinds;
     float    *hub_bias;
 };
+
+static int f16_bits_is_finite(uint16_t bits) {
+    return ((bits >> 10) & 0x1fu) != 31u;
+}
 
 static float f16_bits_to_f32(uint16_t bits) {
     uint32_t sign = (uint32_t)(bits >> 15) << 31;
@@ -73,11 +80,13 @@ fovea_kv_compass_t *fovea_kv_compass_create(
     ctx->max_landmarks = max_landmarks;
     ctx->ema_alpha = 1.0f;
     ctx->lambda_hub = 1.0f;
+    ctx->wpk_f16 = (uint16_t *)calloc((size_t)proj_dim * (size_t)hidden_dim, sizeof(uint16_t));
+    ctx->wpk_bias = (float *)calloc((size_t)proj_dim, sizeof(float));
     ctx->centroids_f16 = (uint16_t *)calloc((size_t)max_landmarks * (size_t)proj_dim, sizeof(uint16_t));
     ctx->ids = (uint32_t *)calloc((size_t)max_landmarks, sizeof(uint32_t));
     ctx->kinds = (uint8_t *)calloc((size_t)max_landmarks, sizeof(uint8_t));
     ctx->hub_bias = (float *)calloc((size_t)max_landmarks, sizeof(float));
-    if (!ctx->centroids_f16 || !ctx->ids || !ctx->kinds || !ctx->hub_bias) {
+    if (!ctx->wpk_f16 || !ctx->wpk_bias || !ctx->centroids_f16 || !ctx->ids || !ctx->kinds || !ctx->hub_bias) {
         fovea_kv_compass_destroy(ctx);
         return NULL;
     }
@@ -88,11 +97,43 @@ void fovea_kv_compass_destroy(fovea_kv_compass_t *ctx) {
     if (!ctx) {
         return;
     }
+    free(ctx->wpk_f16);
+    free(ctx->wpk_bias);
     free(ctx->centroids_f16);
     free(ctx->ids);
     free(ctx->kinds);
     free(ctx->hub_bias);
     free(ctx);
+}
+
+int32_t fovea_kv_compass_load_wpk_f16(
+    fovea_kv_compass_t *ctx,
+    const uint16_t     *W_pk_f16_rowmajor,
+    const float        *bias_f32_opt) {
+    if (!ctx || !W_pk_f16_rowmajor) {
+        return FOVEA_KV_COMPASS_ERR_ARG;
+    }
+    size_t total = (size_t)ctx->proj_dim * (size_t)ctx->hidden_dim;
+    for (size_t i = 0; i < total; ++i) {
+        if (!f16_bits_is_finite(W_pk_f16_rowmajor[i])) {
+            return FOVEA_KV_COMPASS_ERR_ARG;
+        }
+    }
+    if (bias_f32_opt) {
+        for (int32_t r = 0; r < ctx->proj_dim; ++r) {
+            if (!isfinite(bias_f32_opt[r])) {
+                return FOVEA_KV_COMPASS_ERR_ARG;
+            }
+        }
+    }
+    memcpy(ctx->wpk_f16, W_pk_f16_rowmajor, total * sizeof(uint16_t));
+    if (bias_f32_opt) {
+        memcpy(ctx->wpk_bias, bias_f32_opt, (size_t)ctx->proj_dim * sizeof(float));
+    } else {
+        memset(ctx->wpk_bias, 0, (size_t)ctx->proj_dim * sizeof(float));
+    }
+    ctx->wpk_loaded = 1;
+    return FOVEA_KV_COMPASS_OK;
 }
 
 int32_t fovea_kv_compass_upload_landmarks_f16(
@@ -163,6 +204,10 @@ int32_t fovea_kv_compass_eval_host(
     if (!ctx || !h_hidden_f32 || n_rows <= 0 || !out_hit) {
         return FOVEA_KV_COMPASS_ERR_ARG;
     }
+    /* Match real fovea-kv v2.4.0 semantics: reject eval_host before load_wpk_f16. */
+    if (!ctx->wpk_loaded) {
+        return FOVEA_KV_COMPASS_ERR_STATE;
+    }
     memset(out_hit, 0, sizeof(*out_hit));
     ctx->seq += 1u;
     out_hit->seq = ctx->seq;
@@ -177,9 +222,17 @@ int32_t fovea_kv_compass_eval_host(
         out_hit->top_scores[k] = -1e9f;
     }
 
-    int32_t d = ctx->proj_dim;
-    if (d > ctx->hidden_dim) {
-        d = ctx->hidden_dim;
+    float *z = (float *)calloc((size_t)ctx->proj_dim, sizeof(float));
+    if (!z) {
+        return FOVEA_KV_COMPASS_ERR_OOM;
+    }
+    for (int32_t r = 0; r < ctx->proj_dim; ++r) {
+        float acc = ctx->wpk_bias[r];
+        const uint16_t *wrow = ctx->wpk_f16 + (size_t)r * (size_t)ctx->hidden_dim;
+        for (int32_t c = 0; c < ctx->hidden_dim; ++c) {
+            acc += f16_bits_to_f32(wrow[c]) * h_hidden_f32[c];
+        }
+        z[r] = acc;
     }
     for (int32_t i = 0; i < ctx->n_active; ++i) {
         if (ctx->kinds[i] == FOVEA_KV_LM_EMPTY || ctx->ids[i] == FOVEA_KV_COMPASS_INVALID_ID) {
@@ -187,8 +240,8 @@ int32_t fovea_kv_compass_eval_host(
         }
         float dot = 0.0f;
         const uint16_t *row = ctx->centroids_f16 + (size_t)i * (size_t)ctx->proj_dim;
-        for (int32_t c = 0; c < d; ++c) {
-            dot += h_hidden_f32[c] * f16_bits_to_f32(row[c]);
+        for (int32_t c = 0; c < ctx->proj_dim; ++c) {
+            dot += z[c] * f16_bits_to_f32(row[c]);
         }
         if (ctx->kinds[i] == FOVEA_KV_LM_TOPIC) {
             dot -= ctx->lambda_hub * ctx->hub_bias[i];
@@ -201,5 +254,6 @@ int32_t fovea_kv_compass_eval_host(
             }
         }
     }
+    free(z);
     return FOVEA_KV_COMPASS_OK;
 }

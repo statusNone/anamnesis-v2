@@ -95,6 +95,20 @@ pub struct BankMountMeta {
     pub kind: BankKind,
 }
 
+/// Real numeric readout from the latest query ranking pass (zero prose, zero placeholders).
+#[derive(Debug, Clone)]
+pub struct LiveReadTelemetry {
+    pub bank: String,
+    pub basin_id: Option<String>,
+    pub wpk_norm: f32,
+    pub csls_score: f32,
+    pub z_score: f32,
+    pub ema_cos: f32,
+    pub gaze_score: f32,
+    pub energy_dustbin: f32,
+    pub query_wpk256: [f32; anamnesis_v2::BANK_V2_WPK_DIM],
+}
+
 #[derive(Default)]
 pub struct Library {
     pub catalog: PackCatalog,
@@ -103,6 +117,9 @@ pub struct Library {
     pub bank_meta: BTreeMap<String, BankMountMeta>,
     pub bank_runtime: Option<anamnesis_v2::BankRuntimeIndex>,
     pub bank_v2_stats: Option<anamnesis_v2::BankV2Stats>,
+    pub jepa_v5: Option<std::sync::Arc<anamnesis_v2::JepaV5Projector>>,
+    pub rosetta_passport: Option<std::sync::Arc<anamnesis_v2::ProcrustesMap>>,
+    pub last_read_telemetry: Option<LiveReadTelemetry>,
     pub bank_strict: bool,
     pub hybrid_lexical: bool,
     pub mounted_pages: BTreeMap<String, ([u8; 32], u32)>,
@@ -609,6 +626,51 @@ fn mean_wsig_text(kv: &mut FoveaKv, text: &str) -> Result<Vec<f32>> {
     }
 }
 
+pub(super) fn extract_anchor_wsig(kv: &mut FoveaKv, text: &str) -> Result<Vec<f32>> {
+    signature(kv, text)?.ok_or_else(|| "anchor produced empty signature".into())
+}
+
+fn transform_wpk_through_stack(
+    raw_vec: &[f32],
+    rosetta: Option<&anamnesis_v2::ProcrustesMap>,
+    jepa: Option<&anamnesis_v2::JepaV5Projector>,
+) -> [f32; JEPA_DIM] {
+    let mut wpk = anamnesis_v2::to_wpk256_unit(raw_vec);
+    if let Some(map) = rosetta {
+        if map.dim() == anamnesis_v2::BANK_V2_WPK_DIM {
+            if let Ok(mapped) = map.map_forward(&wpk) {
+                wpk = anamnesis_v2::to_wpk256_unit(&mapped);
+            }
+        }
+    }
+    if let Some(proj) = jepa {
+        if let Ok(out) = proj.forward(&wpk) {
+            return out;
+        }
+    }
+    let mut out = [0.0f32; JEPA_DIM];
+    let inv = std::f32::consts::FRAC_1_SQRT_2;
+    for i in 0..JEPA_DIM {
+        out[i] = wpk[i % anamnesis_v2::BANK_V2_WPK_DIM] * inv;
+    }
+    out
+}
+
+fn unit_l2_norm(v: &[f32]) -> f32 {
+    v.iter()
+        .filter(|x| x.is_finite())
+        .map(|&x| f64::from(x) * f64::from(x))
+        .sum::<f64>()
+        .sqrt() as f32
+}
+
+fn dot512(a: &[f32; JEPA_DIM], b: &[f32; JEPA_DIM]) -> f32 {
+    a.iter()
+        .zip(b)
+        .map(|(&x, &y)| f64::from(x) * f64::from(y))
+        .sum::<f64>() as f32
+}
+
 fn signature(kv: &mut FoveaKv, text: &str) -> Result<Option<Vec<f32>>> {
     require_wsig(kv)?;
     if text.trim().is_empty() {
@@ -907,6 +969,12 @@ impl Library {
     ) -> Result<(String, usize)> {
         let bank = Bank::open_readonly(bank_path)?;
         let (node, mount_root, index, sidecar) = bank.load_leaf_pack_parts(leaf_id)?;
+        if let Ok(rt) = bank.load_runtime_index() {
+            self.bank_runtime = Some(rt);
+        }
+        if let Ok(st) = bank.stats_v2() {
+            self.bank_v2_stats = Some(st);
+        }
         if !mount_root.is_dir() {
             return Err(Error::SourceMissing {
                 pointer_id: node.id.clone(),
@@ -1259,14 +1327,28 @@ impl Library {
         kv: &mut FoveaKv,
         q: &str,
         hybrid_lexical: bool,
-    ) -> Result<(Vec<PackHit>, EpistemicVoidSignal)> {
+        bank_runtime: Option<&anamnesis_v2::BankRuntimeIndex>,
+        rosetta: Option<&anamnesis_v2::ProcrustesMap>,
+        jepa: Option<&anamnesis_v2::JepaV5Projector>,
+    ) -> Result<(Vec<PackHit>, EpistemicVoidSignal, Option<LiveReadTelemetry>)> {
         let total: usize = catalog.mounted_packs().map(|p| p.index().len()).sum();
         if total == 0 || q.trim().is_empty() {
-            return Ok((Vec::new(), Default::default()));
+            return Ok((Vec::new(), Default::default(), None));
         }
         let Some(v) = signature(kv, q)? else {
-            return Ok((Vec::new(), Default::default()));
+            return Ok((Vec::new(), Default::default(), None));
         };
+        let raw_wpk_norm = unit_l2_norm(&v);
+        let mut q_wpk256 = anamnesis_v2::to_wpk256_unit(&v);
+        if let Some(map) = rosetta {
+            if map.dim() == anamnesis_v2::BANK_V2_WPK_DIM {
+                if let Ok(mapped) = map.map_forward(&q_wpk256) {
+                    q_wpk256 = anamnesis_v2::to_wpk256_unit(&mapped);
+                }
+            }
+        }
+        let use_stack = jepa.is_some() || rosetta.is_some();
+        let q_stack = use_stack.then(|| transform_wpk_through_stack(&v, rosetta, jepa));
         let shortlist_k = SHORTLIST_K.min(total);
         let dense_hits = catalog.search_packs_with_mode(
             q,
@@ -1311,6 +1393,131 @@ impl Library {
         };
         if hits.len() > shortlist_k && !hybrid_lexical {
             hits.truncate(shortlist_k);
+        }
+        // Apply Rosetta passport -> JEPA v5 projection live when enabled.
+        if let Some(q_emb) = q_stack.as_ref() {
+            for h in &mut hits {
+                if let Some(rec) = catalog
+                    .pack(&h.id.pack_id)
+                    .and_then(|p| p.index().get(&h.id.pointer_id))
+                {
+                    let doc_f32: Vec<f32> = rec.jepa_512.iter().map(|&b| f16_to_f32(b)).collect();
+                    let doc_emb = transform_wpk_through_stack(&doc_f32, rosetta, jepa);
+                    h.dense_score = dot512(q_emb, &doc_emb);
+                }
+            }
+        }
+        // Additive Wide-Net scoring pass using in-RAM BankRuntimeIndex (zero hot-path SQL!).
+        let mut wide_hits_by_id: BTreeMap<PackPointerId, anamnesis_v2::WideNetHit> =
+            BTreeMap::new();
+        if let Some(rt) = bank_runtime.filter(|r| !r.basins.is_empty()) {
+            let mut active_slot_by_basin: BTreeMap<&str, usize> = BTreeMap::new();
+            let mut active_i = 0usize;
+            for b in &rt.basins {
+                if b.status == anamnesis_v2::BasinStatus::Active {
+                    active_slot_by_basin.insert(b.basin_id.as_str(), active_i);
+                    active_i += 1;
+                }
+            }
+            let mut wn_cands = Vec::with_capacity(hits.len());
+            let mut id_by_pkey: BTreeMap<String, PackPointerId> = BTreeMap::new();
+            for h in &hits {
+                let Some(pack) = catalog.pack(&h.id.pack_id) else {
+                    continue;
+                };
+                let Some(rec) = pack.index().get(&h.id.pointer_id) else {
+                    continue;
+                };
+                let bank_id = pack
+                    .card()
+                    .description
+                    .as_deref()
+                    .and_then(|d| d.strip_prefix("bank:"))
+                    .unwrap_or(h.id.pack_id.as_str())
+                    .to_owned();
+                let (rel_path, byte_start, byte_end) = match &rec.source {
+                    SourceRef::LocalFile {
+                        rel_path,
+                        byte_start,
+                        byte_end,
+                        ..
+                    } => (rel_path.as_str(), *byte_start, *byte_end),
+                    _ => continue,
+                };
+                let pkey = format!("{bank_id}|{rel_path}|{byte_start}|{byte_end}");
+                let doc_f32: Vec<f32> = rec.jepa_512.iter().map(|&b| f16_to_f32(b)).collect();
+                let mut doc_wpk = anamnesis_v2::to_wpk256_unit(&doc_f32);
+                if let Some(map) = rosetta {
+                    if map.dim() == anamnesis_v2::BANK_V2_WPK_DIM {
+                        if let Ok(mapped) = map.map_forward(&doc_wpk) {
+                            doc_wpk = anamnesis_v2::to_wpk256_unit(&mapped);
+                        }
+                    }
+                }
+                let (basin_id, basin_centroid, delta_w, mu_cos, sigma_cos, hub_bias) =
+                    if let Some(edge) = rt.pointer_edges.get(&pkey).and_then(|es| es.first()) {
+                        let b_opt = rt
+                            .basin_by_id
+                            .get(&edge.basin_id)
+                            .and_then(|&idx| rt.basins.get(idx));
+                        let cent = b_opt.map(|b| anamnesis_v2::bank_v2::decode_wpk256_f16(&b.centroid_f16));
+                        let dw = Some(anamnesis_v2::bank_v2::decode_wpk256_f16(&edge.delta_w_f16));
+                        let mu = b_opt.map_or(0.0, |b| b.mu_cos);
+                        let sig = b_opt.map_or(0.04, |b| b.sigma_cos);
+                        let hb = active_slot_by_basin
+                            .get(edge.basin_id.as_str())
+                            .and_then(|&si| rt.hub_bias.get(si))
+                            .map_or(0.0, |&x| f64::from(x));
+                        (Some(edge.basin_id.clone()), cent, dw, mu, sig, hb)
+                    } else if let Some(b) = rt.basins.iter().find(|b| b.bank_id == bank_id) {
+                        let cent = anamnesis_v2::bank_v2::decode_wpk256_f16(&b.centroid_f16);
+                        let hb = active_slot_by_basin
+                            .get(b.basin_id.as_str())
+                            .and_then(|&si| rt.hub_bias.get(si))
+                            .map_or(0.0, |&x| f64::from(x));
+                        (
+                            Some(b.basin_id.clone()),
+                            Some(cent),
+                            None,
+                            b.mu_cos,
+                            b.sigma_cos,
+                            hb,
+                        )
+                    } else {
+                        (None, None, None, 0.0, 0.04, 0.0)
+                    };
+                id_by_pkey.insert(pkey.clone(), h.id.clone());
+                wn_cands.push(anamnesis_v2::WideNetCandidate {
+                    pointer_key: pkey,
+                    bank_id,
+                    basin_id,
+                    wpk256: doc_wpk,
+                    sub_anchors: vec![doc_wpk],
+                    delta_w,
+                    basin_centroid,
+                    basin_mu_cos: mu_cos,
+                    basin_sigma_cos: sigma_cos,
+                    hub_bias,
+                });
+            }
+            if !wn_cands.is_empty() {
+                let scored = anamnesis_v2::score_wide_net_additive(
+                    &q_wpk256,
+                    &wn_cands,
+                    f64::NEG_INFINITY,
+                    wn_cands.len(),
+                );
+                for wh in scored {
+                    if let Some(id) = id_by_pkey.get(&wh.pointer_key) {
+                        wide_hits_by_id.insert(id.clone(), wh);
+                    }
+                }
+                for h in &mut hits {
+                    if let Some(wh) = wide_hits_by_id.get(&h.id) {
+                        h.z_score = wh.z_score;
+                    }
+                }
+            }
         }
         // SatGate measures query evidence separately from model-driven ranking.
         let (_, signal) = match catalog.search_packs_with_void(q, Some(&v), None, None, 1) {
@@ -1417,9 +1624,31 @@ impl Library {
             }
         }
         candidates.truncate(DISPLAY_TOP_K);
+        let telemetry = candidates.first().map(|(hit, cov, sig)| {
+            let wh = wide_hits_by_id.get(&hit.id);
+            let bank = wh
+                .map(|w| w.bank_id.clone())
+                .unwrap_or_else(|| hit.id.pack_id.clone());
+            LiveReadTelemetry {
+                bank,
+                basin_id: wh.and_then(|w| w.basin_id.clone()),
+                wpk_norm: raw_wpk_norm,
+                csls_score: wh
+                    .map(|w| w.csls_score as f32)
+                    .unwrap_or(hit.dense_score),
+                z_score: wh
+                    .map(|w| w.z_score as f32)
+                    .unwrap_or(hit.z_score as f32),
+                ema_cos: wh.map(|w| w.raw_cos as f32).unwrap_or(hit.dense_score),
+                gaze_score: *cov,
+                energy_dustbin: sig.void_score,
+                query_wpk256: q_wpk256,
+            }
+        });
         Ok((
             candidates.into_iter().map(|(hit, _, _)| hit).collect(),
             best_sig,
+            telemetry,
         ))
     }
     pub fn refresh_stale_pointer(
@@ -1615,8 +1844,19 @@ impl Library {
         let mut seen_stale = BTreeSet::new();
         let budget = self.max_refresh_budget();
         for _ in 0..budget {
-            match Self::rank_in_with_mode(&self.catalog, kv, q, self.hybrid_lexical) {
-                Ok((hits, sig)) => return Ok((hits, sig, refreshed)),
+            match Self::rank_in_with_mode(
+                &self.catalog,
+                kv,
+                q,
+                self.hybrid_lexical,
+                self.bank_runtime.as_ref(),
+                self.rosetta_passport.as_deref(),
+                self.jepa_v5.as_deref(),
+            ) {
+                Ok((hits, sig, telem)) => {
+                    self.last_read_telemetry = telem;
+                    return Ok((hits, sig, refreshed));
+                }
                 Err(err) => {
                     if let Some(stale) = err.downcast_ref::<StaleHitError>() {
                         if !seen_stale.insert(stale.id.clone()) {
@@ -1633,7 +1873,16 @@ impl Library {
                 }
             }
         }
-        let (hits, sig) = Self::rank_in_with_mode(&self.catalog, kv, q, self.hybrid_lexical)?;
+        let (hits, sig, telem) = Self::rank_in_with_mode(
+            &self.catalog,
+            kv,
+            q,
+            self.hybrid_lexical,
+            self.bank_runtime.as_ref(),
+            self.rosetta_passport.as_deref(),
+            self.jepa_v5.as_deref(),
+        )?;
+        self.last_read_telemetry = telem;
         Ok((hits, sig, refreshed))
     }
     pub fn read_verified_tab_bytes(&self, id: &PackPointerId) -> Result<Vec<u8>> {
@@ -1963,9 +2212,18 @@ impl Library {
                 let budget = self.max_refresh_budget();
                 for _ in 0..budget {
                     let filtered = self.build_filtered_catalog(&permitted_ids)?;
-                    match Self::rank_in_with_mode(&filtered, kv, q, self.hybrid_lexical) {
-                        Ok(v) => {
-                            result = Some(v);
+                    match Self::rank_in_with_mode(
+                        &filtered,
+                        kv,
+                        q,
+                        self.hybrid_lexical,
+                        self.bank_runtime.as_ref(),
+                        self.rosetta_passport.as_deref(),
+                        self.jepa_v5.as_deref(),
+                    ) {
+                        Ok((h, s, telem)) => {
+                            self.last_read_telemetry = telem;
+                            result = Some((h, s));
                             break;
                         }
                         Err(err) => {
@@ -2002,7 +2260,17 @@ impl Library {
                     Some(v) => v,
                     None => {
                         let filtered = self.build_filtered_catalog(&permitted_ids)?;
-                        Self::rank_in_with_mode(&filtered, kv, q, self.hybrid_lexical)?
+                        let (h, s, telem) = Self::rank_in_with_mode(
+                            &filtered,
+                            kv,
+                            q,
+                            self.hybrid_lexical,
+                            self.bank_runtime.as_ref(),
+                            self.rosetta_passport.as_deref(),
+                            self.jepa_v5.as_deref(),
+                        )?;
+                        self.last_read_telemetry = telem;
+                        (h, s)
                     }
                 }
             };

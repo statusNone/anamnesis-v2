@@ -394,3 +394,204 @@ fn repl_find_auto_refreshes_edit_and_fails_closed_on_symlink_or_delete() -> Resu
     assert!(child.wait()?.success());
     Ok(())
 }
+
+#[test]
+fn setup_preserves_v114_config_keys() -> Result<()> {
+    let s = Sandbox::new()?;
+    let tel = s.0.join("logs/state_reads.jsonl");
+    let cfg = format!(
+        "model_dirs = []\n\
+         wsig_layer_pinned = true\n\
+         [bank]\n\
+         strict = true\n\
+         [telemetry]\n\
+         log_states = true\n\
+         path = \"{}\"\n",
+        tel.display()
+    );
+    s.config(&cfg)?;
+    let out = input(&s, &["setup", "--config", "test.toml"], "\n\n\n\nY\n")?;
+    assert!(out.status.success(), "{}", output(&out));
+    let saved = fs::read_to_string(s.0.join("test.toml"))?;
+    assert!(saved.contains("wsig_layer_pinned = true"), "dropped wsig_layer_pinned:\n{saved}");
+    assert!(saved.contains("strict = true"), "dropped [bank].strict:\n{saved}");
+    assert!(saved.contains("log_states = true"), "dropped [telemetry].log_states:\n{saved}");
+    assert!(saved.contains(&tel.display().to_string()), "dropped [telemetry].path:\n{saved}");
+    Ok(())
+}
+
+#[test]
+fn setup_rosetta_calibrates_reloads_and_tampered_jepa_fails_closed() -> Result<()> {
+    let include_dir = std::path::Path::new("../fovea-kv/include");
+    if !include_dir.is_dir() {
+        return Ok(());
+    }
+    let s = Sandbox::new()?;
+    let so_path = s.0.join("libmock_backend.so");
+    let cc = std::process::Command::new("cc")
+        .args([
+            "-std=c11",
+            "-shared",
+            "-fPIC",
+            "-O2",
+            "-I",
+            include_dir.to_str().ok_or("utf8")?,
+            "-o",
+            so_path.to_str().ok_or("utf8")?,
+            "tests/fixtures/mock_backend.c",
+            "-lm",
+        ])
+        .status()?;
+    assert!(cc.success(), "mock_backend.c failed to compile");
+
+    let model_file = s.0.join("mock_model.gguf");
+    fs::write(&model_file, b"GGUF-mock-model-payload-for-rosetta-calibration-v114")?;
+    let data_home = s.0.join("data");
+    let models_dir = data_home.join("anamnesis/models");
+    let tel_path = s.0.join("state_reads.jsonl");
+    let cfg = format!(
+        "model_dirs = []\n\
+         [telemetry]\n\
+         log_states = true\n\
+         path = \"{}\"\n",
+        tel_path.display()
+    );
+    s.config(&cfg)?;
+
+    // 1. Non-interactive setup --rosetta calibrates <model_fingerprint>.anmx + provisions JEPA v5!
+    let mut cal_cmd = s.command();
+    cal_cmd.env("XDG_DATA_HOME", &data_home).args([
+        "setup",
+        "--config",
+        "test.toml",
+        "--rosetta",
+        "--model",
+        model_file.to_str().ok_or("utf8")?,
+        "--backend-lib",
+        so_path.to_str().ok_or("utf8")?,
+        "--models-dir",
+        models_dir.to_str().ok_or("utf8")?,
+    ]);
+    let cal_out = cal_cmd.output()?;
+    assert!(cal_out.status.success(), "setup --rosetta failed:\n{}", output(&cal_out));
+    let fp = anamnesis_v2::model_fingerprint_hex(&model_file)?;
+    let anmx = models_dir.join(anamnesis_v2::passport_filename(&fp));
+    let jepa = models_dir.join("jepa-v5-wpk256.f4.bin");
+    assert!(anmx.is_file(), "missing Rosetta passport {}", anmx.display());
+    assert!(jepa.is_file(), "missing provisioned JEPA v5 {}", jepa.display());
+    assert_eq!(fs::metadata(&models_dir)?.permissions().mode() & 0o777, 0o700);
+    assert_eq!(fs::metadata(&anmx)?.permissions().mode() & 0o777, 0o600);
+    assert_eq!(fs::metadata(&jepa)?.permissions().mode() & 0o777, 0o600);
+
+    // 2. Engine reloads both + writes real non-placeholder numeric telemetry on /find!
+    let docs = s.0.join("docs");
+    fs::create_dir_all(&docs)?;
+    fs::write(docs.join("a.md"), "Distributed consensus raft quorum leader election snapshot.\n")?;
+    fs::write(docs.join("b.md"), "Ceramic kiln temperature ramp schedule pottery glaze.\n")?;
+    let mut cmd_on = s.command();
+    cmd_on.env("XDG_DATA_HOME", &data_home).args([
+        "repl",
+        "--config",
+        "test.toml",
+        "--model",
+        model_file.to_str().ok_or("utf8")?,
+        "--backend-lib",
+        so_path.to_str().ok_or("utf8")?,
+        "--index",
+        docs.to_str().ok_or("utf8")?,
+        "--temp",
+        "0",
+    ]);
+    let mut child = cmd_on
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(b"/status\n/find distributed raft quorum\n/quit\n")?;
+    }
+    let out_on = child.wait_with_output()?;
+    let text_on = output(&out_on);
+    assert!(out_on.status.success(), "{text_on}");
+    assert!(text_on.contains("jepa=on"), "{text_on}");
+    assert!(text_on.contains("rosetta=on"), "{text_on}");
+    assert!(tel_path.is_file(), "state_reads.jsonl was not written");
+    assert_eq!(fs::metadata(&tel_path)?.permissions().mode() & 0o777, 0o600);
+    let tel_text = fs::read_to_string(&tel_path)?;
+    assert!(!tel_text.trim().is_empty());
+    assert!(!tel_text.contains("\"wpk_norm\":0.000000"), "placeholder zero wpk_norm in:\n{tel_text}");
+    assert!(!tel_text.contains("raft quorum"), "raw query prose leaked into telemetry:\n{tel_text}");
+
+    // 3. --no-jepa --no-rosetta cleanly disables both and changes live /find dense scores.
+    let mut cmd_off = s.command();
+    cmd_off.env("XDG_DATA_HOME", &data_home).args([
+        "repl",
+        "--config",
+        "test.toml",
+        "--model",
+        model_file.to_str().ok_or("utf8")?,
+        "--backend-lib",
+        so_path.to_str().ok_or("utf8")?,
+        "--index",
+        docs.to_str().ok_or("utf8")?,
+        "--temp",
+        "0",
+        "--no-jepa",
+        "--no-rosetta",
+    ]);
+    let mut child_off = cmd_off
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child_off.stdin.take() {
+        stdin.write_all(b"/status\n/find distributed raft quorum\n/quit\n")?;
+    }
+    let out_off = child_off.wait_with_output()?;
+    let text_off = output(&out_off);
+    assert!(out_off.status.success(), "{text_off}");
+    assert!(text_off.contains("jepa=off"), "{text_off}");
+    assert!(text_off.contains("rosetta=off"), "{text_off}");
+    // Extract displayed /find lines to confirm JEPA v5 + Rosetta actually changed live scores!
+    let find_scores = |t: &str| -> Vec<String> {
+        t.lines()
+            .filter(|l| l.contains("pack1:"))
+            .map(|l| l.trim().to_owned())
+            .collect()
+    };
+    let s_on = find_scores(&text_on);
+    let s_off = find_scores(&text_off);
+    assert!(!s_on.is_empty() && !s_off.is_empty(), "missing /find rows:\non={text_on}\noff={text_off}");
+    assert_ne!(
+        s_on, s_off,
+        "expected JEPA v5 + Rosetta to transform live retrieval scores vs --no-jepa --no-rosetta"
+    );
+
+    // 4. 1-bit tampered jepa-v5-wpk256.f4.bin MUST fail closed!
+    let mut raw = fs::read(&jepa)?;
+    raw[100] ^= 0x01;
+    fs::write(&jepa, &raw)?;
+    let mut cmd_bad = s.command();
+    cmd_bad.env("XDG_DATA_HOME", &data_home).args([
+        "repl",
+        "--config",
+        "test.toml",
+        "--model",
+        model_file.to_str().ok_or("utf8")?,
+        "--backend-lib",
+        so_path.to_str().ok_or("utf8")?,
+        "--temp",
+        "0",
+    ]);
+    let mut child_bad = cmd_bad
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child_bad.stdin.take() {
+        stdin.write_all(b"/quit\n")?;
+    }
+    let out_bad = child_bad.wait_with_output()?;
+    assert!(!out_bad.status.success(), "tampered JEPA v5 MUST fail closed!\n{}", output(&out_bad));
+    Ok(())
+}

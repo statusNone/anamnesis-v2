@@ -201,8 +201,8 @@ pub struct Engine {
     // `FoveaKv::drop` and `CompassSession::drop` always run before `LoadedBackendLib::drop` (`dlclose`).
     pub compass: Option<super::compass::CompassSession>,
     _backend_lib: Option<backend_lib::LoadedBackendLib>,
-    pub jepa_v5: Option<anamnesis_v2::JepaV5Projector>,
-    pub rosetta_passport: Option<anamnesis_v2::ProcrustesMap>,
+    pub jepa_v5: Option<std::sync::Arc<anamnesis_v2::JepaV5Projector>>,
+    pub rosetta_passport: Option<std::sync::Arc<anamnesis_v2::ProcrustesMap>>,
     pub telemetry: Option<anamnesis_v2::StateTelemetryLog>,
     pub lib: Library,
     pub opts: Options,
@@ -300,32 +300,116 @@ impl Engine {
             .or(self.opts.backend_lib.as_deref())
     }
 
-    fn record_state_telemetry(&self, mount: &Mounts) {
+    pub fn refresh_compass_landmarks(&mut self) {
+        let Some(rt) = self.lib.bank_runtime.as_ref() else {
+            return;
+        };
+        if rt.active_centroids.is_empty() {
+            return;
+        }
+        let max_lm = rt.active_centroids.len().clamp(16, 65536) as i32;
+        if self.compass.as_ref().is_none_or(|c| c.max_landmarks < max_lm) {
+            let proj_dim = anamnesis_v2::BANK_V2_WPK_DIM as i32;
+            let mut next = match self._backend_lib.as_ref() {
+                Some(bl) => {
+                    super::compass::CompassSession::try_create(bl.raw_handle(), proj_dim, proj_dim, max_lm)
+                }
+                None => super::compass::CompassSession::try_create_native(proj_dim, proj_dim, max_lm),
+            };
+            if let Some(comp) = next.as_mut() {
+                let _ = comp.load_identity_wpk_f16();
+            }
+            self.compass = next;
+        }
+        let Some(comp) = self.compass.as_mut() else {
+            return;
+        };
+        if !comp.wpk_loaded {
+            let _ = comp.load_identity_wpk_f16();
+        }
+        let mut flat_f16 =
+            Vec::with_capacity(rt.active_centroids.len() * anamnesis_v2::BANK_V2_WPK_DIM);
+        let mut ids = Vec::with_capacity(rt.active_centroids.len());
+        for (i, c) in rt.active_centroids.iter().enumerate() {
+            flat_f16.extend(c.iter().map(|&v| anamnesis_v2::f32_to_f16(v)));
+            ids.push(i as u32);
+        }
+        let _ = comp.upload_topic_basins(&flat_f16, &ids, &rt.hub_bias, 1.0);
+    }
+
+    pub(super) fn record_state_telemetry(&mut self, mount: &Mounts) {
+        let telem_snapshot = self.lib.last_read_telemetry.clone();
+        // Run live Compass v2.4 eval_host when attached and loaded so EMA/topic readouts are real.
+        let compass_hit = match (self.compass.as_mut(), telem_snapshot.as_ref()) {
+            (Some(comp), Some(t)) if comp.wpk_loaded && comp.uploaded_slots > 0 => {
+                comp.eval_host(&t.query_wpk256, 0)
+            }
+            _ => None,
+        };
         let Some(log) = self.telemetry.as_ref() else {
             return;
         };
         let mounted = !mount.skipped && !mount.pages.is_empty();
-        let bank_label = mount
-            .pages
-            .first()
-            .and_then(|p| p.split(':').next())
-            .unwrap_or("none")
-            .to_owned();
-        let basin_id = self
-            .lib
-            .bank_runtime
-            .as_ref()
-            .and_then(|r| r.basins.first().map(|b| b.basin_id.clone()));
+        let (bank_label, basin_id, wpk_norm, csls_score, z_score, mut ema_cos, gaze_score, energy_dustbin) =
+            if let Some(t) = telem_snapshot {
+                let bank = if t.bank.is_empty() {
+                    mount
+                        .pages
+                        .first()
+                        .and_then(|p| p.split(':').next())
+                        .unwrap_or("none")
+                        .to_owned()
+                } else {
+                    t.bank
+                };
+                (
+                    bank,
+                    t.basin_id,
+                    t.wpk_norm,
+                    t.csls_score,
+                    t.z_score,
+                    t.ema_cos,
+                    t.gaze_score,
+                    t.energy_dustbin,
+                )
+            } else {
+                let bank = mount
+                    .pages
+                    .first()
+                    .and_then(|p| p.split(':').next())
+                    .unwrap_or("none")
+                    .to_owned();
+                (bank, None, 0.0, 0.0, -mount.void, 0.0, 0.0, mount.void)
+            };
+        let mut resolved_basin = basin_id;
+        if let Some(hit) = compass_hit {
+            if hit.topic_score.is_finite() && hit.topic_score > -1e8 {
+                ema_cos = hit.topic_score;
+            }
+            if resolved_basin.is_none() && hit.topic_id != u32::MAX {
+                resolved_basin = self
+                    .lib
+                    .bank_runtime
+                    .as_ref()
+                    .and_then(|r| {
+                        r.basins
+                            .iter()
+                            .filter(|b| b.status == anamnesis_v2::BasinStatus::Active)
+                            .nth(hit.topic_id as usize)
+                            .map(|b| b.basin_id.clone())
+                    });
+            }
+        }
         let rec = anamnesis_v2::StateReadRecord {
             ts_ms: anamnesis_v2::StateReadRecord::now_ms(),
             bank: bank_label,
-            basin_id,
-            wpk_norm: if mounted { 1.0 } else { 0.0 },
-            csls_score: 0.0,
-            z_score: -mount.void,
-            ema_cos: 0.0,
-            gaze_score: 0.0,
-            energy_dustbin: mount.void,
+            basin_id: resolved_basin,
+            wpk_norm,
+            csls_score,
+            z_score,
+            ema_cos,
+            gaze_score,
+            energy_dustbin,
             mounted,
             outcome: if mount.skipped {
                 "skipped".into()
@@ -405,16 +489,14 @@ impl Engine {
                 n_layer_hint,
             )?
         };
-        if let Some(layer) = opts.wsig_layer {
-            cfg.wsig_layer = i32::try_from(layer).map_err(|_| "wsig_layer out of range")?;
-        } else if !using_backend_lib && !explicit_profile {
-            // Prefer lower-spine semantic depth (~33%) when no explicit profile or layer override is set.
-            if let Some(n_layer) = n_layer_hint {
-                if n_layer >= 3 {
-                    cfg.wsig_layer = lower_spine_wsig_layer(n_layer);
-                }
-            }
-        }
+        cfg.wsig_layer = profile::resolve_wsig_layer(
+            cfg.wsig_layer,
+            opts.wsig_layer,
+            opts.wsig_layer_pinned,
+            using_backend_lib,
+            explicit_profile,
+            n_layer_hint,
+        )?;
         let mut slot = if let Some(lib_path) = opts.backend_lib.as_deref() {
             let sym = opts
                 .backend_symbol
@@ -508,51 +590,49 @@ impl Engine {
             })
             .transpose()?;
         let (kv, _backend_lib) = slot.into_parts();
-        // Optional auto-load of JEPA v5 (`JPV50001`) + cached `ANMX0001` Rosetta passport
-        // (clean fail-open fallback to raw SubAnchor + CSLS if absent or disabled).
+        // Auto-load sealed JEPA v5 (`JPV50001`, fail-closed on SHA-256 tamper) + cached
+        // `ANMX0001` Rosetta passport matched by canonical GGUF fingerprint.
         let models_cache = anamnesis_v2::default_models_dir().ok();
         let jepa_v5 = if opts.no_jepa {
             None
         } else {
-            models_cache.as_deref().and_then(|dir| {
-                anamnesis_v2::discover_jepa_v5(dir, false)
-                    .ok()
-                    .flatten()
-                    .map(|(_, m)| m)
-            })
+            let (_path, model) =
+                anamnesis_v2::discover_jepa_v5_or_bundled(models_cache.as_deref(), true)?;
+            Some(std::sync::Arc::new(model))
         };
         let rosetta_passport = if opts.no_rosetta {
             None
         } else {
             models_cache.as_deref().and_then(|dir| {
-                let hash = std::fs::File::open(&opts.model)
-                    .ok()
-                    .and_then(|f| {
-                        let len = f.metadata().ok()?.len();
-                        let h = anamnesis_v2::sha256_bytes(&len.to_le_bytes());
-                        Some(anamnesis_v2::hex_encode(&h[..8]))
-                    })?;
+                let hash = anamnesis_v2::model_fingerprint_hex(Path::new(&opts.model)).ok()?;
                 anamnesis_v2::discover_passport(dir, &hash)
                     .ok()
                     .flatten()
-                    .map(|(_, m)| m)
+                    .map(|(_, m)| std::sync::Arc::new(m))
             })
         };
-        // Optional Fovea Compass v2.4 dynamic hook + TOPIC basin centroid & 4 KiB hub_bias upload.
-        let mut compass = _backend_lib.as_ref().and_then(|bl| {
-            let max_lm = lib
-                .bank_runtime
-                .as_ref()
-                .map(|r| r.active_centroids.len().max(16))
-                .unwrap_or(64)
-                .min(65536) as i32;
-            super::compass::CompassSession::try_create(
-                bl.raw_handle(),
-                anamnesis_v2::BANK_V2_WPK_DIM as i32,
-                anamnesis_v2::BANK_V2_WPK_DIM as i32,
-                max_lm,
-            )
-        });
+        lib.jepa_v5 = jepa_v5.clone();
+        lib.rosetta_passport = rosetta_passport.clone();
+        // Attach Fovea Compass v2.4 on both `--backend-lib` plugins and native `libfovea_kv.so`,
+        // immediately loading identity 256x256 FP16 W_PK so real `libfovea_kv.so` accepts `eval_host`.
+        let max_lm = lib
+            .bank_runtime
+            .as_ref()
+            .map(|r| r.active_centroids.len().clamp(16, 65536))
+            .unwrap_or(64) as i32;
+        let proj_dim = anamnesis_v2::BANK_V2_WPK_DIM as i32;
+        let mut compass = match _backend_lib.as_ref() {
+            Some(bl) => {
+                super::compass::CompassSession::try_create(bl.raw_handle(), proj_dim, proj_dim, max_lm)
+            }
+            None => super::compass::CompassSession::try_create_native(proj_dim, proj_dim, max_lm),
+        };
+        if let Some(comp) = compass.as_mut() {
+            if let Err(rc) = comp.load_identity_wpk_f16() {
+                eprintln!("[compass] load_wpk_f16 failed (rc={rc}); disabling Compass");
+                compass = None;
+            }
+        }
         if let (Some(comp), Some(rt)) = (compass.as_mut(), lib.bank_runtime.as_ref()) {
             if !rt.active_centroids.is_empty() {
                 let mut flat_f16 = Vec::with_capacity(
@@ -2150,9 +2230,6 @@ fn assistant_prefix_from_template(template: &str) -> &'static str {
     }
     PLAIN
 }
-fn lower_spine_wsig_layer(n_layer: u32) -> i32 {
-    (n_layer / 3) as i32
-}
 
 fn sink(system: &str, python: bool) -> String {
     format!(
@@ -2531,5 +2608,31 @@ mod tests {
         assert!(!should_record_direct_paging_tab(true, true));
         assert!(!should_record_direct_paging_tab(false, false));
         assert!(!should_record_direct_paging_tab(false, true));
+    }
+
+    #[test]
+    fn adjust_tab_span_handles_utf8_eof_growth_monotonically() {
+        use super::adjust_tab_span_for_len;
+        use anamnesis_v2::TabCursor;
+
+        let base = "alpha line\nbeta line with café and 日本語\n";
+        let appended = "alpha line\nbeta line with café and 日本語\ngamma appended row — 🚀✨\ndelta final line\n";
+        let cursor = TabCursor {
+            session_id: "utf8-log".into(),
+            byte_start: 11,
+            byte_end: base.len(),
+            doc_len: base.len(),
+            window_bytes: 40,
+            line_span: None,
+            date: None,
+            label: Some("utf8.log".into()),
+            last_z_score: None,
+        };
+        let (s, e, win, span) = adjust_tab_span_for_len(&cursor, appended.as_bytes(), true);
+        assert!(s >= cursor.byte_start, "start retreated: {s} < {}", cursor.byte_start);
+        assert!(e > cursor.byte_end, "end did not advance after EOF append: {e} <= {}", cursor.byte_end);
+        assert!(appended.is_char_boundary(s) && appended.is_char_boundary(e), "split UTF-8 codepoint!");
+        assert!(win >= e.saturating_sub(s));
+        assert!(span.is_some());
     }
 }

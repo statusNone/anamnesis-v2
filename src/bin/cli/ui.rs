@@ -107,6 +107,16 @@ pub fn display(cmd: &str, v: &J, color: bool) {
                         })
                         .unwrap_or_else(|| "off".into()),
                 ),
+                (
+                    "routing",
+                    format!(
+                        "jepa={} · rosetta={} · compass={} · telemetry={}",
+                        f("jepa_v5_loaded"),
+                        f("rosetta_loaded"),
+                        f("compass_attached"),
+                        f("telemetry_enabled"),
+                    ),
+                ),
                 ("tap", format!("{} · {}", f("tap_enabled"), f("tap_socket"))),
                 ("system", f("system_prompt")),
             ]);

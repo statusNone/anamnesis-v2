@@ -229,13 +229,26 @@ pub fn walk(
             }
         ));
     }
-    if c.bank_file.is_some() || c.bank_default.is_some() {
+    if c.wsig_layer_pinned {
+        extra.push_str("\n# Pin explicit wsig_layer depth across v1.14 migrations\nwsig_layer_pinned = true\n");
+    }
+    if c.bank_file.is_some() || c.bank_default.is_some() || c.bank_strict {
         extra.push_str("\n# Pure routing atlas (anamnesis.bank)\n[bank]\n");
         if let Some(file) = c.bank_file.as_deref() {
             extra.push_str(&format!("file = {}\n", quoted(path_str(file)?)?));
         }
         if let Some(default) = c.bank_default.as_deref() {
             extra.push_str(&format!("default = {}\n", quoted(default)?));
+        }
+        if c.bank_strict {
+            extra.push_str("strict = true\n");
+        }
+    }
+    if c.log_states || c.telemetry_path.is_some() {
+        extra.push_str("\n# Zero-prose numeric state read telemetry (0600 JSONL)\n[telemetry]\n");
+        extra.push_str(&format!("log_states = {}\n", c.log_states));
+        if let Some(p) = c.telemetry_path.as_deref() {
+            extra.push_str(&format!("path = {}\n", quoted(path_str(p)?)?));
         }
     }
     for (name, gate) in &c.gates {
@@ -309,6 +322,81 @@ fn format_retrieval_section(extra: &mut String, hybrid_lexical: bool) {
             "\n# Candidate retrieval mode (default: pure model-driven)\n[retrieval]\nhybrid_lexical = true\n",
         );
     }
+}
+
+/// Non-interactive Rosetta calibration (`setup --rosetta`):
+/// extracts the active backend's lower-spine `W_PK` representation over the embedded
+/// 64 clean public anchor sentences, solves closed-form Orthogonal Procrustes against
+/// `assets/hub_anchors_f16.bin`, provisions the sealed `1.006 MiB` `JEPA v5` checkpoint,
+/// and saves `<model_fingerprint>.anmx` (`0700` dir, `0600` file).
+pub fn calibrate_rosetta(
+    model_path: &Path,
+    backend_lib: Option<&str>,
+    backend_symbol: Option<&str>,
+    models_dir: &Path,
+    threads: i32,
+) -> Result<(PathBuf, usize, f64)> {
+    use anamnesis_v2::{
+        load_hub_anchors_f16, load_public_anchors, model_fingerprint_hex,
+        provision_bundled_jepa_v5, save_passport_f16, solve_procrustes, to_wpk256_unit,
+        HUB_ANCHORS_DIM,
+    };
+    let anchors = load_public_anchors();
+    let hub_targets = load_hub_anchors_f16()?;
+    if anchors.is_empty() || anchors.len() != hub_targets.len() {
+        return Err(format!(
+            "public anchor mismatch: {} sentences vs {} hub vectors",
+            anchors.len(),
+            hub_targets.len()
+        )
+        .into());
+    }
+    let model_hash = model_fingerprint_hex(model_path)?;
+    let mut cfg = fovea_kv::Config::new(path_str(model_path)?);
+    cfg.ngl = 0;
+    cfg.n_ctx = 512;
+    cfg.band2_ring_cap = 512;
+    cfg.band0_sink_cap = 512;
+    cfg.threads = threads.max(1);
+    let (mut kv, _lib_guard) = if let Some(lib_path) = backend_lib {
+        let sym = backend_symbol.unwrap_or(super::backend_lib::DEFAULT_BACKEND_SYMBOL);
+        let loaded = super::backend_lib::open_backend(lib_path, sym, &cfg)?;
+        let (kv, lib, _) = loaded.into_parts();
+        (kv, Some(lib))
+    } else {
+        (fovea_kv::FoveaKv::open(&cfg)?, None)
+    };
+    let wsig_layer = kv.model_info()?.resolved_wsig_layer;
+    let source_spine = format!("model:{model_hash}:L{wsig_layer}");
+    let mut src_vecs = Vec::with_capacity(anchors.len());
+    for sentence in &anchors {
+        let wsig = super::catalog::extract_anchor_wsig(&mut kv, sentence)?;
+        src_vecs.push(to_wpk256_unit(&wsig).to_vec());
+    }
+    drop(kv);
+    drop(_lib_guard);
+
+    let passport = solve_procrustes(
+        &src_vecs,
+        &hub_targets,
+        HUB_ANCHORS_DIM,
+        source_spine,
+        "hub:qwen3_4b_l12".into(),
+    )?;
+    let mut mean_cos = 0.0f64;
+    for (s, t) in src_vecs.iter().zip(&hub_targets) {
+        let mapped = passport.map_forward(s)?;
+        let dot: f64 = mapped
+            .iter()
+            .zip(t)
+            .map(|(&a, &b)| f64::from(a) * f64::from(b))
+            .sum();
+        mean_cos += dot;
+    }
+    mean_cos /= src_vecs.len() as f64;
+    let _jepa_path = provision_bundled_jepa_v5(models_dir)?;
+    let out_path = save_passport_f16(&passport, models_dir, &model_hash)?;
+    Ok((out_path, anchors.len(), mean_cos))
 }
 
 #[cfg(test)]

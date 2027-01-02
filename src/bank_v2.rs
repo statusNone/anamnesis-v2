@@ -214,6 +214,30 @@ pub fn decode_u16_f16_bytes(bytes: &[u8]) -> Vec<u16> {
         .collect()
 }
 
+/// Strictly decodes raw little-endian FP16 bytes validating exact byte length and finiteness.
+pub fn decode_u16_f16_bytes_strict(
+    bytes: &[u8],
+    expected_bytes: usize,
+    label: &str,
+) -> crate::error::Result<Vec<u16>> {
+    if bytes.len() != expected_bytes || !expected_bytes.is_multiple_of(2) {
+        return Err(crate::error::Error::CorruptFormat(format!(
+            "invalid {label} FP16 blob length: got {}, expected {expected_bytes}",
+            bytes.len()
+        )));
+    }
+    let out = decode_u16_f16_bytes(bytes);
+    for &bits in &out {
+        let f = f16_to_f32(bits);
+        if !f.is_finite() {
+            return Err(crate::error::Error::CorruptFormat(format!(
+                "non-finite FP16 scalar 0x{bits:04x} in {label}"
+            )));
+        }
+    }
+    Ok(out)
+}
+
 /// Decodes a `256-D` FP16 vector into `[f32; 256]`.
 pub fn decode_wpk256_f16(bits: &[u16]) -> [f32; BANK_V2_WPK_DIM] {
     let mut out = [0.0f32; BANK_V2_WPK_DIM];
@@ -256,15 +280,28 @@ pub fn normalize256(acc: &[f64; BANK_V2_WPK_DIM]) -> [f32; BANK_V2_WPK_DIM] {
 }
 
 /// Computes within-basin distortion vector `Δw = unit(v - c_b)`.
+/// Returns the zero vector when `||v - centroid|| <= 1e-12` (never a spurious `e_0`).
 pub fn compute_delta_w(
     v: &[f32; BANK_V2_WPK_DIM],
     centroid: &[f32; BANK_V2_WPK_DIM],
 ) -> [f32; BANK_V2_WPK_DIM] {
     let mut diff = [0.0f64; BANK_V2_WPK_DIM];
+    let mut nsq = 0.0f64;
     for i in 0..BANK_V2_WPK_DIM {
-        diff[i] = f64::from(v[i]) - f64::from(centroid[i]);
+        let d = f64::from(v[i]) - f64::from(centroid[i]);
+        diff[i] = d;
+        nsq += d * d;
     }
-    normalize256(&diff)
+    let n = nsq.sqrt();
+    if !n.is_finite() || n <= 1e-12 {
+        return [0.0f32; BANK_V2_WPK_DIM];
+    }
+    let inv = 1.0 / n;
+    let mut out = [0.0f32; BANK_V2_WPK_DIM];
+    for i in 0..BANK_V2_WPK_DIM {
+        out[i] = (diff[i] * inv) as f32;
+    }
+    out
 }
 
 /// Computes empirical quantile `q ∈ [0, 1]` from a mutable slice of finite `f64` values.
@@ -604,6 +641,11 @@ pub fn build_verified_bridges(
                 continue;
             }
             let cos = dot256(&centroids[i], &centroids[j]);
+            // Positive geometric compatibility guard: anti-correlated or orthogonal banks
+            // must NEVER form verified lateral bridges even if KeyA2 overlap passes.
+            if !cos.is_finite() || cos <= 0.0 {
+                continue;
+            }
             let csls = 2.0 * cos - r_k[i] - r_k[j];
             let k_a = basin_keys.get(&src.basin_id);
             let k_b = basin_keys.get(&dst.basin_id);
@@ -818,8 +860,13 @@ pub fn score_wide_net_additive(
                 .fold(-1.0f64, f64::max)
         };
         // Per-basin normalization prevents huge noisy banks from distorting crisp small-bank z-scores.
+        // Convex weights sum to 1.0 on the same cosine scale as `basin_mu_cos`, and hubness
+        // centering penalizes strictly *excess* neighborhood density above the basin baseline
+        // so exact matches (`raw_cos = 1.0, sub_maxsim = 1.0`) in tight anisotropic cones stay `z > 0`.
         let sigma = c.basin_sigma_cos.max(BANK_V2_MIN_SIGMA);
-        let combined = 0.55 * raw_cos + 0.25 * sub_maxsim + 0.10 * (csls_score * 0.5) + delta_w_boost;
+        let base_sim = 0.65 * raw_cos + 0.35 * sub_maxsim;
+        let hub_excess = (c.hub_bias - c.basin_mu_cos).max(0.0);
+        let combined = base_sim - 0.20 * hub_excess + delta_w_boost;
         let z_score = (combined - c.basin_mu_cos) / sigma;
         if z_score > min_z {
             hits.push(WideNetHit {

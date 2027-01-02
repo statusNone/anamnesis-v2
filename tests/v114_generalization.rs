@@ -360,16 +360,26 @@ fn jepa_v5_roundtrip_and_sealed_parity_if_present() {
     // Reject tampered SHA-256.
     assert!(JepaV5Projector::from_bytes(&bytes_f32, Some("0000")).is_err());
 
-    // 2. If sealed read-only lab model exists on disk, verify SHA-256 + forward pass!
-    let sealed_f4 = Path::new("/home/statusnone/Projects/bare-metal-llm-lab/jepa-v5-wpk256/models/winner.f4.bin");
-    let sealed_f2 = Path::new("/home/statusnone/Projects/bare-metal-llm-lab/jepa-v5-wpk256/models/winner.f2.bin");
-    if sealed_f4.is_file() && sealed_f2.is_file() {
-        let m4 = JepaV5Projector::load_sealed(sealed_f4).unwrap();
-        let m2 = JepaV5Projector::load_sealed(sealed_f2).unwrap();
-        let o4 = m4.forward(&x).unwrap();
-        let o2 = m2.forward(&x).unwrap();
-        let c: f64 = o4.iter().zip(&o2).map(|(&a, &b)| f64::from(a) * f64::from(b)).sum();
-        assert!(c > 0.99999, "sealed JEPA v5 F4/F2 cosine={c}");
+    // 2. Verify bundled repo asset SHA-256 + sealed parity!
+    let bundled = Path::new("assets/jepa-v5-wpk256.f4.bin");
+    assert!(bundled.is_file(), "bundled assets/jepa-v5-wpk256.f4.bin missing");
+    let m_bundled = JepaV5Projector::load_sealed(bundled).unwrap();
+    let o_bundled = m_bundled.forward(&x).unwrap();
+    let norm_b: f64 = o_bundled.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>().sqrt();
+    assert!((norm_b - 1.0).abs() < 1e-5);
+
+    // Optional override directory for testing external FP32/FP16 checkpoints.
+    if let Ok(ext_dir) = std::env::var("ANAMNESIS_TEST_JEPA_V5_DIR") {
+        let p4 = Path::new(&ext_dir).join("winner.f4.bin");
+        let p2 = Path::new(&ext_dir).join("winner.f2.bin");
+        if p4.is_file() && p2.is_file() {
+            let m4 = JepaV5Projector::load_sealed(&p4).unwrap();
+            let m2 = JepaV5Projector::load_sealed(&p2).unwrap();
+            let o4 = m4.forward(&x).unwrap();
+            let o2 = m2.forward(&x).unwrap();
+            let c: f64 = o4.iter().zip(&o2).map(|(&a, &b)| f64::from(a) * f64::from(b)).sum();
+            assert!(c > 0.99999, "sealed JEPA v5 F4/F2 cosine={c}");
+        }
     }
 }
 
@@ -493,33 +503,172 @@ fn structural_id_coverage_eliminates_verb_false_skips_and_catches_fake_ids() {
 
 #[test]
 fn synthetic_12_and_100_file_generalization_and_r3_l1_pan_down() {
-    // Near-ID collision + role-swap + 12-file and 100-file decoy shelves.
-    for n in [12usize, 100usize] {
-        let mut texts = Vec::with_capacity(n);
-        for i in 0..n {
-            texts.push(format!(
-                "Shipment manifest ORO-{:04}: sender Harbor_{i} dispatched crate to receiver Depot_{}.",
-                9000 + i,
-                (i + 1) % n
-            ));
-        }
-        // Query for exact near-ID ORO-9007.
-        let hit_cov = Bm25Index::standalone_identifier_coverage(
-            "Where did ORO-9007 go from Harbor_7?",
-            &texts[7],
-        );
-        let decoy_cov = Bm25Index::standalone_identifier_coverage(
-            "Where did ORO-9007 go from Harbor_7?",
-            &texts[8],
-        );
-        assert_eq!(hit_cov, 1.0);
-        assert!(decoy_cov < 0.5, "near-ID decoy must fail coverage on {n}-file shelf");
+    use anamnesis_v2::{
+        f16_to_f32, text_to_jepa512_sketch, BankRuntimeIndex, PackCatalog, PackSearchOptions,
+        RetrievalMode,
+    };
 
-        // Role-swap check: swapping sender/receiver keeps both names present but distinguishes exact ID.
-        let swap_hit = Bm25Index::standalone_identifier_coverage("What is ORO-9007?", &texts[7]);
-        let swap_miss = Bm25Index::standalone_identifier_coverage("What is ORO-9008?", &texts[7]);
-        assert_eq!(swap_hit, 1.0);
-        assert_eq!(swap_miss, 0.0);
+    // Genuine end-to-end multi-document indexing & retrieval across 12-file and 100-file shelves!
+    for n in [12usize, 100usize] {
+        let dir = temp_dir(&format!("shelf-{n}"));
+        let shelf = dir.join("manifests");
+        let tables = dir.join("tables");
+        fs::create_dir_all(&shelf).unwrap();
+        fs::create_dir_all(&tables).unwrap();
+
+        for i in 0..n {
+            let extra = if i == 7 {
+                " The primary contingency backup key is stored inside locker twelve beside the copper relay."
+            } else if i == 8 {
+                " Decoy shipment note with similar harbor routing words but no contingency locker."
+            } else if i == 3 {
+                // Buried fact inside a longer multi-paragraph document.
+                " Standard operational filler clause repeated across warehouses."
+            } else {
+                ""
+            };
+            let body = if i == 3 {
+                format!(
+                    "Shipment manifest ORO-{:04}: sender Harbor_{i} dispatched crate to receiver Depot_{}.{}\n\n\
+                     Secondary buried addendum: coolant manifold valve threshold is 412 kelvin under peak load.",
+                    9000 + i,
+                    (i + 1) % n,
+                    extra.repeat(6)
+                )
+            } else {
+                format!(
+                    "Shipment manifest ORO-{:04}: sender Harbor_{i} dispatched crate to receiver Depot_{}.{extra}\n",
+                    9000 + i,
+                    (i + 1) % n
+                )
+            };
+            fs::write(shelf.join(format!("doc_{i:03}.md")), body).unwrap();
+        }
+        // Numeric/code lookup table sibling bank (low prose KeyA2 mass!).
+        fs::write(
+            tables.join("widths_a.tbl"),
+            "0x0041 1\n0x0042 1\n0x0043 1\n0x0044 1\n0x4E00 2\n0x4E01 2\n",
+        )
+        .unwrap();
+        fs::write(
+            tables.join("widths_b.tbl"),
+            "0x0041 1\n0x0042 1\n0x0045 1\n0x0046 1\n0x4E00 2\n0x4E02 2\n",
+        )
+        .unwrap();
+
+        let bank_path = dir.join("shelf.bank");
+        let bank = Bank::open_or_create(&bank_path).unwrap();
+        bank.add_fs_leaf("manifests", &shelf, &[]).unwrap();
+        bank.add_fs_leaf("tables", &tables, &[]).unwrap();
+        let reports = bank.sync_all().unwrap();
+        assert_eq!(reports.iter().find(|r| r.bank_id == "manifests").unwrap().doc_count, n as u64);
+
+        let (_node, root, index, sidecar) = bank.load_leaf_pack_parts("manifests").unwrap();
+        let rt = bank.load_runtime_index().unwrap();
+        let mut catalog = PackCatalog::default();
+        catalog
+            .mount_preloaded_pack(
+                "manifests".into(),
+                anamnesis_v2::ROOT_WORKSPACE.into(),
+                &root,
+                index,
+                sidecar,
+                vec!["fs".into()],
+                Some("bank:manifests".into()),
+                RetrievalMode::Bm25Hybrid,
+            )
+            .unwrap();
+
+        // 1. Exact near-ID collision: ORO-9007 must rank doc_007 #1 ahead of ORO-9008 decoy!
+        let hits_id = catalog
+            .search_packs_with_options(
+                "Where did ORO-9007 go from Harbor_7?",
+                None,
+                None,
+                None,
+                5,
+                PackSearchOptions::default(),
+            )
+            .unwrap();
+        assert!(!hits_id.is_empty());
+        let top_id_vp = catalog
+            .materialize_viewport(&hits_id[0].id, "ORO-9007", None, Default::default())
+            .unwrap();
+        assert!(
+            top_id_vp.center_text.contains("ORO-9007"),
+            "near-ID miss on {n}-file shelf: got {:?}",
+            top_id_vp.state.rel_path
+        );
+
+        // 2. Paraphrase with lexical decoy: locker backup key retrieves doc_007!
+        let hits_para = catalog
+            .search_packs_with_options(
+                "Where is the emergency reserve key kept near the copper relay?",
+                None,
+                None,
+                None,
+                5,
+                PackSearchOptions::default(),
+            )
+            .unwrap();
+        assert!(!hits_para.is_empty());
+        let top_para_vp = catalog
+            .materialize_viewport(&hits_para[0].id, "backup key", None, Default::default())
+            .unwrap();
+        assert!(
+            top_para_vp.center_text.contains("locker twelve"),
+            "paraphrase miss on {n}-file shelf: got {:?}",
+            top_para_vp.state.rel_path
+        );
+
+        // 3. Buried fact inside long doc_003!
+        let hits_buried = catalog
+            .search_packs_with_options(
+                "coolant manifold valve threshold 412 kelvin",
+                None,
+                None,
+                None,
+                5,
+                PackSearchOptions::default(),
+            )
+            .unwrap();
+        assert!(!hits_buried.is_empty());
+        let buried_vp = catalog
+            .materialize_viewport(&hits_buried[0].id, "412 kelvin", None, Default::default())
+            .unwrap();
+        assert!(buried_vp.center_text.contains("412 kelvin"));
+
+        // 4. Wide-net additive scoring pass over BankRuntimeIndex executes with finite z-scores.
+        let q_vec = to_wpk256_unit(&text_to_jepa512_sketch("ORO-9007 Harbor_7").iter().map(|&b| f16_to_f32(b)).collect::<Vec<_>>());
+        let cands: Vec<WideNetCandidate> = rt
+            .basins
+            .iter()
+            .map(|b| {
+                let c = anamnesis_v2::bank_v2::decode_wpk256_f16(&b.centroid_f16);
+                WideNetCandidate {
+                    pointer_key: b.basin_id.clone(),
+                    bank_id: b.bank_id.clone(),
+                    basin_id: Some(b.basin_id.clone()),
+                    wpk256: c,
+                    sub_anchors: vec![c],
+                    delta_w: None,
+                    basin_centroid: Some(c),
+                    basin_mu_cos: b.mu_cos,
+                    basin_sigma_cos: b.sigma_cos,
+                    hub_bias: 0.0,
+                }
+            })
+            .collect();
+        let wn_hits = score_wide_net_additive(&q_vec, &cands, f64::NEG_INFINITY, 5);
+        assert!(!wn_hits.is_empty() && wn_hits.iter().all(|h| h.z_score.is_finite()));
+        let _ = BankRuntimeIndex::default();
+
+        // Role-swap exact-ID sanity check.
+        let doc7_text = fs::read_to_string(shelf.join("doc_007.md")).unwrap();
+        assert_eq!(Bm25Index::standalone_identifier_coverage("What is ORO-9007?", &doc7_text), 1.0);
+        assert_eq!(Bm25Index::standalone_identifier_coverage("What is ORO-9008?", &doc7_text), 0.0);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     // R3-L1 regression: pan_down NEVER retreats byte_start backwards even when span < window_bytes.
@@ -615,14 +764,16 @@ fn c11_mock_compass_abi_upload_and_host_eval_e2e() {
         let p_ver = dlsym(h, c"fovea_kv_compass_abi_version".as_ptr());
         let p_create = dlsym(h, c"fovea_kv_compass_create".as_ptr());
         let p_destroy = dlsym(h, c"fovea_kv_compass_destroy".as_ptr());
+        let p_load_wpk = dlsym(h, c"fovea_kv_compass_load_wpk_f16".as_ptr());
         let p_lm = dlsym(h, c"fovea_kv_compass_upload_landmarks_f16".as_ptr());
         let p_bias = dlsym(h, c"fovea_kv_compass_upload_hub_bias_f32".as_ptr());
         let p_eval = dlsym(h, c"fovea_kv_compass_eval_host".as_ptr());
-        assert!(!p_ver.is_null() && !p_create.is_null() && !p_destroy.is_null() && !p_lm.is_null() && !p_bias.is_null() && !p_eval.is_null());
+        assert!(!p_ver.is_null() && !p_create.is_null() && !p_destroy.is_null() && !p_load_wpk.is_null() && !p_lm.is_null() && !p_bias.is_null() && !p_eval.is_null());
 
         let ver_fn: extern "C" fn() -> u32 = std::mem::transmute(p_ver);
         let create_fn: extern "C" fn(i32, i32, i32, i32) -> *mut c_void = std::mem::transmute(p_create);
         let destroy_fn: extern "C" fn(*mut c_void) = std::mem::transmute(p_destroy);
+        let load_wpk_fn: extern "C" fn(*mut c_void, *const u16, *const f32) -> i32 = std::mem::transmute(p_load_wpk);
         let lm_fn: extern "C" fn(*mut c_void, i32, *const u16, *const u32, *const u8) -> i32 = std::mem::transmute(p_lm);
         let bias_fn: extern "C" fn(*mut c_void, i32, *const f32, f32) -> i32 = std::mem::transmute(p_bias);
         let eval_fn: extern "C" fn(*mut c_void, *const f32, i32, i32, *mut Hit) -> i32 = std::mem::transmute(p_eval);
@@ -647,6 +798,15 @@ fn c11_mock_compass_abi_upload_and_host_eval_e2e() {
         q[0] = 0.8;
         q[1] = 0.6;
         let mut hit = Hit::default();
+        // B6: eval_host MUST return FOVEA_KV_COMPASS_ERR_STATE (-4) before load_wpk_f16!
+        assert_eq!(eval_fn(ctx, q.as_ptr(), 1, 0, &mut hit), -4);
+
+        let mut eye = vec![0u16; 256 * 256];
+        let one = f32_to_f16(1.0);
+        for i in 0..256 {
+            eye[i * 256 + i] = one;
+        }
+        assert_eq!(load_wpk_fn(ctx, eye.as_ptr(), std::ptr::null()), 0);
         assert_eq!(eval_fn(ctx, q.as_ptr(), 1, 0, &mut hit), 0);
         assert_eq!(hit.seq, 1);
         assert_eq!(hit.n_active, 2);
@@ -657,6 +817,215 @@ fn c11_mock_compass_abi_upload_and_host_eval_e2e() {
         destroy_fn(ctx);
         dlclose(h);
     }
+
+    // B6: Also exercise real sibling CPU libfovea_kv.so Compass ABI when built!
+    let real_so = Path::new("../fovea-kv/build/libfovea_kv.so");
+    if real_so.is_file() {
+        let mut comp = anamnesis_v2::fovea_kv::FoveaCompass::new(256, 256, 16, 8)
+            .expect("real libfovea_kv.so FoveaCompass::new failed");
+        let mut eye = vec![0u16; 256 * 256];
+        let one = f32_to_f16(1.0);
+        for i in 0..256 {
+            eye[i * 256 + i] = one;
+        }
+        comp.load_wpk_f16(&eye, None).expect("real Compass load_wpk_f16 failed");
+        let mut lm = vec![0u16; 2 * 256];
+        lm[0] = one;
+        lm[256 + 1] = one;
+        comp.upload_landmarks_f16(&lm, &[10, 20], &[3, 3]).unwrap();
+        comp.upload_hub_bias_f32(&[0.6, 0.0], 1.0).unwrap();
+        let mut q = vec![0.0f32; 256];
+        q[0] = 0.8;
+        q[1] = 0.6;
+        let hit = comp.eval_host(&q, 1, 0).expect("real Compass eval_host failed");
+        assert_eq!(hit.topic_id, 20);
+        assert!(hit.topic_score.is_finite());
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn b4_b5_b7_m1_m2_m3_audit1_regressions() {
+    use anamnesis_v2::jepa_v5::ensure_private_dir;
+    use anamnesis_v2::{discover_jepa_v5, Bm25Sidecar};
+
+    // B4: add_edge(Include) after Exclude MUST rebuild bridges and NEVER leak excluded bank!
+    let dir = temp_dir("audit1-b4-b7");
+    let pub_a = dir.join("pub_a");
+    let secret = dir.join("secret");
+    let dummy = dir.join("dummy");
+    for d in [&pub_a, &secret, &dummy] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let shared = "Shared distributed consensus raft ledger snapshot checkpoint quorum term.";
+    fs::write(pub_a.join("a1.md"), format!("{shared} Public alpha one.\n")).unwrap();
+    fs::write(pub_a.join("a2.md"), format!("{shared} Public alpha two.\n")).unwrap();
+    fs::write(secret.join("s1.md"), format!("{shared} Secret vault one.\n")).unwrap();
+    fs::write(secret.join("s2.md"), format!("{shared} Secret vault two.\n")).unwrap();
+    fs::write(dummy.join("d1.md"), "Unrelated weather forecast note.\n").unwrap();
+
+    let bank_path = dir.join("b4.bank");
+    let bank = Bank::open_or_create(&bank_path).unwrap();
+    bank.add_fs_leaf("pub_a", &pub_a, &[]).unwrap();
+    bank.add_fs_leaf("secret", &secret, &[]).unwrap();
+    bank.add_fs_leaf("dummy", &dummy, &[]).unwrap();
+    bank.sync_all().unwrap();
+    assert!(!bank.list_bridges(None).unwrap().is_empty());
+
+    bank.set_group("safe_grp", &["dummy"], &["secret"]).unwrap();
+    bank.add_edge("safe_grp", "pub_a", anamnesis_v2::EdgeMode::Include, 10)
+        .unwrap();
+    let view = bank.resolve_wide_net(&["pub_a"], false).unwrap();
+    let ids: BTreeSet<_> = view.leaves.iter().map(|l| l.id.as_str()).collect();
+    assert!(!ids.contains("secret"), "B4 privacy fence leaked secret via add_edge(Include): {ids:?}");
+
+    // B4: remove_node leaves 0 orphan bridges!
+    assert!(bank.remove_node("secret").unwrap());
+    let orphans: Vec<_> = bank
+        .list_bridges(None)
+        .unwrap()
+        .into_iter()
+        .filter(|b| b.src_id.starts_with("secret:") || b.dst_id.starts_with("secret:"))
+        .collect();
+    assert!(orphans.is_empty(), "B4 orphan bridges left after remove_node: {orphans:?}");
+
+    // B5: tight-cone exact match MUST have z_score > 0!
+    let mut e0 = [0.0f32; BANK_V2_WPK_DIM];
+    e0[0] = 1.0;
+    let tight = vec![WideNetCandidate {
+        pointer_key: "exact".into(),
+        bank_id: "tight".into(),
+        basin_id: Some("tight:b0".into()),
+        wpk256: e0,
+        sub_anchors: vec![e0],
+        delta_w: Some([0.0f32; BANK_V2_WPK_DIM]),
+        basin_centroid: Some(e0),
+        basin_mu_cos: 0.95,
+        basin_sigma_cos: 0.04,
+        hub_bias: 0.85,
+    }];
+    let th = score_wide_net_additive(&e0, &tight, 0.0, 5);
+    assert_eq!(th.len(), 1, "B5 tight-cone exact match silenced!");
+    assert!(th[0].z_score > 0.0, "expected z > 0, got {}", th[0].z_score);
+
+    // B5: compute_delta_w(v, v) MUST be zero vector, never [1.0, 0.0, ...]
+    let dw_self = compute_delta_w(&e0, &e0);
+    assert!(dw_self.iter().all(|&v| v == 0.0), "B5 compute_delta_w(v, v) returned non-zero");
+
+    // B5: anti-correlated banks (cos = -1.0) with shared KeyA2 MUST NOT form bridges!
+    let mut neg_e0 = [0.0f32; BANK_V2_WPK_DIM];
+    neg_e0[0] = -1.0;
+    let (b_pos, _, _) = build_basins_online("pos", &[("p1".into(), e0), ("p2".into(), e0)]);
+    let (b_neg, _, _) = build_basins_online("neg", &[("n1".into(), neg_e0), ("n2".into(), neg_e0)]);
+    let mut anti_basins = b_pos;
+    anti_basins.extend(b_neg);
+    let shared_keys: BTreeSet<u64> = [1u64, 2, 3, 4, 5].into_iter().collect();
+    let mut kmap = BTreeMap::new();
+    for b in &anti_basins {
+        kmap.insert(b.basin_id.clone(), shared_keys.clone());
+    }
+    let anti_br = build_verified_bridges(&anti_basins, &kmap, &BTreeMap::new(), &BTreeSet::new());
+    assert!(anti_br.is_empty(), "B5 anti-correlated banks formed bridges: {anti_br:?}");
+
+    // B2: 1-bit tampered JEPA v5 MUST fail closed with require_sealed = true!
+    let tam_dir = dir.join("tampered");
+    ensure_private_dir(&tam_dir).unwrap();
+    // M1: ensure_private_dir enforces 0700!
+    assert_eq!(fs::metadata(&tam_dir).unwrap().permissions().mode() & 0o777, 0o700);
+    let mut raw_jepa = fs::read("assets/jepa-v5-wpk256.f4.bin").unwrap();
+    raw_jepa[100] ^= 0x01;
+    fs::write(tam_dir.join("jepa-v5-wpk256.f4.bin"), &raw_jepa).unwrap();
+    assert!(discover_jepa_v5(&tam_dir, true).is_err(), "B2 tampered JEPA v5 accepted!");
+
+    // B7: failed v1->v2 migration rolls back cleanly leaving user_version = 1!
+    let mig_fail = dir.join("mig_fail.bank");
+    {
+        let b = Bank::open_or_create(&mig_fail).unwrap();
+        b.add_fs_leaf("pub_a", &pub_a, &[]).unwrap();
+        b.sync_bank("pub_a").unwrap();
+    }
+    let st = Command::new("sqlite3")
+        .arg(&mig_fail)
+        .arg("DROP TABLE bridges; DROP TABLE pointer_basins; DROP TABLE basins; \
+              CREATE TABLE basins(wrong_col INT); PRAGMA user_version = 1;")
+        .status()
+        .unwrap();
+    assert!(st.success());
+    assert!(Bank::open_existing(&mig_fail).is_err());
+    let ver_out = Command::new("sqlite3")
+        .arg(&mig_fail)
+        .arg("PRAGMA user_version;")
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&ver_out.stdout).trim(), "1", "B7 failed migration left user_version != 1!");
+
+    // B7: migrating a 0644 v1 bank tightens main, -wal, -shm to 0600!
+    let mig_perm = dir.join("mig_perm.bank");
+    {
+        let b = Bank::open_or_create(&mig_perm).unwrap();
+        b.add_fs_leaf("pub_a", &pub_a, &[]).unwrap();
+        b.sync_bank("pub_a").unwrap();
+    }
+    let st = Command::new("sqlite3")
+        .arg(&mig_perm)
+        .arg("DROP TABLE bridges; DROP TABLE pointer_basins; DROP TABLE basins; PRAGMA user_version = 1;")
+        .status()
+        .unwrap();
+    assert!(st.success());
+    fs::set_permissions(&mig_perm, fs::Permissions::from_mode(0o644)).unwrap();
+    let _b = Bank::open_existing(&mig_perm).unwrap();
+    assert_eq!(fs::metadata(&mig_perm).unwrap().permissions().mode() & 0o777, 0o600);
+    for suf in ["-wal", "-shm"] {
+        let p = PathBuf::from(format!("{}{suf}", mig_perm.display()));
+        if p.exists() {
+            assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
+
+    // B7: corrupt v2 rows (truncated blob, +Inf, negative sigma, self-loop bridge) MUST fail closed!
+    let corrupt_db = dir.join("corrupt.bank");
+    {
+        let b = Bank::open_or_create(&corrupt_db).unwrap();
+        b.add_fs_leaf("pub_a", &pub_a, &[]).unwrap();
+        b.sync_bank("pub_a").unwrap();
+    }
+    Command::new("sqlite3")
+        .arg(&corrupt_db)
+        .arg("UPDATE basins SET centroid_f16 = X'010203' WHERE rowid = 1;")
+        .status()
+        .unwrap();
+    assert!(Bank::open_readonly(&corrupt_db).unwrap().list_basins(None).is_err());
+
+    let corrupt_br = dir.join("corrupt_br.bank");
+    let _ = Bank::open_or_create(&corrupt_br).unwrap();
+    Command::new("sqlite3")
+        .arg(&corrupt_br)
+        .arg("INSERT INTO bridges(src_type, src_id, dst_id, weight_csls, gate, verified_score) \
+              VALUES ('basin', 'x:b0', 'x:b0', 0.5, 'keya2', 0.5);")
+        .status()
+        .unwrap();
+    assert!(Bank::open_readonly(&corrupt_br).unwrap().list_bridges(None).is_err());
+
+    // M2: 2-letter ALLCAPS words OK/US/ID do not trigger false structural-ID skips!
+    let doc = "The timeout value is 30 seconds in bay 4 for ORO-9851.";
+    assert_eq!(Bm25Index::standalone_identifier_coverage("Is OK to change the timeout value?", doc), 1.0);
+    assert_eq!(Bm25Index::standalone_identifier_coverage("Show US the ID for timeout", doc), 1.0);
+    assert_eq!(Bm25Index::standalone_identifier_coverage("What about ORO-9999?", doc), 0.0);
+    assert_eq!(Bm25Index::standalone_identifier_coverage("Check V2 timeout", doc), 0.0);
+
+    // M3: doc_top_idf_hashes gives distinct basin-scoped KeyA2 sets inside one bank!
+    let sc = Bm25Sidecar::from_corpus_texts(
+        [0u8; 32],
+        [
+            "quantum entanglement photon polarization bell inequality",
+            "sourdough starter fermentation hydration wheat crust",
+        ],
+    );
+    let h0 = sc.index().doc_top_idf_hashes(&[0], 8);
+    let h1 = sc.index().doc_top_idf_hashes(&[1], 8);
+    assert!(!h0.is_empty() && !h1.is_empty());
+    assert!(h0.is_disjoint(&h1), "M3 per-basin KeyA2 should separate disjoint docs");
 
     let _ = fs::remove_dir_all(&dir);
 }

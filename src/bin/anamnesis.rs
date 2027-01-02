@@ -41,7 +41,7 @@ use std::{
     path::{Path, PathBuf},
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const HELP: &str = "anamnesis setup [--config <path>] [--no-color]  Guide configuration
+const HELP: &str = "anamnesis setup [--config <path>] [--rosetta] [--model <path-or-name>] [--models-dir <dir>] [--backend-lib <so>] [--no-color]  Guide configuration or calibrate Rosetta passport
 anamnesis ctl [--url http://host:port] [--json] [--no-color] <command> [--] [arguments]
   status | packs | models | find <query> | ingest <path> [--bank <name>] [--temp] | index <dir> [--bank <name>] [--temp]
   mount <target> | unmount | tap on|off [socket] | python on|off | system <prompt> | model <name>
@@ -218,6 +218,8 @@ fn run() -> Result<()> {
     let mut log_states_override = None;
     let mut no_jepa = false;
     let mut no_rosetta = false;
+    let mut setup_rosetta = false;
+    let mut setup_models_dir: Option<PathBuf> = None;
     let mut backend_lib_override = None;
     let mut backend_symbol_override = None;
     let mut loops_override = None;
@@ -269,6 +271,12 @@ fn run() -> Result<()> {
             }
             "--config" => config_path = Some(value()?),
             "--no-color" => o.no_color = true,
+            "--rosetta" if cmd == "setup" => setup_rosetta = true,
+            "--models-dir" if cmd == "setup" => setup_models_dir = Some(config::expand(&value()?)?),
+            "--model" | "-m" if cmd == "setup" => model = Some(value()?),
+            "--backend-lib" if cmd == "setup" => backend_lib_override = Some(value()?),
+            "--backend-symbol" if cmd == "setup" => backend_symbol_override = Some(value()?),
+            "--threads" if cmd == "setup" => o.threads = value()?.parse()?,
             _ if cmd == "setup" => return Err(format!("unknown setup option {arg}").into()),
             "--paths" if cmd == "models" => paths = true,
             _ if cmd == "models" => return Err(format!("unknown models option {arg}").into()),
@@ -317,11 +325,35 @@ fn run() -> Result<()> {
         }
     }
     if cmd == "setup" {
-        setup::walk(
-            config::Config::load_for(config_path.as_deref(), false)?,
-            &mut io::stdin().lock().lines(),
-            o.no_color,
-        )?;
+        let cfg = config::Config::load_for(config_path.as_deref(), false)?;
+        if setup_rosetta {
+            let blib = backend_lib_override.or_else(|| cfg.backend_lib.clone());
+            let bsym = backend_symbol_override.or_else(|| cfg.backend_symbol.clone());
+            if let Some(lib) = blib.as_deref() {
+                backend_lib::validate_lib_path_syntax(lib)?;
+            }
+            if let Some(sym) = bsym.as_deref() {
+                backend_lib::validate_symbol(sym)?;
+            }
+            let model_str = resolve_model_for_backend(&cfg, model.as_deref(), blib.is_some())?;
+            let models_dir = match setup_models_dir {
+                Some(d) => d,
+                None => anamnesis_v2::default_models_dir()?,
+            };
+            let (out_path, n_anchors, mean_cos) = setup::calibrate_rosetta(
+                Path::new(&model_str),
+                blib.as_deref(),
+                bsym.as_deref(),
+                &models_dir,
+                o.threads,
+            )?;
+            println!(
+                "✓ calibrated Rosetta passport {} ({n_anchors} public anchors, mean_cos={mean_cos:.4})",
+                ui::path(&out_path)
+            );
+            return Ok(());
+        }
+        setup::walk(cfg, &mut io::stdin().lock().lines(), o.no_color)?;
         return Ok(());
     }
     let mut config = config::Config::load(config_path.as_deref())?;

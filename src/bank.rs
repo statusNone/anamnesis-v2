@@ -1075,8 +1075,10 @@ impl Bank {
         bank.exec_pragma_busy_timeout()?;
         let user_ver = bank.verify_identity()?;
         bank.set_pragmas(false)?;
+        Self::tighten_sidefiles_0600(&bank.path);
         if user_ver == i64::from(BANK_USER_VERSION_V1) {
             bank.migrate_v1_to_v2()?;
+            Self::tighten_sidefiles_0600(&bank.path);
         }
         bank.routing_dim = bank.load_routing_dim()?;
         Ok(bank)
@@ -1219,8 +1221,10 @@ impl Bank {
             // Fail closed BEFORE running any DDL/PRAGMA writes on an unrelated file!
             let user_ver = bank.verify_identity()?;
             bank.set_pragmas(false)?;
+            Self::tighten_sidefiles_0600(&bank.path);
             if user_ver == i64::from(BANK_USER_VERSION_V1) {
                 bank.migrate_v1_to_v2()?;
+                Self::tighten_sidefiles_0600(&bank.path);
             }
             bank.routing_dim = bank.load_routing_dim()?;
             return Ok(bank);
@@ -1329,11 +1333,20 @@ impl Bank {
         self.query_single_i64("PRAGMA user_version;")
     }
 
-    /// Atomically upgrades a `v1` `ANBK` bank to `v2` in place, preserving all existing
-    /// `meta`, `banks`, `edges`, `pointers`, and `term_blobs` rows.
+    /// Atomically upgrades a `v1` `ANBK` bank to `v2` in place inside a single
+    /// `BEGIN IMMEDIATE ... COMMIT` transaction, preserving all existing `meta`,
+    /// `banks`, `edges`, `pointers`, and `term_blobs` rows. Any failure rolls back
+    /// cleanly leaving `PRAGMA user_version = 1`.
     fn migrate_v1_to_v2(&self) -> Result<()> {
         self.with_immediate_tx(|| {
             self.exec_sql(BANK_V2_SCHEMA_SQL)?;
+            let nodes = self.list_nodes()?;
+            for n in nodes {
+                if n.kind.is_leaf() && n.doc_count > 0 {
+                    self.rebuild_bank_v2_basins_in_tx(&n.id)?;
+                }
+            }
+            self.rebuild_all_bridges_in_tx()?;
             let id_sql = format!("PRAGMA user_version = {BANK_USER_VERSION};");
             self.exec_sql(&id_sql)?;
             let ver_s = BANK_USER_VERSION.to_string();
@@ -1341,16 +1354,7 @@ impl Bank {
             self.set_meta("schema_version", &ver_s)?;
             self.set_meta("updated_at", &now)?;
             Ok(())
-        })?;
-        // Backfill v2 basins for any already-synced leaves without failing migration on empty banks.
-        let nodes = self.list_nodes()?;
-        for n in nodes {
-            if n.kind.is_leaf() && n.doc_count > 0 {
-                self.rebuild_bank_v2_basins(&n.id)?;
-            }
-        }
-        let _ = self.rebuild_all_bridges()?;
-        Ok(())
+        })
     }
 
     fn init_schema(&self) -> Result<()> {
@@ -1715,7 +1719,7 @@ impl Bank {
             self.get_node_inner(id)?
                 .ok_or_else(|| Error::NotFound(id.to_owned()))
         })?;
-        let _ = self.rebuild_all_bridges();
+        self.rebuild_all_bridges()?;
         self.get_node_inner(id)?
             .ok_or_else(|| Error::NotFound(id.to_owned()))
     }
@@ -1761,17 +1765,27 @@ impl Bank {
             self.step_done(guard.0)?;
             self.touch_updated_at()
         })?;
-        if mode == EdgeMode::Exclude {
-            let _ = self.rebuild_all_bridges();
-        }
+        self.rebuild_all_bridges()?;
         Ok(())
     }
 
-    /// Removes a node and cascades its edges/pointers/term_blobs (plus any single-file scope meta).
+    /// Removes a node and cascades its edges/pointers/term_blobs (plus any single-file scope meta)
+    /// and prunes any orphan v2 `bridges` referencing its basins/pointers.
     /// **NEVER deletes any user file on disk.**
     pub fn remove_node(&self, id: &str) -> Result<bool> {
         validate_bank_id(id)?;
-        self.with_immediate_tx(|| {
+        let changed = self.with_immediate_tx(|| {
+            let prefix = format!("{id}:");
+            let ptr_prefix = format!("{id}|");
+            if self.table_exists("bridges")? {
+                let del_br = self.prepare(
+                    "DELETE FROM bridges WHERE src_id LIKE ?1 || '%' OR dst_id LIKE ?1 || '%' \
+                     OR src_id LIKE ?2 || '%' OR dst_id LIKE ?2 || '%';",
+                )?;
+                bind_text(del_br.0, 1, &prefix)?;
+                bind_text(del_br.0, 2, &ptr_prefix)?;
+                self.step_done(del_br.0)?;
+            }
             let guard = self.prepare("DELETE FROM banks WHERE id = ?1;")?;
             bind_text(guard.0, 1, id)?;
             self.step_done(guard.0)?;
@@ -1781,7 +1795,11 @@ impl Bank {
                 self.touch_updated_at()?;
             }
             Ok(changed)
-        })
+        })?;
+        if changed {
+            self.rebuild_all_bridges()?;
+        }
+        Ok(changed)
     }
 
     pub fn get_node(&self, id: &str) -> Result<Option<BankNode>> {
@@ -1978,13 +1996,17 @@ impl Bank {
         let node = self
             .get_node_inner(id)?
             .ok_or_else(|| Error::NotFound(format!("bank node {id:?} not found")))?;
-        match node.kind {
-            BankKind::Fs => self.sync_fs_leaf(&node),
-            BankKind::Session => self.sync_session_leaf(&node),
-            BankKind::Group => Err(Error::InvalidArg(format!(
-                "cannot sync group node {id:?} directly; use sync_subtree"
-            ))),
-        }
+        let report = match node.kind {
+            BankKind::Fs => self.sync_fs_leaf(&node)?,
+            BankKind::Session => self.sync_session_leaf(&node)?,
+            BankKind::Group => {
+                return Err(Error::InvalidArg(format!(
+                    "cannot sync group node {id:?} directly; use sync_subtree"
+                )));
+            }
+        };
+        self.rebuild_all_bridges()?;
+        Ok(report)
     }
 
     /// Syncs all resolved leaves reachable from `id` (or `id` itself if it is a leaf)
@@ -1995,7 +2017,7 @@ impl Bank {
         for leaf in &view.leaves {
             reports.push(self.sync_bank(&leaf.id)?);
         }
-        let _ = self.rebuild_all_bridges();
+        self.rebuild_all_bridges()?;
         Ok(reports)
     }
 
@@ -2008,8 +2030,21 @@ impl Bank {
                 reports.push(self.sync_bank(&node.id)?);
             }
         }
-        let _ = self.rebuild_all_bridges();
+        self.rebuild_all_bridges()?;
         Ok(reports)
+    }
+
+    fn table_exists(&self, name: &str) -> Result<bool> {
+        let guard =
+            self.prepare("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1;")?;
+        bind_text(guard.0, 1, name)?;
+        match unsafe { sqlite3_step(guard.0) } {
+            SQLITE_ROW => Ok(unsafe { sqlite3_column_int64(guard.0, 0) } > 0),
+            rc => Err(Error::Sqlite {
+                code: rc,
+                detail: self.last_err(),
+            }),
+        }
     }
 
     /// Rebuilds a single leaf's `basins` and `pointer_basins` using online
@@ -2017,6 +2052,14 @@ impl Bank {
     pub fn rebuild_bank_v2_basins(&self, bank_id: &str) -> Result<()> {
         validate_bank_id(bank_id)?;
         if self.schema_version()? < i64::from(BANK_USER_VERSION) {
+            return Ok(());
+        }
+        self.with_immediate_tx(|| self.rebuild_bank_v2_basins_in_tx(bank_id))
+    }
+
+    fn rebuild_bank_v2_basins_in_tx(&self, bank_id: &str) -> Result<()> {
+        validate_bank_id(bank_id)?;
+        if !self.table_exists("basins")? || !self.table_exists("pointer_basins")? {
             return Ok(());
         }
         let ptrs = self.list_pointers(bank_id)?;
@@ -2029,40 +2072,38 @@ impl Bank {
             })
             .collect();
         let (basins, edges, _cone) = crate::bank_v2::build_basins_online(bank_id, &items);
-        self.with_immediate_tx(|| {
-            let del = self.prepare("DELETE FROM basins WHERE bank_id = ?1;")?;
-            bind_text(del.0, 1, bank_id)?;
-            self.step_done(del.0)?;
-            for b in &basins {
-                let ins = self.prepare(
-                    "INSERT INTO basins (basin_id, bank_id, centroid_f16, mu_cos, sigma_cos, \
-                     p10_cos, cone_tau_init, doc_count, status) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);",
-                )?;
-                bind_text(ins.0, 1, &b.basin_id)?;
-                bind_text(ins.0, 2, &b.bank_id)?;
-                bind_blob(ins.0, 3, &crate::bank_v2::encode_u16_f16_bytes(&b.centroid_f16))?;
-                self.check_rc(unsafe { sqlite3_bind_double(ins.0, 4, b.mu_cos) })?;
-                self.check_rc(unsafe { sqlite3_bind_double(ins.0, 5, b.sigma_cos) })?;
-                self.check_rc(unsafe { sqlite3_bind_double(ins.0, 6, b.p10_cos) })?;
-                self.check_rc(unsafe { sqlite3_bind_double(ins.0, 7, b.cone_tau_init) })?;
-                self.check_rc(unsafe { sqlite3_bind_int64(ins.0, 8, b.doc_count as i64) })?;
-                bind_text(ins.0, 9, b.status.as_str())?;
-                self.step_done(ins.0)?;
-            }
-            for e in &edges {
-                let ins = self.prepare(
-                    "INSERT INTO pointer_basins (pointer_key, basin_id, delta_w_f16, cos_to_basin) \
-                     VALUES (?1, ?2, ?3, ?4);",
-                )?;
-                bind_text(ins.0, 1, &e.pointer_key)?;
-                bind_text(ins.0, 2, &e.basin_id)?;
-                bind_blob(ins.0, 3, &crate::bank_v2::encode_u16_f16_bytes(&e.delta_w_f16))?;
-                self.check_rc(unsafe { sqlite3_bind_double(ins.0, 4, e.cos_to_basin) })?;
-                self.step_done(ins.0)?;
-            }
-            Ok(())
-        })
+        let del = self.prepare("DELETE FROM basins WHERE bank_id = ?1;")?;
+        bind_text(del.0, 1, bank_id)?;
+        self.step_done(del.0)?;
+        for b in &basins {
+            let ins = self.prepare(
+                "INSERT INTO basins (basin_id, bank_id, centroid_f16, mu_cos, sigma_cos, \
+                 p10_cos, cone_tau_init, doc_count, status) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);",
+            )?;
+            bind_text(ins.0, 1, &b.basin_id)?;
+            bind_text(ins.0, 2, &b.bank_id)?;
+            bind_blob(ins.0, 3, &crate::bank_v2::encode_u16_f16_bytes(&b.centroid_f16))?;
+            self.check_rc(unsafe { sqlite3_bind_double(ins.0, 4, b.mu_cos) })?;
+            self.check_rc(unsafe { sqlite3_bind_double(ins.0, 5, b.sigma_cos) })?;
+            self.check_rc(unsafe { sqlite3_bind_double(ins.0, 6, b.p10_cos) })?;
+            self.check_rc(unsafe { sqlite3_bind_double(ins.0, 7, b.cone_tau_init) })?;
+            self.check_rc(unsafe { sqlite3_bind_int64(ins.0, 8, b.doc_count as i64) })?;
+            bind_text(ins.0, 9, b.status.as_str())?;
+            self.step_done(ins.0)?;
+        }
+        for e in &edges {
+            let ins = self.prepare(
+                "INSERT INTO pointer_basins (pointer_key, basin_id, delta_w_f16, cos_to_basin) \
+                 VALUES (?1, ?2, ?3, ?4);",
+            )?;
+            bind_text(ins.0, 1, &e.pointer_key)?;
+            bind_text(ins.0, 2, &e.basin_id)?;
+            bind_blob(ins.0, 3, &crate::bank_v2::encode_u16_f16_bytes(&e.delta_w_f16))?;
+            self.check_rc(unsafe { sqlite3_bind_double(ins.0, 4, e.cos_to_basin) })?;
+            self.step_done(ins.0)?;
+        }
+        Ok(())
     }
 
     /// Computes all `(bank_a, bank_b)` leaf pairs separated by a DAG `exclude` edge.
@@ -2091,45 +2132,70 @@ impl Bank {
     }
 
     /// Rebuilds concept-verified lateral `bridges` across all active basins in the bank,
-    /// using CSLS hubness centering + `KeyA2` overlap with geometric `SubAnchor` MaxSim fallback.
-    /// Strictly refuses to cross hard `exclude` privacy/isolation fences.
+    /// using CSLS hubness centering + per-basin `KeyA2` top-IDF overlap with geometric
+    /// `SubAnchor` MaxSim fallback. Strictly refuses to cross hard `exclude` privacy fences.
     pub fn rebuild_all_bridges(&self) -> Result<usize> {
         if self.schema_version()? < i64::from(BANK_USER_VERSION) {
             return Ok(0);
         }
-        let basins = self.list_basins(None)?;
+        self.with_immediate_tx(|| self.rebuild_all_bridges_in_tx())
+    }
+
+    fn rebuild_all_bridges_in_tx(&self) -> Result<usize> {
+        if !self.table_exists("basins")?
+            || !self.table_exists("pointer_basins")?
+            || !self.table_exists("bridges")?
+        {
+            return Ok(0);
+        }
+        let basins = self.list_basins_inner(None)?;
         let excluded_pairs = self.excluded_bank_pairs()?;
-        // Build per-basin KeyA2 concept sets (from stored ANMB0001 term hashes when present)
-        // and SubAnchor W_PK member vectors (strictly zero prose reads!).
         let mut basin_keys: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
         let mut basin_subs: BTreeMap<String, Vec<[f32; crate::bank_v2::BANK_V2_WPK_DIM]>> =
             BTreeMap::new();
-        let mut bank_term_hashes: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+        let mut bank_sidecars: BTreeMap<String, Option<Bm25Sidecar>> = BTreeMap::new();
+        let mut bank_ptr_ord: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
         let mut bank_ptrs: BTreeMap<String, BTreeMap<String, [f32; crate::bank_v2::BANK_V2_WPK_DIM]>> =
             BTreeMap::new();
         for b in &basins {
-            if !bank_term_hashes.contains_key(&b.bank_id) {
-                let mut hashes = BTreeSet::new();
-                if let Ok(Some(blob)) = self.load_term_blob(&b.bank_id) {
-                    if let Ok(sidecar) = Bm25Sidecar::from_bytes(&blob) {
-                        hashes = sidecar.index().term_hash_set();
-                    }
-                }
-                bank_term_hashes.insert(b.bank_id.clone(), hashes);
+            if !bank_sidecars.contains_key(&b.bank_id) {
+                let sc = self
+                    .load_term_blob(&b.bank_id)?
+                    .and_then(|blob| Bm25Sidecar::from_bytes(&blob).ok());
+                bank_sidecars.insert(b.bank_id.clone(), sc);
             }
             if !bank_ptrs.contains_key(&b.bank_id) {
                 let mut m = BTreeMap::new();
-                for p in self.list_pointers(&b.bank_id)? {
+                let mut ords = BTreeMap::new();
+                for (ord, p) in self.list_pointers(&b.bank_id)?.into_iter().enumerate() {
                     let pkey = format!("{}|{}|{}|{}", p.bank_id, p.rel_path, p.byte_start, p.byte_end);
                     let f32s: Vec<f32> = p.vec_f16.iter().map(|&x| f16_to_f32(x)).collect();
-                    m.insert(pkey, crate::jepa_v5::to_wpk256_unit(&f32s));
+                    m.insert(pkey.clone(), crate::jepa_v5::to_wpk256_unit(&f32s));
+                    ords.insert(pkey, ord);
                 }
                 bank_ptrs.insert(b.bank_id.clone(), m);
+                bank_ptr_ord.insert(b.bank_id.clone(), ords);
             }
-            if let Some(hs) = bank_term_hashes.get(&b.bank_id) {
-                basin_keys.insert(b.basin_id.clone(), hs.clone());
+            let edges = self.list_pointer_basins_inner(Some(&b.basin_id))?;
+            // M3: compute per-basin KeyA2 top-IDF hash sets strictly from this basin's member pointers.
+            let mut doc_indices = Vec::with_capacity(edges.len());
+            if let Some(ords) = bank_ptr_ord.get(&b.bank_id) {
+                for e in &edges {
+                    if let Some(&ord) = ords.get(&e.pointer_key) {
+                        doc_indices.push(ord);
+                    }
+                }
             }
-            let edges = self.list_pointer_basins(Some(&b.basin_id))?;
+            let keys = bank_sidecars
+                .get(&b.bank_id)
+                .and_then(|opt| opt.as_ref())
+                .map(|sc| {
+                    sc.index()
+                        .doc_top_idf_hashes(&doc_indices, crate::semantic::KEY_A2_MAX_TERMS)
+                })
+                .unwrap_or_default();
+            basin_keys.insert(b.basin_id.clone(), keys);
+
             let mut subs = Vec::new();
             if let Some(pmap) = bank_ptrs.get(&b.bank_id) {
                 for e in edges.iter().take(16) {
@@ -2146,23 +2212,20 @@ impl Bank {
         let bridges =
             crate::bank_v2::build_verified_bridges(&basins, &basin_keys, &basin_subs, &excluded_pairs);
         let count = bridges.len();
-        self.with_immediate_tx(|| {
-            self.exec_sql("DELETE FROM bridges;")?;
-            for br in &bridges {
-                let ins = self.prepare(
-                    "INSERT INTO bridges (src_type, src_id, dst_id, weight_csls, gate, verified_score) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6);",
-                )?;
-                bind_text(ins.0, 1, br.src_type.as_str())?;
-                bind_text(ins.0, 2, &br.src_id)?;
-                bind_text(ins.0, 3, &br.dst_id)?;
-                self.check_rc(unsafe { sqlite3_bind_double(ins.0, 4, br.weight_csls) })?;
-                bind_text(ins.0, 5, br.gate.as_str())?;
-                self.check_rc(unsafe { sqlite3_bind_double(ins.0, 6, br.verified_score) })?;
-                self.step_done(ins.0)?;
-            }
-            Ok(())
-        })?;
+        self.exec_sql("DELETE FROM bridges;")?;
+        for br in &bridges {
+            let ins = self.prepare(
+                "INSERT INTO bridges (src_type, src_id, dst_id, weight_csls, gate, verified_score) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6);",
+            )?;
+            bind_text(ins.0, 1, br.src_type.as_str())?;
+            bind_text(ins.0, 2, &br.src_id)?;
+            bind_text(ins.0, 3, &br.dst_id)?;
+            self.check_rc(unsafe { sqlite3_bind_double(ins.0, 4, br.weight_csls) })?;
+            bind_text(ins.0, 5, br.gate.as_str())?;
+            self.check_rc(unsafe { sqlite3_bind_double(ins.0, 6, br.verified_score) })?;
+            self.step_done(ins.0)?;
+        }
         Ok(count)
     }
 
@@ -2171,6 +2234,10 @@ impl Bank {
         if self.schema_version()? < i64::from(BANK_USER_VERSION) {
             return Ok(Vec::new());
         }
+        self.list_basins_inner(bank_id)
+    }
+
+    fn list_basins_inner(&self, bank_id: Option<&str>) -> Result<Vec<crate::bank_v2::BankBasin>> {
         let guard = match bank_id {
             Some(id) => {
                 validate_bank_id(id)?;
@@ -2190,19 +2257,50 @@ impl Bank {
         loop {
             match unsafe { sqlite3_step(guard.0) } {
                 SQLITE_ROW => {
+                    let basin_id = read_col_string(guard.0, 0)?;
+                    let row_bank_id = read_col_string(guard.0, 1)?;
                     let blob = read_col_blob(guard.0, 2)?;
+                    let centroid_f16 = crate::bank_v2::decode_u16_f16_bytes_strict(
+                        &blob,
+                        crate::bank_v2::BANK_V2_WPK_F16_BYTES,
+                        "basins.centroid_f16",
+                    )?;
+                    let mu_cos = unsafe { sqlite3_column_double(guard.0, 3) };
+                    let sigma_cos = unsafe { sqlite3_column_double(guard.0, 4) };
+                    let p10_cos = unsafe { sqlite3_column_double(guard.0, 5) };
+                    let cone_tau_init = unsafe { sqlite3_column_double(guard.0, 6) };
+                    let raw_count = unsafe { sqlite3_column_int64(guard.0, 7) };
+                    if !mu_cos.is_finite()
+                        || !sigma_cos.is_finite()
+                        || !p10_cos.is_finite()
+                        || !cone_tau_init.is_finite()
+                    {
+                        return Err(Error::CorruptFormat(format!(
+                            "non-finite statistic in basin {basin_id:?}"
+                        )));
+                    }
+                    if sigma_cos < 0.0 {
+                        return Err(Error::CorruptFormat(format!(
+                            "negative sigma_cos ({sigma_cos}) in basin {basin_id:?}"
+                        )));
+                    }
+                    if raw_count < 0 {
+                        return Err(Error::CorruptFormat(format!(
+                            "negative doc_count ({raw_count}) in basin {basin_id:?}"
+                        )));
+                    }
                     let status_s = read_col_string(guard.0, 8)?;
                     let status = crate::bank_v2::BasinStatus::parse(&status_s)
                         .ok_or_else(|| Error::CorruptFormat(format!("bad basin status {status_s}")))?;
                     out.push(crate::bank_v2::BankBasin {
-                        basin_id: read_col_string(guard.0, 0)?,
-                        bank_id: read_col_string(guard.0, 1)?,
-                        centroid_f16: crate::bank_v2::decode_u16_f16_bytes(&blob),
-                        mu_cos: unsafe { sqlite3_column_double(guard.0, 3) },
-                        sigma_cos: unsafe { sqlite3_column_double(guard.0, 4) },
-                        p10_cos: unsafe { sqlite3_column_double(guard.0, 5) },
-                        cone_tau_init: unsafe { sqlite3_column_double(guard.0, 6) },
-                        doc_count: unsafe { sqlite3_column_int64(guard.0, 7) }.max(0) as u64,
+                        basin_id,
+                        bank_id: row_bank_id,
+                        centroid_f16,
+                        mu_cos,
+                        sigma_cos,
+                        p10_cos,
+                        cone_tau_init,
+                        doc_count: raw_count as u64,
                         status,
                     });
                 }
@@ -2226,6 +2324,13 @@ impl Bank {
         if self.schema_version()? < i64::from(BANK_USER_VERSION) {
             return Ok(Vec::new());
         }
+        self.list_pointer_basins_inner(basin_id)
+    }
+
+    fn list_pointer_basins_inner(
+        &self,
+        basin_id: Option<&str>,
+    ) -> Result<Vec<crate::bank_v2::PointerBasinEdge>> {
         let guard = match basin_id {
             Some(id) => {
                 let g = self.prepare(
@@ -2244,12 +2349,25 @@ impl Bank {
         loop {
             match unsafe { sqlite3_step(guard.0) } {
                 SQLITE_ROW => {
+                    let pointer_key = read_col_string(guard.0, 0)?;
+                    let row_basin_id = read_col_string(guard.0, 1)?;
                     let blob = read_col_blob(guard.0, 2)?;
+                    let delta_w_f16 = crate::bank_v2::decode_u16_f16_bytes_strict(
+                        &blob,
+                        crate::bank_v2::BANK_V2_WPK_F16_BYTES,
+                        "pointer_basins.delta_w_f16",
+                    )?;
+                    let cos_to_basin = unsafe { sqlite3_column_double(guard.0, 3) };
+                    if !cos_to_basin.is_finite() {
+                        return Err(Error::CorruptFormat(format!(
+                            "non-finite cos_to_basin in pointer_basins ({pointer_key:?}, {row_basin_id:?})"
+                        )));
+                    }
                     out.push(crate::bank_v2::PointerBasinEdge {
-                        pointer_key: read_col_string(guard.0, 0)?,
-                        basin_id: read_col_string(guard.0, 1)?,
-                        delta_w_f16: crate::bank_v2::decode_u16_f16_bytes(&blob),
-                        cos_to_basin: unsafe { sqlite3_column_double(guard.0, 3) },
+                        pointer_key,
+                        basin_id: row_basin_id,
+                        delta_w_f16,
+                        cos_to_basin,
                     });
                 }
                 SQLITE_DONE => break,
@@ -2288,18 +2406,32 @@ impl Bank {
             match unsafe { sqlite3_step(guard.0) } {
                 SQLITE_ROW => {
                     let st_s = read_col_string(guard.0, 0)?;
+                    let row_src_id = read_col_string(guard.0, 1)?;
+                    let row_dst_id = read_col_string(guard.0, 2)?;
+                    let weight_csls = unsafe { sqlite3_column_double(guard.0, 3) };
                     let g_s = read_col_string(guard.0, 4)?;
+                    let verified_score = unsafe { sqlite3_column_double(guard.0, 5) };
+                    if row_src_id == row_dst_id {
+                        return Err(Error::CorruptFormat(format!(
+                            "self-loop bridge rejected: {row_src_id:?}"
+                        )));
+                    }
+                    if !weight_csls.is_finite() || !verified_score.is_finite() {
+                        return Err(Error::CorruptFormat(format!(
+                            "non-finite score in bridge {row_src_id:?} -> {row_dst_id:?}"
+                        )));
+                    }
                     let src_type = crate::bank_v2::BridgeSrcType::parse(&st_s)
                         .ok_or_else(|| Error::CorruptFormat(format!("bad bridge src_type {st_s}")))?;
                     let gate = crate::bank_v2::BridgeGate::parse(&g_s)
                         .ok_or_else(|| Error::CorruptFormat(format!("bad bridge gate {g_s}")))?;
                     out.push(crate::bank_v2::BankBridge {
                         src_type,
-                        src_id: read_col_string(guard.0, 1)?,
-                        dst_id: read_col_string(guard.0, 2)?,
-                        weight_csls: unsafe { sqlite3_column_double(guard.0, 3) },
+                        src_id: row_src_id,
+                        dst_id: row_dst_id,
+                        weight_csls,
                         gate,
-                        verified_score: unsafe { sqlite3_column_double(guard.0, 5) },
+                        verified_score,
                     });
                 }
                 SQLITE_DONE => break,
@@ -2367,6 +2499,7 @@ impl Bank {
         let runtime = self.load_runtime_index()?;
         let seed: BTreeSet<String> = base.leaves.iter().map(|l| l.id.clone()).collect();
         let excluded: BTreeSet<String> = base.excluded_leaves.iter().cloned().collect();
+        let global_excluded = self.excluded_bank_pairs()?;
         let widened = runtime.widen_one_hop(&seed, &excluded, false);
         if widened.len() == seed.len() {
             return Ok(base);
@@ -2375,6 +2508,13 @@ impl Bank {
         let mut edges_traversed = base.edges_traversed;
         for extra_id in widened {
             if seed.contains(&extra_id) || excluded.contains(&extra_id) {
+                continue;
+            }
+            // Defense-in-depth: never widen across any excluded bank pair even if bridges are stale.
+            if seed
+                .iter()
+                .any(|s| global_excluded.contains(&(s.clone(), extra_id.clone())))
+            {
                 continue;
             }
             if let Some(node) = self.get_node_inner(&extra_id)? {
@@ -2700,7 +2840,7 @@ impl Bank {
                 self.touch_updated_at()
             })?;
         }
-        let _ = self.rebuild_bank_v2_basins(&node.id);
+        self.rebuild_bank_v2_basins(&node.id)?;
 
         Ok(SyncReport {
             bank_id: node.id.clone(),
@@ -2934,7 +3074,7 @@ impl Bank {
                 self.touch_updated_at()
             })?;
         }
-        let _ = self.rebuild_bank_v2_basins(&node.id);
+        self.rebuild_bank_v2_basins(&node.id)?;
 
         Ok(SyncReport {
             bank_id: node.id.clone(),

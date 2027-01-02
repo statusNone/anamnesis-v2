@@ -12,6 +12,72 @@ use std::path::{Path, PathBuf};
 
 /// Embedded clean public-corpus anchor pack (zero private session/vault text).
 pub const PUBLIC_ANCHORS_TOML: &str = include_str!("../assets/public_anchors.toml");
+/// Embedded exact `256-D` `Qwen3-4B L12` Hub `W_PK` FP16 vectors paired 1:1 with `PUBLIC_ANCHORS_TOML`.
+pub const HUB_ANCHORS_F16_BYTES: &[u8] = include_bytes!("../assets/hub_anchors_f16.bin");
+/// Expected dimension of each Hub anchor vector.
+pub const HUB_ANCHORS_DIM: usize = 256;
+
+/// Loads the clean paired `256-D` `Qwen3-4B L12` Hub `W_PK` anchor vectors (`64 x 256`).
+pub fn load_hub_anchors_f16() -> Result<Vec<Vec<f32>>> {
+    let row_bytes = HUB_ANCHORS_DIM * 2;
+    if HUB_ANCHORS_F16_BYTES.is_empty() || !HUB_ANCHORS_F16_BYTES.len().is_multiple_of(row_bytes) {
+        return Err(Error::CorruptFormat(format!(
+            "invalid hub_anchors_f16.bin length: {}",
+            HUB_ANCHORS_F16_BYTES.len()
+        )));
+    }
+    let count = HUB_ANCHORS_F16_BYTES.len() / row_bytes;
+    let mut out = Vec::with_capacity(count);
+    for chunk in HUB_ANCHORS_F16_BYTES.chunks_exact(row_bytes) {
+        let mut row = Vec::with_capacity(HUB_ANCHORS_DIM);
+        for pair in chunk.as_chunks::<2>().0 {
+            let v = crate::hash::f16_to_f32(u16::from_le_bytes(*pair));
+            if !v.is_finite() {
+                return Err(Error::CorruptFormat(
+                    "non-finite scalar in hub_anchors_f16.bin".into(),
+                ));
+            }
+            row.push(v);
+        }
+        out.push(row);
+    }
+    Ok(out)
+}
+
+/// Computes a canonical content-based SHA-256 hex fingerprint (first 16 hex chars)
+/// for a GGUF model file by hashing its byte length plus its first and last 64 KiB.
+/// Shared by `setup.rs`, `profile.rs`, and `engine.rs` so Rosetta passports and
+/// calibration profiles never collide across equal-sized models.
+pub fn model_fingerprint_hex(model_path: &Path) -> Result<String> {
+    use std::os::unix::fs::FileExt;
+    let file = std::fs::File::open(model_path).map_err(|e| Error::Io {
+        context: format!("open model {}", model_path.display()),
+        detail: e.to_string(),
+    })?;
+    let meta = file.metadata().map_err(|e| Error::Io {
+        context: format!("stat model {}", model_path.display()),
+        detail: e.to_string(),
+    })?;
+    if !meta.is_file() {
+        return Err(Error::InvalidArg("model path must be a regular file".into()));
+    }
+    let len = meta.len();
+    let size = len.min(65_536) as usize;
+    let mut first = vec![0u8; size];
+    let mut last = vec![0u8; size];
+    if size > 0 {
+        file.read_exact_at(&mut first, 0).map_err(|e| Error::Io {
+            context: format!("read model head {}", model_path.display()),
+            detail: e.to_string(),
+        })?;
+        file.read_exact_at(&mut last, len - size as u64).map_err(|e| Error::Io {
+            context: format!("read model tail {}", model_path.display()),
+            detail: e.to_string(),
+        })?;
+    }
+    let digest = crate::hash::sha256_parts(&[&len.to_le_bytes(), &first, &last]);
+    Ok(hex_encode(&digest[..8]))
+}
 
 /// Loads the clean public anchor sentences embedded in the binary.
 pub fn load_public_anchors() -> Vec<String> {

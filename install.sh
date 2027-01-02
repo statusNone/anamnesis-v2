@@ -96,6 +96,7 @@ cmake --build "$scratch/native" --parallel 2 --target fovea_kv
 mkdir "$scratch/app"
 cp "$root/Cargo.toml" "$root/build.rs" "$scratch/app/"
 ln -s -- "$root/src" "$scratch/app/src"
+ln -s -- "$root/assets" "$scratch/app/assets"
 export ANAMNESIS_BACKEND=$backend FOVEA_KV_LIB_DIR="$scratch/native" CARGO_TARGET_DIR="$scratch/target"
 export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-rpath,\$ORIGIN/../lib"
 cargo build --release --offline --manifest-path "$scratch/app/Cargo.toml" --bin anamnesis
@@ -148,5 +149,12 @@ chmod 644 -- "$tmp_receipt"
 mv -fT -- "$tmp_lib" "$prefix/lib/libfovea_kv.so"
 mv -fT -- "$tmp_bin" "$prefix/bin/anamnesis"
 mv -fT -- "$tmp_receipt" "$share/install.toml"
+if [[ -f $root/assets/jepa-v5-wpk256.f4.bin ]]; then
+    install -d -m 700 -- "$share/models"
+    (cd -- "$root/assets" && sha256sum -c MANIFEST.sha256 >/dev/null)
+    tmp_jepa=$(mktemp -- "$share/models/.jepa-v5.XXXXXX")
+    install -m 600 -- "$root/assets/jepa-v5-wpk256.f4.bin" "$tmp_jepa"
+    mv -fT -- "$tmp_jepa" "$share/models/jepa-v5-wpk256.f4.bin"
+fi
 echo "installed $prefix/bin/anamnesis"
 echo "Tip: run anamnesis setup to configure ~/.config/anamnesis/config.toml and list GGUFs with anamnesis models."

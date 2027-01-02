@@ -34,6 +34,8 @@ pub const SEALED_JEPA_V5_F32_SHA256: &str =
 /// Sealed SHA-256 of `jepa-v5-wpk256/models/winner.f2.bin`.
 pub const SEALED_JEPA_V5_F16_SHA256: &str =
     "28d7d2960d6068b05380bd0532d433169579bc5156237ed5bbffdfb8dfeb125f";
+/// Embedded clean public-corpus sealed `1.006 MiB` `JEPA v5` (`winner.f4.bin`) checkpoint.
+pub const BUNDLED_JEPA_V5_F32_BYTES: &[u8] = include_bytes!("../assets/jepa-v5-wpk256.f4.bin");
 
 const LN_EPS: f64 = 1e-5;
 const L2_EPS: f64 = 1e-6;
@@ -531,11 +533,60 @@ pub fn to_wpk256_unit(v: &[f32]) -> [f32; JEPA_V5_IN_DIM] {
     out
 }
 
+/// Loads the bundled sealed `1.006 MiB` `JEPA v5` checkpoint embedded from `assets/`,
+/// strictly verifying its pinned SHA-256.
+pub fn load_bundled_jepa_v5() -> Result<JepaV5Projector> {
+    JepaV5Projector::from_bytes(BUNDLED_JEPA_V5_F32_BYTES, Some(SEALED_JEPA_V5_F32_SHA256))
+}
+
+/// Discovers a local `JPV50001` checkpoint inside `dir`. If a file is present in `dir`,
+/// it is verified strictly (never silently masked by fallback when `require_sealed` is true).
+/// If no file exists in `dir`, loads the bundled sealed checkpoint from `assets/`.
+pub fn discover_jepa_v5_or_bundled(
+    dir: Option<&Path>,
+    require_sealed: bool,
+) -> Result<(Option<PathBuf>, JepaV5Projector)> {
+    if let Some(d) = dir {
+        if let Some((path, model)) = discover_jepa_v5(d, require_sealed)? {
+            return Ok((Some(path), model));
+        }
+    }
+    Ok((None, load_bundled_jepa_v5()?))
+}
+
+/// Provisions the bundled sealed `jepa-v5-wpk256.f4.bin` into `dir` (`0700` dir, `0600` file)
+/// if no `jepa-v5` file is already installed there.
+pub fn provision_bundled_jepa_v5(dir: &Path) -> Result<PathBuf> {
+    let dest = dir.join(JEPA_V5_FILENAMES[0]);
+    if dest.is_file() {
+        let _ = JepaV5Projector::load_sealed(&dest)?;
+        return Ok(dest);
+    }
+    let _ = load_bundled_jepa_v5()?;
+    write_atomic_0600(&dest, BUNDLED_JEPA_V5_F32_BYTES)?;
+    Ok(dest)
+}
+
 /// Ensures `dir` exists with `0700` permissions (helper for model/passport cache writes).
 pub fn ensure_private_dir(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     if !dir.exists() {
-        fs::create_dir_all(dir).map_err(|e| Error::Io {
-            context: format!("create dir {}", dir.display()),
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| Error::Io {
+                context: format!("create private dir {}", dir.display()),
+                detail: e.to_string(),
+            })?;
+    }
+    let meta = fs::symlink_metadata(dir).map_err(|e| Error::Io {
+        context: format!("stat private dir {}", dir.display()),
+        detail: e.to_string(),
+    })?;
+    if meta.is_dir() && (meta.permissions().mode() & 0o077 != 0) {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|e| Error::Io {
+            context: format!("chmod 0700 private dir {}", dir.display()),
             detail: e.to_string(),
         })?;
     }

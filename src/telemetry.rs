@@ -116,10 +116,15 @@ impl StateTelemetryLog {
     pub fn append(&self, rec: &StateReadRecord) -> Result<()> {
         if let Some(parent) = self.path.parent() {
             if !parent.as_os_str().is_empty() && !parent.exists() {
-                fs::create_dir_all(parent).map_err(|e| Error::Io {
-                    context: format!("create telemetry dir {}", parent.display()),
-                    detail: e.to_string(),
-                })?;
+                use std::os::unix::fs::DirBuilderExt;
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)
+                    .map_err(|e| Error::Io {
+                        context: format!("create telemetry dir {}", parent.display()),
+                        detail: e.to_string(),
+                    })?;
             }
         }
         let mut f = OpenOptions::new()

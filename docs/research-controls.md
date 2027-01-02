@@ -72,12 +72,18 @@ export ANAMNESIS_TEST_MODEL_4B=/path/to/Qwen3-4B-Instruct-2507-Q6_K.gguf
 # Optional compact Dense JEPA v2 CPU parity and 4B recall
 # export ANAMNESIS_TEST_DENSE_JEPA_V2_PATH=/path/to/dense_jepa_v2.safetensors
 # export ANAMNESIS_TEST_PARITY_NPZ=/path/to/rust_parity_vectors_100.npz
+# Optional JEPA v3.1 MaxSim CPU replay (21,776 anchors)
+# export ANAMNESIS_TEST_MAXSIM_DIR=/path/to/maxsim_v31_dir
 
 CUDA_VISIBLE_DEVICES="" RUSTFLAGS="-D warnings" \
   cargo test --offline -- --test-threads=1
 ```
 
 All offline tests enforce `n_gpu_layers = 0` and verify `0` open `/dev/nvidia*` file descriptors.
+
+### Compact 256-D `JEPA v5` and Rosetta alignment maps
+
+Alongside the legacy `ANAMNESIS_TEST_JEPA_PATH` / `ANAMNESIS_TEST_DENSE_JEPA_V2_PATH` / `ANAMNESIS_TEST_MAXSIM_DIR` fixtures above, `anamnesis-v2` ships `ANMW0001` (`WpkBasis`) and `ANMX0001` (`ProcrustesMap`, `128 KiB` FP16 matrix) codecs in [`src/wpk.rs`](../src/wpk.rs) for compact `256-D` projection and cross-species alignment (verified offline in `cargo test --offline --test wpk`). The `1.006 MiB` FP32 / `0.503 MiB` FP16 native `256-D` `JEPA v5` projector (`v5_mix_raw`) and experimental `ANJA0001` residual species adapters remain research checkpoints evaluated via the lab harnesses summarized in [benchmarks](benchmarks.md#native-256-d-jepa-v5-and-cross-species-alignment-ladder); `JepaProjector::load_from_path` continues to target the legacy `dense_swiglu_v2` and Good-View MLP formats.
 
 
 ## Present versus void

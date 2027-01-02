@@ -69,7 +69,7 @@ Llama answered **12/12** mounted trials at 128K and 256K, where the framed raw p
 
 **One-million-token trial.** Mounted times cover prefill of the BM25-selected viewport. Glimmer and Llama each recovered the exact code on one shipment. The common baseline was Qwen4 raw at **1,101,135 ms** prefill and **98,864 MiB (96.5 GiB)** sampled peak VRAM. The raw-to-mounted prefill ratios were **21,102×** for Glimmer and **12,904×** for Llama. Glimmer peaked at **18,524 MiB (18.1 GiB)**, giving a **5.3×** raw-to-mounted VRAM ratio. These cross-model ratios exclude retrieval, page encoding and generation.
 
-**What the comparison measures.** Replacing the haystack with a short BM25 viewport drives the prefill speedup over raw attention. The flagship suite had no matched Band-2 text RAG arm. The 30-book exam above supplies the matched-text system comparison. On the B200, `fovea-kv` kept retrieved prose out of Band 2 (`prompt_tokens=62` on Qwen4’s 1M Top-2 trial), achieved **0.0 SHARP logit error** on all three architectures and measured live per-token gaze. The runner recorded `offstage_superseded` when it excluded a stale revision.
+**What the comparison measures.** Replacing the haystack with a short BM25 viewport drives the prefill speedup over raw attention. The B200 flagship suite itself had no matched Band-2 text RAG arm. The 30-book RTX 4050 exam above supplies the single-shot text baseline, and the [A100 `Qwen3-32B` proof](#a100-flagship-launch-proof-qwen3-32b-fovea-kv-v232) below adds the matched Band-2 Text-RAG comparison (`37/45` vs `39/45` Oracle and `28/45` Dynamic Viewport + Direct Paging). On the B200, `fovea-kv` kept retrieved prose out of Band 2 (`prompt_tokens=62` on Qwen4’s 1M Top-2 trial), achieved **0.0 SHARP logit error** on all three architectures and measured live per-token gaze. The runner recorded `offstage_superseded` when it excluded a stale revision.
 
 **Calibration limits.** Gemma-2-2B-it selected L1, the first global layer, with a margin of 0.004. Twelve of thirteen global layers scored zero on the calibration probes.
 
@@ -169,3 +169,164 @@ The twin comparison measures automatic near-duplicate demotion and optical-diff 
 The fixed zero threshold blocked all present queries in the original arm. Decoder instructions such as “Reply” and “UNKNOWN” introduce spurious identifier evidence requirements. The separate control preserved the decoder prompts and removed format instructions from retrieval. Its gate admitted all 13 correctly retrieved present records. The other 11 queries had a different candidate at depth one. Perfect score ordering on this small control did not yield a calibrated decision boundary. The present-answer McNemar p-values against Off were 1/1048576 and 5/128 respectively. Both absent comparisons had p = 1. Each gated cohort saved 24 emitted tokens on absent queries, with zero tokens generated on blocked queries. Absent-query wall time summed to 2,274,247 versus 925 µs originally and 2,276,857 versus 4,448 µs in the control. Timing includes retrieval, verification, mounting and any decode. No thresholds were tuned on the results.
 
 Exchanging the two value swaps jointly within each of the 12 settings gives a scenario-level two-sided p-value of 1/2048 for delta accuracy when comparing OpticalDiff to either other arm. The current-value scenario-level tests agree with the row-level tests. In each inventory cohort the two arms retrieved different depth-one winners on 12/24 present queries. All eight clean-control losses and the one gain occurred on those changed winners. The other 12 pairs were correct in both arms. Off ran first for every present query and second for every absent query. These timings and accuracy differences describe the complete pipelines under that order.
+
+## A100 flagship launch proof (`Qwen3-32B`, `fovea-kv v2.3.2`)
+
+Sealed live run on `NVIDIA A100-SXM4-40GB` (`sm_80`, `7.1300 / 18.00 CU`) validating `fovea-kv v2.3.2` (`1def6d8`), `anamnesis v1.11.0` (`e89a757`), and `fovea-os` (`825ab21`) with `enable_thinking=False` and sequential model loading (`qwen3_32b`, `occ_4b`). Gate 0.5 passed on `8` items (Band-0 sink `29` tokens): closed-book `0/8 (0.0%)`, Oracle `8/8 (100.0%)`, refusal `0/8 (0.0%)`. Total Band-2 excerpt leaks across all proofs: `0`.
+
+### Matched Band-2 Text-RAG on 30 books (`N=45`)
+
+`library-30book-gauntlet` (`30` books, `4,856` chunks, max RAG prompt `1,334` tokens). `matched_band2_text_rag`, `band1_fixed_page`, and `band1_dynamic_viewport_direct_paging` shared the same question and **BM25 top-3 starting pool** (conditional reading/paging comparison); `band1_oracle` independently selected gold books and anchors. The separate `90-Book` shelf was catalog-verified only (`0` QA items).
+
+| Arm | Passed | Accuracy | Wilson 95% CI | Median Prompt Toks | Median Band-1 Toks | Median Latency (ms) | Leaks |
+| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| `closed_book` | 4/45 | 8.9% | [3.5%, 20.7%] | 62 | 0 | 1,382.018 | 0 |
+| `matched_band2_text_rag` | 37/45 | 82.2% | [68.7%, 90.7%] | 968 | 0 | 1,599.428 | 0 |
+| `band1_fixed_page` | 21/45 | 46.7% | [32.9%, 60.9%] | 62 | 298 | 1,339.13 | 0 |
+| `band1_dynamic_viewport_direct_paging` | 28/45 | 62.2% | [47.6%, 74.9%] | 69 | 919 | 1,049.675 | 0 |
+| `band1_oracle` | **39/45** | **86.7%** | [73.8%, 93.7%] | **62** | 887 | **1,056.081** | 0 |
+
+`band1_oracle` beat `matched_band2_text_rag` (`39/45` vs `37/45`) with **15.6× fewer Band-2 prompt tokens** (`968 / 62`) and **1.51× lower median latency** (`1,599.428 / 1,056.081 ms`). On the shared BM25 top-3 pool, `band1_dynamic_viewport_direct_paging` beat `band1_fixed_page` (`28/45` vs `21/45`, McNemar `b=8, c=1, p=0.03906`) while trailing `matched_band2_text_rag` (`b=0, c=9, p=0.003906`).
+
+### `OpticalDiff`, Auto Flash Attention, and `FoveaOS` 2-hop
+
+| Evaluation | Result |
+| --- | --- |
+| `OpticalDiff` vs Dual-SHARP (`12` twin pairs, `0` leaks) | `optical_diff_viewport` **11/12 (91.7%, 0.0% stale)**, `single_sharp_latest` `10/12 (83.3%, 0.0% stale)`, `dual_sharp_crowded` `7/12 (58.3%, 33.3% stale)`; delta `0.0%` all arms; McNemar `b=5, c=1, p=0.2188` |
+| Auto Flash Attention `qwen3_32b` (`4K / 16K / 32K`, `taps=OFF` vs `ON`) | Mean prefill speedup **1.787×** (`1.280× / 1.759× / 2.323×`; `1,231.0` vs `529.96 tok/s` at `32K`), mean decode speedup **1.425×** (`1.094× / 1.401× / 1.779×`; `32.11` vs `18.05 tok/s` at `32K`), argmax `3/3` |
+| Auto Flash Attention `qwen3_14b` (`4K / 16K / 32K`, `taps=OFF` vs `ON`) | Mean prefill speedup **1.522×** (`1.208× / 1.512× / 1.846×`), mean decode speedup **1.249×** (`1.066× / 1.238× / 1.443×`), argmax `2/3` |
+| `FoveaOS` `<tool_call>` Hop-2 (`8` tasks) | `qwen3_32b` **7/8 (87.5%)**, Wilson `[52.9%, 97.8%]`, Hop-1 `8/8`, Hop-2 `8/8`, `0` spoiler / Band-2 leaks; `occ_4b` **0/8 (0.0%)** (re-emitted `search_memory` on `8/8` final turns while `<tools>` remained in Band-0) |
+
+**Cross-kernel parity disclosure.** On all `6/6` Flash Attention vs non-flash softmax rows (`4K–32K` across `qwen3_32b` and `qwen3_14b`), max absolute logit error exceeded the strict `0.001` tolerance (`0.184192–1.750164` on `32B`, `0.560877–2.906292` on `14B`; `5/6` argmax matches, cosine `0.989515–0.999894`, conservation error `1.43e-07` / `1.65e-07`). Proof 3 timings use repeated tokens and are separate from Proof 1 QA.
+
+## Dory 2.0 A100 clock-control and Loop-3 gaze scale
+
+Live `A100-SXM4-40GB` (`sm_80`) evaluation (`3.0834 / 4.00` CU watchdog, billed meter delta `3.22` CU, `enable_thinking=False` ending `</think>` with no trailing `\n`, `k=4` parity `0.000000`). Gate 0.5 passed (`0.0%` closed-book, `75.0%` Oracle, `0.0%` refusal).
+
+### Track 2 — Monotonic clock scaling past `k=4` (`N=173`)
+
+| Arm | Overall | `IQ48` | `30-Book` | `LME-S` | `Coding` | `corr` | `tok/s` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `native_k1` | 83/173 (48.0%) | 34/48 | 33/45 | 10/60 | 6/20 | 0 | 150.69 |
+| `native_k2` | 115/173 (66.5%) | 38/48 | 40/45 | 25/60 | 12/20 | 0 | 103.86 |
+| `native_k3` | 119/173 (68.8%) | 39/48 | 42/45 | 26/60 | 12/20 | 0 | 79.19 |
+| `native_k4` | 122/173 (70.5%) | 37/48 | 44/45 | 28/60 | 13/20 | 0 | 63.42 |
+| `clamped_d6` | 126/173 (72.8%) | 40/48 | 43/45 | 29/60 | 14/20 | 0 | 45.92 |
+| `clamped_d8` | **129/173 (74.6%)** | 40/48 | 44/45 | 30/60 | **15/20** | 0 | 36.04 |
+| `hybrid_gaze_spoof_r2` | 87/173 (50.3%) | 36/48 | 22/45 | 18/60 | 11/20 | 0 | 92.22 |
+
+`hybrid_gaze_spoof_r2` triggered `47` aborts (`42` false factual aborts: `22` `LME-S`, `20` `30-Book`; `5` true Part-C abstentions) and dropped coding to `11/20` under zero gaze aborts due to long-output KV drift.
+
+### Track 1 — Zero-shot cross-corpus `τ_gaze` transfer (`N=153`)
+
+Balanced length (`AUROC_length` true vs cousin: `LME=0.5186`, `30-Book=0.5112`, `Cousin=0.5017`).
+
+| Source → Target | `n_eval` | Gaze-Only AUROC [95% CI] | Gaze+Deltas AUROC [95% CI] | `Δ` | `τ_gaze` | `FN` |
+| --- | ---: | --- | --- | ---: | ---: | ---: |
+| `longmemeval_s -> books30` | 120 | 0.9941 [0.9831, 1.0000] | 0.9791 [0.9534, 0.9962] | -0.0150 | 0.2894 | 12 |
+| `longmemeval_s -> same_site_cousin` | 144 | 0.9290 [0.8865, 0.9642] | 0.9162 [0.8674, 0.9564] | -0.0128 | 0.2894 | 0 |
+| `books30 -> longmemeval_s` | 180 | 0.9468 [0.8982, 0.9865] | 0.9511 [0.9047, 0.9874] | +0.0043 | 0.1958 | 5 |
+| `books30 -> same_site_cousin` | 144 | 0.9290 [0.8871, 0.9638] | 0.9390 [0.9000, 0.9698] | +0.0100 | 0.1958 | 0 |
+| `same_site_cousin -> longmemeval_s` | 180 | 0.9468 [0.8965, 0.9872] | 0.9369 [0.8968, 0.9693] | -0.0099 | 0.4264 | 22 |
+| `same_site_cousin -> books30` | 120 | 0.9941 [0.9834, 1.0000] | 0.9119 [0.8547, 0.9594] | -0.0822 | 0.4264 | 20 |
+
+Loop-3 gaze *ranking* transfers strongly zero-shot (`0.9290–0.9941` Gaze-Only, `0.9119–0.9791` Gaze+Deltas), but raw `τ_gaze` varies from `0.1958` (`books30`) to `0.4264` (`same_site_cousin`). Calibrate `τ_gaze` **per-pack** rather than as a global model scalar.
+
+### Track 3 — Blind-bluff trajectory and Simpson's paradox disclosure (`N=120`)
+
+Adjudicated pooled counts (`explicit-nonanswer-aware`): `64` blind bluffs, `55` honest abstentions, `1` grounded correct, `0` corrupted. Pooled AUROCs (`gaze_r3 = 0.6676`, `delta_3_1_lag2 = 0.6239`, `delta_3_2 = 0.6935`, `p1_r4 = 0.5790`) **overstate separation due to Simpson's paradox**: `longmemeval_s` dominates abstentions (`13` bluff / `46` abstain / `1` grounded) while `same_site_cousin` dominates bluffs (`40` / `8` / `0`) with higher wrong-page gaze. Within-corpus AUROCs:
+
+| Corpus | Bluff / Abstain / Ground | `gaze_r3` | `delta_3_1_lag2` | `delta_3_2` | `p1_r4` |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `longmemeval_s` | 13 / 46 / 1 | 0.2709 | 0.2977 | 0.4916 | 0.4732 |
+| `same_site_cousin` | 40 / 8 / 0 | 0.5813 | 0.6500 | 0.7812 | 0.3250 |
+| `books30` | 11 / 1 / 0 | 0.3636 | 0.9091 | 0.6364 | 0.6364 |
+
+Legacy-regex sensitivity (`93` bluffs / `26` abstentions / `1` grounded) scored `gaze_r3 = 0.5662`, `delta_3_1_lag2 = 0.3834`, `delta_3_2 = 0.4202`, `p1_r4 = 0.4632`. Always evaluate bluff predictors within-corpus.
+
+## Direct-answer Band-1 pagination (80 sessions, public aggregates)
+
+Read-only local RTX 4050 evaluation (`0.00 CU`, `enable_thinking=False`, `cap=100`, peak VRAM `4,558.1 MiB`, peak temp `74 °C`) over `80` indexed sessions and a `24`-query suite (`6` lexical, `6` paraphrase, `6` supersession, `6` void). Gate 0.5 passed on both spines (`0/6` closed-book, `5/6` Band-1 Oracle, `5/6` plain-text Oracle, `0/6` refusals). Only public aggregate metrics are reported.
+
+| Spine | Arm | Overall | Lexical | Paraphrase | Supersession | Voids | Stale | Refusals | Abstains |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen3-4B | `closed` | 6/24 | 0/6 | 0/6 | 0/6 | 6/6 | 0 | 23 | — |
+| Qwen3-4B | `oracle` | 15/24 | 4/6 | 1/6 | 4/6 | 6/6 | 0 | 8 | — |
+| Qwen3-4B | `shell1_single` (ungated) | 9/24 | 2/6 | 0/6 | 1/6 | 6/6 | 0 | 14 | — |
+| Qwen3-4B | `session_step` (LOO + YES/NO) | 7/24 | 1/6 | 0/6 | 0/6 | 6/6 | 0 | 18 | 9 |
+| Qwen3-4B | `bm25_or` (global OR-BM25) | 10/24 | 2/6 | 1/6 | 1/6 | 6/6 | 0 | 16 | — |
+| Qwen3-4B | `direct_k3_plain` / `direct_k3_ztitle` | **11/24** | 3/6 | 0/6 | 2/6 | 6/6 | 0 | 11 / 10 | 0 |
+| Qwen3-4B | `direct_k5_plain` / `direct_k5_ztitle` | **12/24** | 3/6 | 1/6 | 2/6 | 6/6 | 0 | 10 / 8 | 0 |
+| Dory 2.0 | `closed` | 5/24 | 0/6 | 0/6 | 0/6 | 5/6 | 0 | 23 | — |
+| Dory 2.0 | `oracle` | 15/24 | 4/6 | 1/6 | 5/6 | 5/6 | 0 | 8 | — |
+| Dory 2.0 | `shell1_single` (ungated) | 8/24 | 1/6 | 0/6 | 1/6 | 6/6 | 0 | 18 | — |
+| Dory 2.0 | `session_step` (LOO + YES/NO) | 7/24 | 1/6 | 0/6 | 0/6 | 6/6 | 0 | 19 | 10 |
+| Dory 2.0 | `bm25_or` (global OR-BM25) | 9/24 | 2/6 | 1/6 | 1/6 | 5/6 | 0 | 13 | — |
+| Dory 2.0 | `direct_k3_plain` / `direct_k3_ztitle` | **10/24** | 2/6 | 1/6 | 2/6 | 5/6 | 0 | 10 / 10 | 0 |
+| Dory 2.0 | `direct_k5_plain` / `direct_k5_ztitle` | **10/24** | 2/6 | 1/6 | 2/6 | 5/6 | 0 | 9 / 9 | 0 |
+
+Direct-answer Band-1 pagination beat global OR-BM25 on **both** backbones with `0` abstentions and `0` stale hits (`Dory` `direct_k5` skipped `2` candidate hops with `z <= 0σ`). Across all direct-paging ops, native Band-1 mount/swap median/p95 latencies were `82.4 / 176.2 µs` and `76.5 / 155.9 µs` on Qwen3-4B (`100.3 / 209.0 µs` and `1.4 / 2.8 µs` on Dory 2.0).
+
+## Native 256-D `JEPA v5` and cross-species alignment ladder
+
+Three sealed evaluations tested compact `256-D` `W_PK` projectors and cross-species alignment onto the frozen `Qwen3-4B` L12 Hub space over public Macro-4 (`40` 30-Book, `35` 5-Book, `58` BM25-Dead, `58` LongMemEval-S; Planet `40` queries / `15,844` docs across `42` packs evaluated separately). All three report **honest `NO-GO` verdicts** against their universal cross-species deployment gates.
+
+- **Native 256-D `JEPA v5` (`v5_mix_raw`, `1.006 MiB` FP32 / `0.503 MiB` FP16; verdict `NO-GO` vs 80% mean alien gate):** Hub dense Macro-4 reached `0.4872` (`96.68%` of sealed v4 `0.5039`, `+0.0495` over matched 2560-D Mix20 `0.4377`; SatGate `0.6747`). In pure Rust, scanning `21,776` anchors took `1.418 ms` p50 (`1.806 ms` p95; `1.557 ms` encode+scan, `0` top-5 differences across `200` queries, max FP32 error `1.788e-07`, FP16 min cosine `0.999999365`). Raw retention improved over lifted v4 for `8/8` species (mean `66.01%` vs `46.37%`, LOO `72.75%`), clearing 80% across Qwen/OCC (`80.84–86.20%`) while lagging on anisotropic aliens.
+- **Rosetta `ANMX0001` geometry ladder (`131,072 B` FP16 matrix + `1,024 B` FP32 intercept; verdict `NO_GO_LINEAR` & `LINEAR_SUFFICIENT`):** Ridge/anchored linear alignment lifted mean raw retention from `66.01%` to `68.40%` (`Δ = +0.011653` MRR, question `p = 0.061219`, species `p = 0.148438`; CORAL `68.61%`). A 128-unit GELU residual (`395,776 B`) reached `68.64%` (`+0.24 pp`, question `p = 0.477805`, species `p = 0.187500`). Max FP32 vs FP16 MRR difference was `0.000397`.
+- **Direct species adapters (`ANJA0001`, research format — not shipped in CLI; verdict `NO-GO` for general deployment):** On a stricter leak-free 48/12-book calibration split, residual adapter `A3` (`409,892 B` FP16) lifted mean raw retention from `68.79%` (refit Ridge `A1`) to `70.63%`, missing the `+2 pp` bar (`p_question` sign `0.00353`, mean MC `0.11692`, `p_species = 0.50781`). Gains concentrated on Mistral-Nemo and Gemma-2-2B while `OCC-4B` dropped `-5.12 pp`; Hub self-retention (`95.26%`) missed `99%`. Keep refit Ridge (`A1`) / `ANMX0001` as the general baseline.
+
+| Query species | Native `JEPA v5` raw (`R0`) | `ANMX0001` Ridge/Anchored (`R3b`) | Refit `A1` Ridge | `ANJA0001` `A3` (research) | Archived LOO (`R0`) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen3-8B | 84.19% | 84.56% | 84.45% | 83.48% | 86.72% |
+| Qwen3-14B | 86.20% | 81.15% | 81.38% | 79.25% | 82.41% |
+| Qwen3.5-4B | 80.98% | 82.11% | 82.70% | 80.35% | 82.35% |
+| OCC-4B | 80.84% | 82.94% | 83.61% | 78.49% | 82.56% |
+| Llama-3.1-8B | 64.59% | 68.52% | 68.52% | 67.41% | 69.67% |
+| Dory 2.0 4B | 63.26% | 65.34% | 64.11% | 65.55% | 73.70% |
+| Mistral-Nemo-12B | 40.90% | 51.27% | 52.85% | 67.65% | 65.33% |
+| Gemma-2-2B | 27.10% | 31.32% | 32.68% | 42.88% | 39.24% |
+| **8-species mean** | **66.01%** | **68.40%** | **68.79%** | **70.63%** | **72.75%** |
+
+*Cross-species `ANMX0001` / `ANMW0001` matrix codecs are shipped in `src/wpk.rs`; `JEPA v5` checkpoints and `ANJA0001` adapters remain lab artifacts rather than default CLI loaders.*
+
+## Recent lab-verified frontiers (not yet in CLI)
+
+The results below are sealed research proofs from separate lab harnesses. They are **not** shipped commands in the `anamnesis` CLI or default library runtime. Verdicts are reproduced verbatim alongside their caveats.
+
+### Crystallized living skill basins and scar-tissue UCB
+
+- **Procedural JEPA basins (`CONDITIONAL GO`, Colab T4 `2.73 / 3.00 CU`):** Across `N=48` held-out executable tasks (`612` unit cases, `RO-bwrap`), `Arm 5` (`R3 -> v2` crystallized cards in isolated `SEQ_SINK` Band-1 slots, zero retraining) passed **35/48 (72.9%)** vs Closed-Book `0/48`, Raw Episodic Hoarding `2/48 (4.2%)`, Global-BM25 `3/48 (6.2%)`, Frozen `JEPA v5` `23/48 (47.9%)`, and Stale `v1` `0/48` (Oracle `44/48, 91.7%`). Transactional `v1 -> v2` recrystallization via Myers `OpticalDiff` + `TemporalLineage` held SQLite flat at `16,384 B` across 32 revisions (vs `122,880 B` raw hoard) with `0.000000` `R3` weight drift. Conditional: linear `R2` (`8,224 B` FP32) tied nonlinear `R3` (`669,740 B` FP32) at `36/48` routing Top-1 (`MRR 0.840` vs `0.833`), and `Arm 5` vs `JEPA v5` hit the `p = 0.0625` discrete shape-block floor (`5` wins / `3` ties / `0` losses).
+- **Frozen living skill cards on harder unseen Python/C11 (`NO-GO`, `0.00 CU`):** On 16 harder basins (`96` held-out tasks + `24` Midas voids), gated `Qwen3-4B` passed `11/48` Python and `3/48` C11 vs Closed-Book `8/48` and `3/48` (Oracle `33/48` Py, `21/48` C11; `30/30` and `21/30` on the 10 promoted basins). `Dory 2.0` mounted `0/120` routed cards under the validation-picked `0.8418` cosine cutoff (Oracle `30/48` Py, `20/48` C11).
+- **Family-blind Guided Loom + pure-Rust scar-tissue UCB (`CONDITIONAL GO`, `0.00 CU`):** On Track 1 (`Qwen3-4B`, `N=24`, `B=8`), `Arm E` (Guided Loom + `Δw` Scar-UCB) achieved **21/24 (87.5%)**, `2.33` tries, `0` lockouts vs Naive Retry `10/24 (41.7%)`, Transcript-Stuffed `14/24 (58.3%)`, Hard-Blacklist `20/24 (83.3%, 19 lockouts)`, and Unscored `C0` `21/24 (2.75 tries)`. On context-flipped `Flip-B` (`N=16`), soft decay + UCB reached **15/16 (93.8%, 0 lockouts)** vs Hard-Blacklist `9/16 (56.2%, 46 lockouts)` (`p = 0.03125`). Track 2 1-shot mentored transfer beat Closed-Book (`0/24`) on both `Dory 2.0` (`20/24` Py, `17/24` C11) and `Qwen3-4B` (`15/24` Py, `15/24` C11), though train-only lexical Jaccard already reached `21/24` on the description pairs. Unmet strict-GO bars: `t1_val_delta_ge_065`, `t2_hub_py_oracle_ge_75pct`.
+
+### Reverse Anamnesis and GPU-resident `1.76 MiB` `Fovea Compass`
+
+- **Reverse Anamnesis (`0.00 CU`, RTX 4050, `OCC-4B-Q6_K` & `Dory 2.0 4B Q6_K`):**
+  - *Pre-softmax energy / dustbin head (`CONDITIONAL GO`):* `A vs C` hit `1.0000` on both models (`wpk_mounted_cos` `0.9470` OCC / `0.9333` Dory). On `B vs C_bluff`, `Dory 2.0` confirmed the hypothesis (`max_logit = 0.8667`, `LSE`/`p_null = 0.8333` vs softmax entropy `0.7667`; `delta_3_2 = 1.0000`), whereas `OCC-4B` inverted (`max_logit = 0.0985`, `LSE`/`p_null = 0.0833`) because its forced numeric bluffs carry higher raw logit mass than open-class English words.
+  - *Zero-JSON typed action dispatch (`CONDITIONAL GO`, `GO` on `OCC-4B L10`):* Zero decoded tokens, `0` keyword/stem-4 overlap: `OCC-4B L10 DeltaNet` achieved **28/32 (87.5%) Top-1, 31/32 (96.9%) Top-3, 8/8 (100%) Void (`AUROC = 1.0000`), `26.44 ms` (`11.88×` vs `314.13 ms` `<tool_call>` JSON, which scored `5/8` Void)**. `Dory 2.0 L12` (early-abort 12/52) scored `19/32 (59.4%)`, `8/8` Void (`1.0000`), `13.44 ms` (`123.98×` vs `1,666.16 ms` JSON). Cross-species `Dory→OCC L10` (`ANMX0001`) reached `25/32 (78.1%)` (`0.9922` AUROC).
+  - *Lossless `W_PK` semantic speculative drafting (`NO-GO`):* Real spans accepted (up to `11/22` tokens, mean `3.156` tok/verify, `-2.23%` GPU forward passes, `0.000000e+00` `seq_cp` rollback error), but CPU `l_out-11` tap/projection overhead (`1,569.91 ms`) slowed wall clock to `46.28` vs `47.21 tok/s` (`0.980×`). CUDA chunked vs serial DeltaNet differed by `0.2704` max abs logit (`12/16` exact token parity).
+- **L2-resident `Fovea Compass` (`OCC-4B-Q6_K`, `0.00 CU`, `1,024` shared slots, `1.7559 MiB`):**
+  - *Decode overhead (`GO`):* Async GPU scan clocked `47.5758` vs `47.6330 tok/s` (**`-0.1201%`** single-run diff; `cb = 40.686 µs/tok`, `14.83×` faster than CPU PCIe tap `603.386 µs/tok`). At `N=4,096` (`3.2705 MiB`), `-0.0319%` (`23.88×` faster callback).
+  - *Step-0 Reflex A zero-token dispatch (`GO`):* **27/32 (84.38%) gated non-Void** (`28/32` unthresholded action Top-1, `31/32` Top-3, `27/32` global Top-1 across `1,024` slots), **8/8 (100%) Void (`AUROC = 1.0000`)**, `86.060 µs` `cb_eval` and `25.678 ms` total prefill (**`12.23×`** vs Morse JSON `314.134 ms`).
+  - *Reflex B wrong-mount radar (`GO`):* `A vs C AUROC = 0.9653` (`21/24` at frozen cal threshold `0.457859`).
+  - *Reflex C raw single-token (`NO-GO`):* `0.6836` AUROC, `TP = 4/16`, `FP = 0/8` due to single-token variance and `cooking` hubness.
+- **Reflex C rescue — `1 KiB` in-VRAM FP32 EMA + `4 KiB` neutral-prose CSLS (`CONDITIONAL GO`, `0.00 CU`, `1.7607 MiB` field):**
+  - Reflex A & B preserved bit-identically (`GO`). On held-out `N=36` (`24` shifts + `12` controls), `Arm D` (`α=0.15, λ=1.0, k=3`) lifted Reflex C to **`0.9201` AUROC** `[0.812, 0.993]` (**`0.9375`** on the legacy `N=24` subset), `TP = 18/24`, `FP = 1/12`, `Acc = 80.6%`, `F1 = 0.837`, collapsing `cooking` hubness from `31.01%` to `6.31%` (`-24.70 pp`). Conditional: `Topic B Top-1` among fired shifts landed at `13/18 (72.2%)`, missing `75%` by 1 item (`14/18`), and paired McNemar vs raw `Arm A` (`+6/-2`, `p = 0.2891`) was underpowered at `N=36`.
+  - Exp 2 throughput (`GO`, `8×256` tok): `Arm D ASYNC` clocked `47.4898` vs `47.6237 tok/s` (**`-0.2812%`**, `cb = 45.520 µs/tok`, `13.76×` vs CPU tap `626.433 µs/tok`); isolated CUDA kernel cost rose just **`+0.128 µs`** (`39.808 -> 39.936 µs` p50).
+
+### `W_PK`-guided MoE expert prefetch (`CONDITIONAL_GO`, A100 `3.19 CU`)
+
+Trace-driven A100 evaluation on `Qwen3.5-35B-A3B-UD-IQ4_XS` (`1,458,176 B/expert`, `L16..L39`, `eval=60` / `15,103` tokens, `11.0 GB/s` PCIe Gen4, Gate 0.5 `max_abs_logit_diff = 0.000000000`).
+
+| Cache tier | Policy | Hit rate | Stall ms/tok | Effective tok/s |
+| --- | --- | ---: | ---: | ---: |
+| `1.80 GiB` (`1,325` slots, primary) | Blind LRU | 85.36% | 3.895 | 29.50 |
+| `1.80 GiB` (`1,325` slots, primary) | Prev-Token Markov | 85.35% | 4.154 | 29.28 |
+| `1.80 GiB` (`1,325` slots, primary) | Static-Top-K | 70.21% | 7.926 | 26.37 |
+| `1.80 GiB` (`1,325` slots, primary) | Live `W_PK` Prefetcher | **87.67%** | 4.451 | 29.03 |
+| `3.00 GiB` (`2,209` slots, secondary) | Blind LRU | 91.37% | 2.295 | 30.96 |
+| `3.00 GiB` (`2,209` slots, secondary) | Prev-Token Markov | 91.90% | 2.316 | 30.94 |
+| `3.00 GiB` (`2,209` slots, secondary) | Static-Top-K | 83.16% | 4.481 | 29.00 |
+| `3.00 GiB` (`2,209` slots, secondary) | Live `W_PK` Prefetcher | **93.25%** | **2.227** | **31.03** |
+
+A `128 KB` `ANMX0001` Rosetta map (`rosetta_4b_l12_to_35b_l11.anmx`, `131,140 B`) achieved `85.88%` hits in `1.80 GiB` and `92.08%` in `3.00 GiB`. Verdict is **`CONDITIONAL_GO`**: live `W_PK` beat LRU and Markov on hit rate in both tiers and achieved the lowest stall latency (`2.227 ms/tok`) in the `3.00 GiB` tier, while wasted prefetches (`73,926`) over serialized PCIe bandwidth raised stall time vs LRU (`4.451` vs `3.895 ms/tok`) in the tighter `1.80 GiB` tier.

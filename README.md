@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/statusNone/anamnesis/blob/main/Cargo.toml"><img src="https://img.shields.io/badge/release-v1.11.0-F59E0B?style=flat-square&labelColor=0F172A" alt="Release v1.11.0"></a>
+  <a href="https://github.com/statusNone/anamnesis/blob/main/Cargo.toml"><img src="https://img.shields.io/badge/release-v1.12.0-F59E0B?style=flat-square&labelColor=0F172A" alt="Release v1.12.0"></a>
   <img src="https://img.shields.io/badge/rust-0%20crates.io%20deps-34D399?style=flat-square&labelColor=0F172A" alt="Pure Rust, 0 crates.io dependencies">
   <a href="https://github.com/statusNone/fovea-kv"><img src="https://img.shields.io/badge/driver-fovea--kv%20v2.3.2-38BDF8?style=flat-square&labelColor=0F172A" alt="Requires fovea-kv v2.3.2"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748B?style=flat-square&labelColor=0F172A" alt="MIT License"></a>
@@ -49,7 +49,7 @@ Start with `anamnesis repl --python` to enable the offline Python scratchpad. Ex
 
 ### Opt-in 3-hop direct-answer Band-1 pagination
 
-To enable Item `#368`/`#369`'s cross-session (`S1 -> S2 -> S3`) direct-answer Band-1 pagination in `repl` or `serve`, add `[pagination]` to `config.toml` (defaults to `enabled = false` for backwards compatibility) or pass `--direct-paging` (override with `--no-direct-paging` or `--max-hops <n>`):
+To enable cross-session direct-answer Band-1 pagination in `repl` or `serve`, add `[pagination]` to `config.toml` (defaults to `enabled = false` for backwards compatibility) or pass `--direct-paging` (override with `--no-direct-paging` or `--max-hops <n>`):
 
 ```toml
 [pagination]
@@ -59,7 +59,7 @@ header_style = "calm_closeness" # or "plain"
 min_z = 0.0
 ```
 
-Each turn deduplicates ranked candidates by session/document ID (keeping each session's top Chunkless Dynamic Viewport; `StateDbTurn` includes `turn_id`), computes corpus-relative `z-scores` against the active (gate-filtered) bank (falling back to BM25/KeyA2 on projector mismatch, zero-padding sparse multi-pack lexical banks, and delegating single-document banks to standard lexical/void gating), skips any candidate with `!z.is_finite() || z <= min_z` (`abstained = true`, `0` mounts when none pass; exhausted all-refused hops report `answered = false, abstained = false`), mounts Hop `1` fresh and Hops `2..max_hops` as clean Band-1 swaps framed directly with calm lowercase spatial headers `[excerpt {k}/{total} | {date} | lines {a}-{b} of {n} | match: strong|moderate|tentative (...)]` (using `line {a} of {n}` for single-line spans, omitting ` | {date}` or line span when absent, zero `[ANAMNESIS_PAGE` wrapper), conditions Band-0 once with `"If the mounted excerpt does not contain the answer, reply strictly UNKNOWN."` (newline-terminated on raw `/v1/completions`), and stops on the first non-refusal answer. Winning hops and `/mount` pins record bookmarks in `ViewportTabSet` (exposed in `/v1/anamnesis/status` as `active_tab`, `tab_count`, and `tabs`, and navigated in the REPL with `/tabs`, `/up`, `/down`, `/tab`, and `/back`). Works in `repl`, `POST /v1/chat/completions`, and single-choice Loom `POST /v1/completions` (`n == 1`; `n > 1` falls back cleanly to single-shot `mount_gated`). Cumulative `usage` reports tokens across all executed hops.
+Each turn deduplicates ranked candidates by session or document, computes corpus-relative `z-scores` against the active gate-filtered bank (falling back to lexical ranking on projector mismatch or mixed vector spaces), skips candidates at or below `min_z`, and mounts Hop `1` fresh with Hops `2..max_hops` as clean Band-1 swaps framed with calm lowercase spatial headers (`[excerpt k/total | date | lines a-b of n | match: strong|moderate|tentative (+zσ)]`). Band-0 is conditioned once to reply strictly `UNKNOWN` when the mounted excerpt lacks the answer, stopping on the first non-refusal response. Winning hops and `/mount` pins are bookmarked in `ViewportTabSet` for `/tabs`, `/up`, `/down`, `/tab`, and `/back` (also exposed in `/v1/anamnesis/status`). Works in `repl`, `POST /v1/chat/completions`, and single-choice Loom `POST /v1/completions` (`n == 1`). [Pagination details and invariants](docs/architecture.md#pagination-primitives-v110)
 
 ## Server and control client
 
@@ -69,7 +69,7 @@ With the server running from the checkout, use the zero-dependency client from a
 
 ### Opt-in Loom mode
 
-Loom mode defaults to `loom = false`, keeping v1.11.0 behavior unchanged unless you explicitly opt in with `anamnesis serve --loom` or `loom = true` in `config.toml` (override with `--no-loom`). In Loom mode:
+Loom mode defaults to `loom = false`, keeping non-Loom behavior unchanged unless you explicitly opt in with `anamnesis serve --loom` or `loom = true` in `config.toml` (override with `--no-loom`). In Loom mode:
 
 - **Named gate aliases:** define `[gates.<name>]` tables in `config.toml` with optional `recall` (`"auto"`, `"manual"`, or `"off"`), `allow`, `deny`, `mounts`, and `trace`. `GET /v1/models` advertises the built-in `<model>@off` alias alongside each `<model>@<gate>`.
 - **Raw completions:** `POST /v1/completions` serves unwrapped prompt completions supporting `logprobs`, `stop`, `n`, `echo`, `stream`, and per-request `anamnesis` gating/tracing (`trace: true`). On sink-sensitive spines (NoPE, dimmer-capable backends, hybrid, or SWA), mounting Band-1 pages shares a minimal neutral position-0 sink between Band-1 and Band-2 to prevent `prefix_len = 0` sink collisions; zero-mount completions remain completely unwrapped.
@@ -133,17 +133,22 @@ Watch the same question go from `UNKNOWN` to an exact deployment code, then to i
 
 | Evaluation | Result |
 | --- | --- |
-| 30 books, same 45 questions | Dory 2.0 **36/45**, Qwen3-4B **33/45**, single-shot Qwen3-4B text RAG **16/45**. The two Auto systems could paginate |
-| B200, one needle in 1M tokens | Mounted prefill **52.18 ms** Glimmer, **85.33 ms** Llama. BM25 + viewport shortened the input. Timing excludes retrieval, page encoding and generation. |
-| Latest value across 24 revision chains | **24/24** on Qwen3-4B and Dory |
+| A100, `Qwen3-32B`, 30 books (`N=45`) | Band-1 Oracle **39/45 (86.7%) @ 62 tok / 1,056 ms** vs Matched Band-2 Text-RAG **37/45 (82.2%) @ 968 tok / 1,599 ms** (**15.6×** fewer prompt tokens, **1.51×** faster) |
+| A100, `Qwen3-32B`, shared BM25 top-3 pool (`N=45`) | Dynamic Viewport + Direct Paging **28/45 (62.2%) @ 69 tok / 1,050 ms** vs Fixed-Page **21/45 (46.7%) @ 62 tok / 1,339 ms** (`p = 0.0391`) |
+| A100, `Qwen3-32B`, `OpticalDiff` (12 twin pairs) | **11/12 (91.7%, 0% stale)** vs Dual-SHARP **7/12 (58.3%, 33.3% stale)** (`p = 0.2188`; single SHARP latest `10/12`) |
+| A100, `Qwen3-32B`, `FoveaOS` 2-hop `<tool_call>` | **7/8 (87.5%)**, `8/8` hop-1 & hop-2, **0** spoiler / Band-2 leaks (`OCC-4B` `0/8` while `<tools>` stayed in Band-0) |
+| 30 books, RTX 4050 exam (`N=45`) | Dory 2.0 **36/45**, Qwen3-4B **33/45**, single-shot Qwen3-4B text RAG **16/45** (Auto systems could paginate) |
+| Direct-answer Band-1 pagination (80 sessions, `N=24`) | Beats Global BM25-OR on Qwen3-4B (**12/24** vs **10/24**) and Dory 2.0 (**10/24** vs **9/24**), **0** abstains |
+| B200, one needle in 1M tokens | Mounted prefill **52.18 ms** Glimmer, **85.33 ms** Llama (excludes retrieval, page encoding, and generation) |
+| Latest value across 24 revision chains | **24/24** on Qwen3-4B and Dory (Qwen3-4B twin delta **19/24**) |
 | Procrustes, 2,000 unseen concepts, Qwen3-4B → Dory 2.0 4B | **99.9%** top one, **100%** top five |
 | Off-corpus void, 46 packs / 16,050 chunks | **0.970 AUROC**, Qwen3-4B, 64 present and 11 absent queries |
 
-[Extended results and benchmark conditions](docs/benchmarks.md)
+[Extended results, lab-verified frontiers, and benchmark conditions](docs/benchmarks.md)
 
 ## Pure routing atlas (`anamnesis.bank`)
 
-`anamnesis.bank` is a `0600` SQLite WAL routing atlas (`application_id = "ANBK"`) that stores only DAG structure, content-addressed file/session pointers, unit FP16 routing vectors, `ANMB0001` BM25 term blobs, and per-leaf empirical cosine geometry — never raw documents, transcripts, or KV tensors.
+`anamnesis.bank` is a `0600` SQLite WAL pure routing atlas (`application_id = "ANBK"`, `user_version = 1`) storing only DAG topology (`banks`/`edges`), content-addressed file and `.jsonl` session pointers, unit FP16 routing vectors, `ANMB0001` BM25 term blobs, and per-leaf empirical cosine geometry (`centroid`, `mu`, `sigma`, `p10`) — **0 prose, 0 KV tensors, and 0 hot-path SQL during live completions**. `include`/`exclude` edges enforce fail-closed cycle rejection on write and read with deterministic leaf deduplication. File reads use `O_NOFOLLOW` with bounded in-scope `(size, sha256)` relocation (up to 2,048 entries), and `bank place` scores candidate files or text zero-training against leaf geometry.
 
 ```sh
 anamnesis bank add obsidian ~/notes --exclude-glob "*.tmp"
@@ -156,7 +161,7 @@ anamnesis bank export
 anamnesis repl --bank work --session core-chat
 ```
 
-Configure defaults in `config.toml` under `[bank]` (`file = "..."`, `default = "..."`), or mount any node directly with `--bank <file.bank>#<node>` (while `--pack <path>` remains supported). When a bank is active, `anamnesis ctl ingest <path> [--bank <name>]` persists routing pointers and placement metadata into `.bank` without copying user files; pass `--temp` to mount strictly in ephemeral RAM with zero writes to `.bank`.
+All bank subcommands accept `--bank-file <path>` (`add`, `add-session`, `group`, `remove`, `sync`, `tree`, `place`, `export`). Configure defaults in `config.toml` under `[bank]` (`file = "..."`, `default = "..."`), or mount any node directly with `--bank <node|file.bank[#node]>` (legacy `--pack <path>` remains supported). When a bank is active, `anamnesis ctl ingest <path> [--bank <name>]` and `ctl index <dir> [--bank <name>]` persist routing pointers and placement metadata into `.bank` without copying user files; pass `--temp` to mount strictly in ephemeral RAM with zero writes to `.bank`. [Atlas schema and invariants](docs/architecture.md#pure-routing-atlas-anamnesisbank)
 
 ## Open physics frontiers
 

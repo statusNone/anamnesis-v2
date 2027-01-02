@@ -610,20 +610,38 @@ impl Engine {
                 Tap::new(p, &opts.model, slot.kv().model_info()?, fallback)
             })
             .transpose()?;
-        // Auto-load Rosetta passport (`ANMX0002` or legacy `ANMX0001`) matched by canonical
-        // GGUF fingerprint, layer, and embedding dimension.
-        // Fail-closed runtime policy: if no verified passport is active (fresh install before
-        // `setup --rosetta`, failed held-out gate, legacy unverified ANMX0001, layer/dim
-        // mismatch, or `--no-rosetta`), auto-disable BOTH `ANMX` and unaligned `JEPA v5`
-        // unless explicitly overridden with `--force-rosetta` / `--force-jepa`.
+        // Rosetta / JEPA v5 is opt-in by default for single-model runtime (`--rosetta` or
+        // `[retrieval].rosetta = true`). When opted out (default), stay cleanly on native
+        // multi-window `SubAnchor + CSLS` (`rosetta=off, jepa=off`). When opted in, strictly
+        // enforce the fail-closed held-out verification gate (matching fingerprint, layer,
+        // `src_dim`, and `verified == true`) unless overridden via `--force-rosetta`/`--force-jepa`.
         // Keep `slot` intact across every fallible step so `kv` always drops before `dlclose`.
         let models_cache = anamnesis_v2::default_models_dir().ok();
         let model_info_opt = slot.kv().model_info().ok();
         let active_wsig_layer = model_info_opt.as_ref().map(|m| m.resolved_wsig_layer);
         let active_n_embd = model_info_opt.as_ref().map(|m| m.n_embd as usize).filter(|&d| d > 0);
+        let rosetta_requested = opts.rosetta || opts.force_rosetta;
         let mut rosetta_disable_reason: Option<String> = None;
         let rosetta_passport = if opts.no_rosetta {
             rosetta_disable_reason = Some("--no-rosetta".into());
+            None
+        } else if !rosetta_requested {
+            // Single-model default: never auto-enable Rosetta without explicit opt-in.
+            // Log a crisp 1-line notice if a verified cached passport is available.
+            if let Some((_p, cached)) = models_cache.as_deref().and_then(|dir| {
+                let hash = anamnesis_v2::model_fingerprint_hex(Path::new(&opts.model)).ok()?;
+                anamnesis_v2::discover_passport_any(dir, &hash).ok().flatten()
+            }) {
+                let layer_ok = active_wsig_layer
+                    .is_none_or(|active| passport_matches_layer(cached.source_spine(), active));
+                let dim_ok = !matches!(cached, anamnesis_v2::RosettaPassport::V2(_))
+                    || active_n_embd.is_none_or(|d| cached.src_dim() == d);
+                if cached.is_verified() && layer_ok && dim_ok {
+                    eprintln!(
+                        "[rosetta] off by default (native multi-window SubAnchor + CSLS); verified cached passport available via --rosetta"
+                    );
+                }
+            }
             None
         } else {
             let loaded = models_cache.as_deref().and_then(|dir| {
@@ -717,13 +735,15 @@ impl Engine {
             let (_path, model) =
                 anamnesis_v2::discover_jepa_v5_or_bundled(models_cache.as_deref(), true)?;
             Some(std::sync::Arc::new(model))
-        } else {
+        } else if rosetta_requested {
             let reason = rosetta_disable_reason
                 .as_deref()
                 .unwrap_or("unverified passport");
             eprintln!(
                 "[rosetta] auto-disabled ({reason}); disabling unaligned JEPA v5 -> native multi-window SubAnchor + CSLS"
             );
+            None
+        } else {
             None
         };
         lib.jepa_v5 = jepa_v5.clone();

@@ -214,7 +214,7 @@ pub fn walk(
             extra.push_str(&format!("backend_loops = {k}\n"));
         }
     }
-    format_retrieval_section(&mut extra, c.hybrid_lexical);
+    format_retrieval_section(&mut extra, c.hybrid_lexical, c.rosetta);
     if c.pagination_explicit {
         extra.push_str("\n# 3-hop cross-session direct-answer Band-1 pagination\n[pagination]\n");
         extra.push_str(&format!("enabled = {}\n", c.pagination_enabled));
@@ -319,11 +319,55 @@ default_index_dirs = {indexes}
     Ok(Some(Config::load(Some(path_str(&c.path)?))?))
 }
 
-fn format_retrieval_section(extra: &mut String, hybrid_lexical: bool) {
-    if !hybrid_lexical {
+fn format_retrieval_section(extra: &mut String, hybrid_lexical: bool, rosetta: bool) {
+    if !hybrid_lexical || rosetta {
         extra.push_str(
-            "\n# Candidate retrieval mode (default: dense+lexical candidate union)\n[retrieval]\nhybrid_lexical = false\n",
+            "\n# Candidate retrieval mode (default: dense+lexical union, native SubAnchor+CSLS)\n[retrieval]\n",
         );
+        if !hybrid_lexical {
+            extra.push_str("hybrid_lexical = false\n");
+        }
+        if rosetta {
+            extra.push_str("rosetta = true\n");
+        }
+    }
+}
+
+/// Default GPU layer offload count for `anamnesis setup --rosetta`.
+/// Uses `99` when compiled with CUDA and `CUDA_VISIBLE_DEVICES` is not disabled,
+/// otherwise strictly `0` (CPU-only).
+pub fn default_ngl() -> i32 {
+    if option_env!("ANAMNESIS_BACKEND") == Some("cuda")
+        && !matches!(
+            std::env::var("CUDA_VISIBLE_DEVICES").as_deref(),
+            Ok("" | "NoDevFiles")
+        )
+    {
+        99
+    } else {
+        0
+    }
+}
+
+/// Parsed options for `anamnesis setup --rosetta`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetupOptions {
+    pub threads: i32,
+    pub ngl: i32,
+    pub wsig_layer: Option<u32>,
+    pub wsig_layer_pinned: bool,
+    pub anchors_max: Option<usize>,
+}
+
+impl Default for SetupOptions {
+    fn default() -> Self {
+        Self {
+            threads: 4,
+            ngl: default_ngl(),
+            wsig_layer: None,
+            wsig_layer_pinned: false,
+            anchors_max: None,
+        }
     }
 }
 
@@ -362,17 +406,13 @@ pub(super) fn resolve_rosetta_wsig_layer(
 /// the strictly untouched held-out test split, stamps the verification receipt into `ANMX0002`,
 /// provisions the sealed `1.006 MiB` `JEPA v5` checkpoint, and saves `<model_fingerprint>.anmx`
 /// (`0700` dir, `0600` file).
-#[allow(clippy::too_many_arguments)]
 pub fn calibrate_rosetta(
     model_path: &Path,
     backend_lib: Option<&str>,
     backend_symbol: Option<&str>,
     models_dir: &Path,
-    threads: i32,
-    cli_wsig_layer: Option<u32>,
-    wsig_layer_pinned: bool,
     profiles_dir: Option<&Path>,
-    anchors_max: Option<usize>,
+    opts: &SetupOptions,
 ) -> Result<(PathBuf, anamnesis_v2::RosettaGateReceipt)> {
     use anamnesis_v2::{
         fit_rosetta_v2, load_hub_anchors_f16, load_public_anchors, model_fingerprint_hex,
@@ -388,7 +428,7 @@ pub fn calibrate_rosetta(
         )
         .into());
     }
-    let (anchors, hub_targets) = match anchors_max {
+    let (anchors, hub_targets) = match opts.anchors_max {
         Some(cap) if cap < all_anchors.len() => {
             if cap < 5 {
                 return Err("--anchors-max must be >= 5".into());
@@ -408,11 +448,11 @@ pub fn calibrate_rosetta(
     let model_hash = model_fingerprint_hex(model_path)?;
     let model_str = path_str(model_path)?;
     let mut cfg = fovea_kv::Config::new(model_str);
-    cfg.ngl = 0;
+    cfg.ngl = opts.ngl;
     cfg.n_ctx = 512;
     cfg.band2_ring_cap = 512;
     cfg.band0_sink_cap = 512;
-    cfg.threads = threads.max(1);
+    cfg.threads = opts.threads.max(1);
     let using_backend_lib = backend_lib.is_some();
     let explicit_profile = std::env::var_os("FOVEA_KV_PROFILE").is_some_and(|s| !s.is_empty());
     let n_layer_hint = if !using_backend_lib && !explicit_profile {
@@ -425,15 +465,15 @@ pub fn calibrate_rosetta(
             let _ = super::engine::profile::load_cached_if_present(
                 &mut cfg,
                 pdir,
-                cli_wsig_layer.is_some() || wsig_layer_pinned,
+                opts.wsig_layer.is_some() || opts.wsig_layer_pinned,
                 n_layer_hint,
             )?;
         }
     }
     cfg.wsig_layer = resolve_rosetta_wsig_layer(
         cfg.wsig_layer,
-        cli_wsig_layer,
-        wsig_layer_pinned,
+        opts.wsig_layer,
+        opts.wsig_layer_pinned,
         using_backend_lib,
         explicit_profile,
         n_layer_hint,
@@ -497,17 +537,22 @@ mod tests {
     }
 
     #[test]
-    fn format_retrieval_section_preserves_hybrid_lexical() -> Result<()> {
+    fn format_retrieval_section_preserves_hybrid_lexical_and_rosetta() -> Result<()> {
         let mut extra = String::new();
-        format_retrieval_section(&mut extra, false);
+        format_retrieval_section(&mut extra, false, true);
         let parsed = super::super::toml::parse(&extra)?;
-        assert_eq!(
-            parsed.retrieval.and_then(|r| r.hybrid_lexical),
-            Some(false)
-        );
-        let mut on = String::new();
-        format_retrieval_section(&mut on, true);
-        assert!(on.is_empty());
+        let ret = parsed.retrieval.ok_or("missing retrieval")?;
+        assert_eq!(ret.hybrid_lexical, Some(false));
+        assert_eq!(ret.rosetta, Some(true));
+        let mut ros_only = String::new();
+        format_retrieval_section(&mut ros_only, true, true);
+        let parsed_ros = super::super::toml::parse(&ros_only)?;
+        let ret_ros = parsed_ros.retrieval.ok_or("missing retrieval")?;
+        assert_eq!(ret_ros.hybrid_lexical, None);
+        assert_eq!(ret_ros.rosetta, Some(true));
+        let mut default = String::new();
+        format_retrieval_section(&mut default, true, false);
+        assert!(default.is_empty());
         Ok(())
     }
 

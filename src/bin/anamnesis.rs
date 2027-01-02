@@ -41,7 +41,7 @@ use std::{
     path::{Path, PathBuf},
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const HELP: &str = "anamnesis setup [--config <path>] [--rosetta] [--model <path-or-name>] [--models-dir <dir>] [--anchors-max <n>] [--backend-lib <so>] [--no-color]  Guide configuration or calibrate Rosetta passport
+const HELP: &str = "anamnesis setup [--config <path>] [--rosetta] [--model <path-or-name>] [--models-dir <dir>] [--ngl <n>] [--anchors-max <n>] [--backend-lib <so>] [--no-color]  Guide configuration or calibrate Rosetta passport
 anamnesis ctl [--url http://host:port] [--json] [--no-color] <command> [--] [arguments]
   status | packs | models | find <query> | ingest <path> [--bank <name>] [--temp] | index <dir> [--bank <name>] [--temp]
   mount <target> | unmount | tap on|off [socket] | python on|off | system <prompt> | model <name>
@@ -59,8 +59,9 @@ anamnesis repl|serve [--model <path-or-name>] [options]
   --bank-file <path>  Override anamnesis.bank file path
   --strict            Disable wide-net 1-hop bank bridge widening (tight isolation)
   --log-states        Append zero-prose numeric state telemetry (0600 JSONL)
+  --rosetta           Opt in to verified cross-model Rosetta passport + JEPA v5 (default off)
   --no-jepa           Disable automatic JEPA v5 projector loading
-  --no-rosetta        Disable automatic Rosetta passport loading
+  --no-rosetta        Disable Rosetta passport loading (overrides [retrieval].rosetta)
   --force-jepa        Enable JEPA v5 even without a verified Rosetta passport (ablation/debug)
   --force-rosetta     Load an unverified Rosetta passport (ablation/debug)
   --session <name>    Append REPL turns to ~/.local/share/anamnesis/sessions/<name>.jsonl & sync bank
@@ -130,6 +131,7 @@ struct Options {
     log_states: bool,
     telemetry_path: Option<PathBuf>,
     no_jepa: bool,
+    rosetta: bool,
     no_rosetta: bool,
     force_jepa: bool,
     force_rosetta: bool,
@@ -221,10 +223,12 @@ fn run() -> Result<()> {
     let mut bank_strict_override = None;
     let mut log_states_override = None;
     let mut no_jepa = false;
+    let mut rosetta_override: Option<bool> = None;
     let mut no_rosetta = false;
     let mut force_jepa = false;
     let mut force_rosetta = false;
     let mut setup_rosetta = false;
+    let mut setup_ngl: Option<i32> = None;
     let mut setup_models_dir: Option<PathBuf> = None;
     let mut setup_anchors_max: Option<usize> = None;
     let mut backend_lib_override = None;
@@ -264,6 +268,7 @@ fn run() -> Result<()> {
         log_states: false,
         telemetry_path: None,
         no_jepa: false,
+        rosetta: false,
         no_rosetta: false,
         force_jepa: false,
         force_rosetta: false,
@@ -281,6 +286,7 @@ fn run() -> Result<()> {
             "--config" => config_path = Some(value()?),
             "--no-color" => o.no_color = true,
             "--rosetta" if cmd == "setup" => setup_rosetta = true,
+            "--ngl" if cmd == "setup" => setup_ngl = Some(parse_ngl_value(&value()?)?),
             "--models-dir" if cmd == "setup" => setup_models_dir = Some(config::expand(&value()?)?),
             "--anchors-max" if cmd == "setup" => setup_anchors_max = Some(value()?.parse::<usize>()?),
             "--model" | "-m" if cmd == "setup" => model = Some(value()?),
@@ -319,7 +325,11 @@ fn run() -> Result<()> {
             "--strict" => bank_strict_override = Some(true),
             "--log-states" => log_states_override = Some(true),
             "--no-jepa" => no_jepa = true,
-            "--no-rosetta" => no_rosetta = true,
+            "--rosetta" => rosetta_override = Some(true),
+            "--no-rosetta" => {
+                rosetta_override = Some(false);
+                no_rosetta = true;
+            }
             "--force-jepa" => force_jepa = true,
             "--force-rosetta" => force_rosetta = true,
             "--bind" if cmd == "serve" => o.bind = value()?,
@@ -353,16 +363,20 @@ fn run() -> Result<()> {
                 Some(d) => d,
                 None => anamnesis_v2::default_models_dir()?,
             };
+            let setup_opts = build_setup_options(
+                o.threads,
+                setup_ngl,
+                wsig_layer_override,
+                cfg.wsig_layer_pinned || wsig_layer_override.is_some(),
+                setup_anchors_max,
+            );
             let (out_path, r) = setup::calibrate_rosetta(
                 Path::new(&model_str),
                 blib.as_deref(),
                 bsym.as_deref(),
                 &models_dir,
-                o.threads,
-                wsig_layer_override,
-                cfg.wsig_layer_pinned || wsig_layer_override.is_some(),
                 Some(&cfg.profiles_dir),
-                setup_anchors_max,
+                &setup_opts,
             )?;
             println!(
                 "✓ calibrated Rosetta passport {} (n_fit={}, n_val={}, lambda={}, eff_rank={}, span={:.3}, top1={:.3}, margin={:.3}, mean_cos={:.4}, verified={})",
@@ -417,6 +431,7 @@ fn run() -> Result<()> {
     o.log_states = log_states_override.unwrap_or(config.log_states);
     o.telemetry_path = config.telemetry_path.clone();
     o.no_jepa = no_jepa;
+    o.rosetta = rosetta_override.unwrap_or(config.rosetta);
     o.no_rosetta = no_rosetta;
     o.force_jepa = force_jepa;
     o.force_rosetta = force_rosetta;
@@ -813,6 +828,30 @@ fn repl(e: &mut Engine, config: &mut config::Config) -> Result<()> {
     }
     Ok(())
 }
+fn parse_ngl_value(raw: &str) -> Result<i32> {
+    let n = raw.parse::<i32>().map_err(|_| format!("invalid --ngl value {raw:?}"))?;
+    if n < -1 {
+        return Err(format!("--ngl must be >= -1, got {n}").into());
+    }
+    Ok(n)
+}
+
+fn build_setup_options(
+    threads: i32,
+    ngl_override: Option<i32>,
+    wsig_layer: Option<u32>,
+    wsig_layer_pinned: bool,
+    anchors_max: Option<usize>,
+) -> setup::SetupOptions {
+    setup::SetupOptions {
+        threads,
+        ngl: ngl_override.unwrap_or_else(setup::default_ngl),
+        wsig_layer,
+        wsig_layer_pinned,
+        anchors_max,
+    }
+}
+
 fn main() {
     if let Err(e) = run() {
         eprintln!("anamnesis: {}", ui::safe(&e.to_string()));
@@ -832,6 +871,38 @@ mod tests {
         for invalid in ["off ~/tap.sock", "a b"] {
             assert!(tap_args(invalid).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn setup_ngl_parsing_and_plumbing() -> Result<()> {
+        let parse_cli = |extra: &[&str]| -> Result<setup::SetupOptions> {
+            let mut it = extra.iter().map(|s| (*s).to_owned());
+            let mut ngl = None;
+            let mut threads = 4i32;
+            let mut rosetta = false;
+            while let Some(arg) = it.next() {
+                match arg.as_str() {
+                    "--rosetta" => rosetta = true,
+                    "--ngl" => {
+                        let v = it.next().ok_or("missing value for --ngl")?;
+                        ngl = Some(parse_ngl_value(&v)?);
+                    }
+                    "--threads" => {
+                        let v = it.next().ok_or("missing value for --threads")?;
+                        threads = v.parse()?;
+                    }
+                    _ => return Err(format!("unexpected {arg}").into()),
+                }
+            }
+            assert!(rosetta);
+            Ok(build_setup_options(threads, ngl, None, false, None))
+        };
+        assert_eq!(parse_cli(&["--rosetta", "--ngl", "0"])?.ngl, 0);
+        assert_eq!(parse_cli(&["--rosetta", "--ngl", "99"])?.ngl, 99);
+        assert_eq!(parse_cli(&["--rosetta", "--ngl", "-1"])?.ngl, -1);
+        assert!(parse_cli(&["--rosetta", "--ngl", "-2"]).is_err());
+        assert_eq!(parse_cli(&["--rosetta"])?.ngl, setup::default_ngl());
         Ok(())
     }
 }

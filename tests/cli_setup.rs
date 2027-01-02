@@ -494,7 +494,7 @@ fn setup_rosetta_calibrates_reloads_and_tampered_jepa_fails_closed() -> Result<(
     fs::write(docs.join("a.md"), "Distributed consensus raft quorum leader election snapshot.\n")?;
     fs::write(docs.join("b.md"), "Ceramic kiln temperature ramp schedule pottery glaze.\n")?;
 
-    // 2a. Fail-closed: unverified 32-anchor ANMX0002 MUST auto-disable BOTH rosetta and jepa!
+    // 2a. Fail-closed: with --rosetta, unverified 32-anchor ANMX0002 MUST auto-disable BOTH rosetta and jepa!
     let mut cmd_fc = s.command();
     cmd_fc.env("XDG_DATA_HOME", &data_home).args([
         "repl",
@@ -506,6 +506,7 @@ fn setup_rosetta_calibrates_reloads_and_tampered_jepa_fails_closed() -> Result<(
         so_path.to_str().ok_or("utf8")?,
         "--index",
         docs.to_str().ok_or("utf8")?,
+        "--rosetta",
         "--temp",
         "0",
     ]);
@@ -554,6 +555,43 @@ fn setup_rosetta_calibrates_reloads_and_tampered_jepa_fails_closed() -> Result<(
     )?;
     anamnesis_v2::save_passport_v2_f16(&v2_verified, &models_dir, &fp)?;
 
+    // 2b-default. Single-model default WITHOUT --rosetta MUST stay rosetta=off, jepa=off
+    // even when a verified cached passport exists on disk, printing a 1-line opt-in note!
+    let mut cmd_def = s.command();
+    cmd_def.env("XDG_DATA_HOME", &data_home).args([
+        "repl",
+        "--config",
+        "test.toml",
+        "--model",
+        model_file.to_str().ok_or("utf8")?,
+        "--backend-lib",
+        so_path.to_str().ok_or("utf8")?,
+        "--index",
+        docs.to_str().ok_or("utf8")?,
+        "--temp",
+        "0",
+    ]);
+    let mut child_def = cmd_def
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child_def.stdin.take() {
+        stdin.write_all(b"/status\n/quit\n")?;
+    }
+    let out_def = child_def.wait_with_output()?;
+    let text_def = output(&out_def);
+    assert!(out_def.status.success(), "{text_def}");
+    assert!(
+        text_def.contains("rosetta=off") && text_def.contains("jepa=off"),
+        "default startup without --rosetta must stay off:\n{text_def}"
+    );
+    assert!(
+        text_def.contains("available via --rosetta"),
+        "missing 1-line opt-in notice for verified cached passport:\n{text_def}"
+    );
+
+    // 2b. Opt-in with --rosetta enables verified ANMX0002 + JEPA v5!
     let mut cmd_on = s.command();
     cmd_on.env("XDG_DATA_HOME", &data_home).args([
         "repl",
@@ -565,6 +603,7 @@ fn setup_rosetta_calibrates_reloads_and_tampered_jepa_fails_closed() -> Result<(
         so_path.to_str().ok_or("utf8")?,
         "--index",
         docs.to_str().ok_or("utf8")?,
+        "--rosetta",
         "--temp",
         "0",
     ]);
@@ -633,7 +672,7 @@ fn setup_rosetta_calibrates_reloads_and_tampered_jepa_fails_closed() -> Result<(
         "expected JEPA v5 + Rosetta to transform live retrieval scores vs --no-jepa --no-rosetta"
     );
 
-    // 4. 1-bit tampered jepa-v5-wpk256.f4.bin MUST fail closed!
+    // 4. 1-bit tampered jepa-v5-wpk256.f4.bin MUST fail closed when opted in with --rosetta!
     let mut raw = fs::read(&jepa)?;
     raw[100] ^= 0x01;
     fs::write(&jepa, &raw)?;
@@ -646,6 +685,7 @@ fn setup_rosetta_calibrates_reloads_and_tampered_jepa_fails_closed() -> Result<(
         model_file.to_str().ok_or("utf8")?,
         "--backend-lib",
         so_path.to_str().ok_or("utf8")?,
+        "--rosetta",
         "--temp",
         "0",
     ]);
@@ -765,13 +805,20 @@ fn r1_r2_r3_exact_match_ranking_bank_z_and_mismatched_passport() -> Result<()> {
         Ok((text, tel_text))
     };
 
-    // R1 (a): fresh uncalibrated HOME defaults to fail-closed `jepa=off, rosetta=off`!
+    // R1 (a): fresh uncalibrated HOME defaults to `jepa=off, rosetta=off` (native SubAnchor+CSLS)!
     let (out_a, tel_a) = run_find(&[], doc_a, &tel_path)?;
     assert!(
         out_a.contains("jepa=off") && out_a.contains("rosetta=off"),
-        "fresh uncalibrated startup must fail closed:\n{out_a}"
+        "fresh uncalibrated startup must stay off:\n{out_a}"
     );
-    assert!(out_a.contains("[rosetta] auto-disabled"), "{out_a}");
+    // R1 (a1): opting in with --rosetta on fresh HOME fails closed with `[rosetta] auto-disabled`!
+    let (out_a1, _) = run_find(&["--rosetta"], doc_a, &tel_path)?;
+    assert!(
+        out_a1.contains("jepa=off")
+            && out_a1.contains("rosetta=off")
+            && out_a1.contains("[rosetta] auto-disabled"),
+        "opted-in --rosetta on fresh uncalibrated HOME must fail closed:\n{out_a1}"
+    );
     let rows_a: Vec<&str> = out_a.lines().filter(|l| l.contains("pack1:")).collect();
     assert!(!rows_a.is_empty(), "missing /find rows:\n{out_a}");
     assert!(
@@ -843,7 +890,7 @@ fn r1_r2_r3_exact_match_ranking_bank_z_and_mismatched_passport() -> Result<()> {
         eye_flat.clone(),
     )?;
     anamnesis_v2::save_passport_f16(&bad_map, &models_dir, &fp)?;
-    let (out_mm, _) = run_find(&[], doc_a, &tel_path)?;
+    let (out_mm, _) = run_find(&["--rosetta"], doc_a, &tel_path)?;
     assert!(
         out_mm.contains("rosetta=off") && out_mm.contains("jepa=off") && out_mm.contains("disagrees with active L1"),
         "R3 mismatched-layer passport was silently applied!\n{out_mm}"
@@ -857,7 +904,7 @@ fn r1_r2_r3_exact_match_ranking_bank_z_and_mismatched_passport() -> Result<()> {
         eye_flat,
     )?;
     anamnesis_v2::save_passport_f16(&legacy_map, &models_dir, &fp)?;
-    let (out_leg, _) = run_find(&[], doc_a, &tel_path)?;
+    let (out_leg, _) = run_find(&["--rosetta"], doc_a, &tel_path)?;
     assert!(
         out_leg.contains("rosetta=off") && out_leg.contains("jepa=off"),
         "legacy ANMX0001 without held-out gate must fail closed!\n{out_leg}"

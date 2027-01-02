@@ -27,6 +27,7 @@ pub struct TelemetrySettings {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RetrievalSettings {
     pub hybrid_lexical: Option<bool>,
+    pub rosetta: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -467,6 +468,12 @@ impl Parser<'_> {
                         "hybrid_lexical" => {
                             return Err(format!("duplicate key {key} in [retrieval]"))
                         }
+                        "rosetta" if retrieval.rosetta.is_none() => {
+                            retrieval.rosetta = Some(self.boolean()?)
+                        }
+                        "rosetta" => {
+                            return Err(format!("duplicate key {key} in [retrieval]"))
+                        }
                         _ => return Err(format!("unknown key {key} in [retrieval]")),
                     }
                 }
@@ -687,9 +694,16 @@ min_z = 0
                 .and_then(|r| r.hybrid_lexical),
             Some(true)
         );
+        assert_eq!(
+            parse("[retrieval]\nrosetta = true\n")?
+                .retrieval
+                .and_then(|r| r.rosetta),
+            Some(true)
+        );
         for bad in [
             "[retrieval]\n[retrieval]\n",
             "[retrieval]\nhybrid_lexical = true\nhybrid_lexical = false\n",
+            "[retrieval]\nrosetta = true\nrosetta = false\n",
             "[retrieval]\nhybrid_lexical = 'yes'\n",
             "[retrieval]\nunknown = true\n",
         ] {

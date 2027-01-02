@@ -929,6 +929,220 @@ fn select_evenly_spaced(indices: &[usize], count: usize) -> (Vec<usize>, Vec<usi
     (picked, rest)
 }
 
+/// Computes the scale-invariant symmetric inverse square root `M^{-1/2} = Q Lambda^{-1/2} Q^T`
+/// using the pure-Rust Jacobi symmetric eigensolver, zeroing any eigenvalue
+/// `<= rel_tol * lambda_max` so rank-deficient inputs (e.g. `src_dim < dst_dim`) remain finite.
+fn sym_inv_sqrt(m_in: &[f64], dim: usize, rel_tol: f64) -> Result<Vec<f64>> {
+    if dim == 0 || m_in.len() != dim * dim || m_in.iter().any(|v| !v.is_finite()) {
+        return Err(Error::InvalidArg("invalid Gram matrix for polar inverse sqrt".into()));
+    }
+    let scale = (0..dim)
+        .map(|i| m_in[i * dim + i].abs())
+        .fold(0.0f64, f64::max);
+    if !scale.is_finite() || scale <= 1e-30 {
+        return Ok(vec![0.0f64; dim * dim]);
+    }
+    let inv_scale = 1.0 / scale;
+    let m_scaled: Vec<f64> = m_in.iter().map(|&v| v * inv_scale).collect();
+    let (vals, vecs) = jacobi_symmetric_eigen(&m_scaled, dim, 60)?;
+    let lam_max = vals.iter().copied().fold(0.0f64, f64::max);
+    if !lam_max.is_finite() || lam_max <= 1e-30 {
+        return Ok(vec![0.0f64; dim * dim]);
+    }
+    let cutoff = lam_max * rel_tol;
+    let inv_sqrt_scale = inv_scale.sqrt();
+    let mut out = vec![0.0f64; dim * dim];
+    for c in 0..dim {
+        let lam = vals[c];
+        if !lam.is_finite() || lam <= cutoff {
+            continue;
+        }
+        let s = (1.0 / lam.sqrt()) * inv_sqrt_scale;
+        for a in 0..dim {
+            let vac = vecs[a * dim + c] * s;
+            let row = &mut out[a * dim..(a + 1) * dim];
+            for (b, dst) in row.iter_mut().enumerate() {
+                *dst += vac * vecs[b * dim + c];
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Applies polar semi-orthogonalization `W_polar = W (W^T W)^{-1/2}` to a row-major
+/// matrix `w_rm` of shape `(dst_dim, src_dim)` (representing column-vector map `W` of
+/// shape `(src_dim, dst_dim)`). Yields exact `W_polar^T W_polar = I_{dst_dim}` when
+/// `rank(W) == dst_dim`, and safely orthonormalizes the active `min(src_dim, dst_dim)`
+/// subspace when `src_dim < dst_dim` by zeroing eigenvalues `<= 1e-12 * lambda_max`.
+pub fn polar_semi_orthogonalize(
+    w_rm: &[f64],
+    src_dim: usize,
+    dst_dim: usize,
+) -> Result<Vec<f64>> {
+    if src_dim == 0 || dst_dim == 0 || w_rm.len() != dst_dim * src_dim {
+        return Err(Error::InvalidArg("invalid matrix dimensions for polar semi-orthogonalization".into()));
+    }
+    if w_rm.iter().any(|v| !v.is_finite()) {
+        return Err(Error::InvalidArg("non-finite weight in polar semi-orthogonalization".into()));
+    }
+    let mut m = vec![0.0f64; dst_dim * dst_dim];
+    for a in 0..dst_dim {
+        let ra = &w_rm[a * src_dim..(a + 1) * src_dim];
+        for b in 0..=a {
+            let rb = &w_rm[b * src_dim..(b + 1) * src_dim];
+            let mut s = 0.0f64;
+            for (&x, &y) in ra.iter().zip(rb.iter()) {
+                s += x * y;
+            }
+            m[a * dst_dim + b] = s;
+            m[b * dst_dim + a] = s;
+        }
+    }
+    let m_inv_sqrt = sym_inv_sqrt(&m, dst_dim, 1e-12)?;
+    let mut w_polar = vec![0.0f64; dst_dim * src_dim];
+    for a in 0..dst_dim {
+        let inv_row = &m_inv_sqrt[a * dst_dim..(a + 1) * dst_dim];
+        let out_row = &mut w_polar[a * src_dim..(a + 1) * src_dim];
+        for (b, &coeff) in inv_row.iter().enumerate() {
+            if coeff == 0.0 {
+                continue;
+            }
+            let wb = &w_rm[b * src_dim..(b + 1) * src_dim];
+            for (dst, &v) in out_row.iter_mut().zip(wb.iter()) {
+                *dst += coeff * v;
+            }
+        }
+    }
+    // Up to 2 Newton-Schulz polar polish steps: W <- 0.5 * W * (3I - W^T W).
+    // Quadratically eliminates Jacobi rounding residual on ill-conditioned inputs
+    // (`1e-7 -> 1e-14`) while keeping exact zero eigenvalues zero on rank-deficient inputs.
+    for _ in 0..2 {
+        let mut g = vec![0.0f64; dst_dim * dst_dim];
+        let mut max_diag = 0.0f64;
+        for a in 0..dst_dim {
+            let ra = &w_polar[a * src_dim..(a + 1) * src_dim];
+            for b in 0..=a {
+                let rb = &w_polar[b * src_dim..(b + 1) * src_dim];
+                let mut s = 0.0f64;
+                for (&x, &y) in ra.iter().zip(rb.iter()) {
+                    s += x * y;
+                }
+                g[a * dst_dim + b] = s;
+                g[b * dst_dim + a] = s;
+            }
+            if g[a * dst_dim + a] > max_diag {
+                max_diag = g[a * dst_dim + a];
+            }
+        }
+        if !max_diag.is_finite() || max_diag > 1.05 {
+            break;
+        }
+        let mut idemp_err_sq = 0.0f64;
+        let mut p = vec![0.0f64; dst_dim * dst_dim];
+        for a in 0..dst_dim {
+            for b in 0..dst_dim {
+                let gab = g[a * dst_dim + b];
+                // Compute residual against projector property G^2 = G (exact for both I_k and rank-d).
+                let target = if a == b { 3.0 - gab } else { -gab };
+                p[a * dst_dim + b] = 0.5 * target;
+                let mut g2 = 0.0f64;
+                for c in 0..dst_dim {
+                    g2 += g[a * dst_dim + c] * g[c * dst_dim + b];
+                }
+                let d = g2 - gab;
+                idemp_err_sq += d * d;
+            }
+        }
+        if idemp_err_sq.sqrt() <= 1e-12 {
+            break;
+        }
+        let mut next = vec![0.0f64; dst_dim * src_dim];
+        for a in 0..dst_dim {
+            let p_row = &p[a * dst_dim..(a + 1) * dst_dim];
+            let out_row = &mut next[a * src_dim..(a + 1) * src_dim];
+            for (b, &coeff) in p_row.iter().enumerate() {
+                if coeff == 0.0 {
+                    continue;
+                }
+                let wb = &w_polar[b * src_dim..(b + 1) * src_dim];
+                for (dst, &v) in out_row.iter_mut().zip(wb.iter()) {
+                    *dst += coeff * v;
+                }
+            }
+        }
+        w_polar = next;
+    }
+    Ok(w_polar)
+}
+
+/// Computes the mean fraction of squared norm of mapped held-out vectors `z_val`
+/// captured by the orthonormal basis of mapped fit vectors `z_fit` in the projected
+/// `dst_dim` Hub output space (using 2-pass modified Gram-Schmidt in `f64`).
+/// Avoids unfairly penalizing wide models (`n_embd = 2560/4096/5120`) while still
+/// catching low-rank / underdetermined output collapse (e.g. rank-64).
+pub fn output_span_energy(
+    z_fit: &[Vec<f64>],
+    z_val: &[Vec<f64>],
+    dst_dim: usize,
+    tol_sq: f64,
+) -> f32 {
+    if z_fit.is_empty() || z_val.is_empty() || dst_dim == 0 {
+        return 0.0;
+    }
+    let mut basis: Vec<Vec<f64>> = Vec::with_capacity(dst_dim);
+    for row in z_fit {
+        if basis.len() >= dst_dim {
+            break;
+        }
+        if row.len() != dst_dim {
+            continue;
+        }
+        let orig_nsq: f64 = row.iter().map(|x| x * x).sum();
+        if !orig_nsq.is_finite() || orig_nsq <= 1e-24 {
+            continue;
+        }
+        let inv_orig = 1.0 / orig_nsq.sqrt();
+        let mut v: Vec<f64> = row.iter().map(|x| x * inv_orig).collect();
+        // Two-pass modified Gram-Schmidt for accurate numerical orthogonality.
+        for _ in 0..2 {
+            for b in &basis {
+                let dot: f64 = v.iter().zip(b.iter()).map(|(&a, &c)| a * c).sum();
+                for (vi, &bi) in v.iter_mut().zip(b.iter()) {
+                    *vi -= dot * bi;
+                }
+            }
+        }
+        let nsq: f64 = v.iter().map(|x| x * x).sum();
+        if nsq.is_finite() && nsq > tol_sq {
+            let inv = 1.0 / nsq.sqrt();
+            for vi in &mut v {
+                *vi *= inv;
+            }
+            basis.push(v);
+        }
+    }
+    if basis.is_empty() {
+        return 0.0;
+    }
+    let mut total_energy = 0.0f64;
+    for row in z_val {
+        if row.len() != dst_dim {
+            continue;
+        }
+        let nsq: f64 = row.iter().map(|x| x * x).sum();
+        if !nsq.is_finite() || nsq <= 1e-24 {
+            continue;
+        }
+        let mut proj_sq = 0.0f64;
+        for b in &basis {
+            let dot: f64 = row.iter().zip(b.iter()).map(|(&a, &c)| a * c).sum();
+            proj_sq += dot * dot;
+        }
+        total_energy += (proj_sq / nsq).clamp(0.0, 1.0);
+    }
+    (total_energy / z_val.len() as f64) as f32
+}
+
 /// Evaluates whether a held-out Rosetta gate receipt satisfies all fail-closed thresholds.
 pub fn receipt_passes_gate(r: &RosettaGateReceipt) -> bool {
     r.n_fit as usize >= ROSETTA_GATE_FULL_FIT_MIN
@@ -938,13 +1152,15 @@ pub fn receipt_passes_gate(r: &RosettaGateReceipt) -> bool {
         && r.val_span_energy >= ROSETTA_GATE_MIN_SPAN_ENERGY
 }
 
-/// Fits a full-dim rectangular dual-Ridge `ANMX0002` Rosetta passport uniformly across any
-/// model width `src_dim = n_embd` using:
+/// Fits a full-dim rectangular polar semi-orthogonal dual-Ridge `ANMX0002` Rosetta passport
+/// uniformly across any model width `src_dim = n_embd` using:
 /// 1. Deterministic domain-stratified nested split (`700` fit / `124` λ-val / `200` strictly
 ///    untouched final held-out test for `N = 1,024`, scaled proportionally for smaller mocks).
-/// 2. Nested λ selection over `ROSETTA_LAMBDA_GRID` using the kernel trick on `G_inner`.
-/// 3. Final refit on `fit + λ-val` with FP16 quantization applied BEFORE held-out evaluation
-///    so the stamped `RosettaGateReceipt` truthfully certifies the exact bytes written to disk.
+/// 2. Nested λ selection over `ROSETTA_LAMBDA_GRID` using the kernel trick + polar factor
+///    `W_polar = W (W^T W)^{-1/2}` on `G_inner`.
+/// 3. Final refit on `fit + λ-val`, polar semi-orthogonalization, output-space `256-D` span
+///    energy check, and FP16 quantization applied BEFORE held-out evaluation so the stamped
+///    `RosettaGateReceipt` truthfully certifies the exact bytes written to disk.
 pub fn fit_rosetta_v2(
     source: &[Vec<f32>],
     target: &[Vec<f32>],
@@ -1012,7 +1228,7 @@ pub fn fit_rosetta_v2(
         Ok(out)
     };
 
-    // 3. Nested λ selection via kernel trick on inner_fit / inner_val.
+    // 3. Nested λ selection via kernel trick + polar factor M = A^T G_inner A on inner_fit / inner_val.
     let mu_inner = compute_mean(&inner_fit_idx);
     let x_inner_fit = center_norm(&inner_fit_idx, &mu_inner)?;
     let x_inner_val = center_norm(&inner_val_idx, &mu_inner)?;
@@ -1037,17 +1253,28 @@ pub fn fit_rosetta_v2(
         let Ok(a) = cholesky_solve(&g_reg, &y_inner_flat, ni, dst_dim) else {
             continue;
         };
+        // Exact Gram matrix M = W^T W = A^T G_inner A without forming d x k matrix W.
+        let ga = matmul(&g_inner, ni, ni, &a, dst_dim);
+        let mut m = vec![0.0f64; dst_dim * dst_dim];
+        for r in 0..dst_dim {
+            for c in 0..=r {
+                let mut s = 0.0f64;
+                for k in 0..ni {
+                    s += a[k * dst_dim + r] * ga[k * dst_dim + c];
+                }
+                m[r * dst_dim + c] = s;
+                m[c * dst_dim + r] = s;
+            }
+        }
+        let Ok(m_inv_sqrt) = sym_inv_sqrt(&m, dst_dim, 1e-12) else {
+            continue;
+        };
+        let raw_preds = matmul(&k_inner_val, nv_in, ni, &a, dst_dim);
+        let polar_preds = matmul(&raw_preds, nv_in, dst_dim, &m_inv_sqrt, dst_dim);
         let mut preds = Vec::with_capacity(nv_in);
         for vi in 0..nv_in {
-            let k_row = &k_inner_val[vi * ni..(vi + 1) * ni];
-            let mut yhat = vec![0.0f64; dst_dim];
-            for (k, &kv) in k_row.iter().enumerate() {
-                let a_row = &a[k * dst_dim..(k + 1) * dst_dim];
-                for (dst, &av) in yhat.iter_mut().zip(a_row.iter()) {
-                    *dst += kv * av;
-                }
-            }
-            if let Ok(u) = unit_normalize_f64(&yhat) {
+            let row = &polar_preds[vi * dst_dim..(vi + 1) * dst_dim];
+            if let Ok(u) = unit_normalize_f64(row) {
                 preds.push(u.into_iter().map(|x| x as f32).collect());
             } else {
                 preds.push(vec![0.0f32; dst_dim]);
@@ -1062,7 +1289,8 @@ pub fn fit_rosetta_v2(
         }
     }
 
-    // 4. Final refit on fit_total (fit + inner λ-val) with FP32 x_mean & FP16-rounded weights.
+    // 4. Final refit on fit_total (fit + inner λ-val) with polar semi-orthogonalization,
+    // FP32 x_mean, and FP16-rounded weights.
     let mu_fit_64 = compute_mean(&fit_total_idx);
     let x_mean_f32: Vec<f32> = mu_fit_64.iter().map(|&v| v as f32).collect();
     let mu_fit_eff: Vec<f64> = x_mean_f32.iter().map(|&v| f64::from(v)).collect();
@@ -1072,9 +1300,7 @@ pub fn fit_rosetta_v2(
     let y_val: Vec<Vec<f64>> = val_idx.iter().map(|&i| y_all[i].clone()).collect();
 
     let g_fit = compute_gram_symmetric(&x_fit);
-    let k_val = compute_cross_gram(&x_val, &x_fit);
-    let (effective_rank, val_span_energy) =
-        pivoted_cholesky_rank_and_span(&g_fit, &k_val, n_fit_total, n_val, 1e-4);
+    let (effective_rank, _) = pivoted_cholesky_rank_and_span(&g_fit, &[], n_fit_total, 0, 1e-4);
 
     let mut g_reg = g_fit;
     for i in 0..n_fit_total {
@@ -1085,9 +1311,9 @@ pub fn fit_rosetta_v2(
         y_fit_flat.extend_from_slice(yi);
     }
     let a = cholesky_solve(&g_reg, &y_fit_flat, n_fit_total, dst_dim)?;
-    let mut w_f16_rounded = Vec::with_capacity(dst_dim * src_dim);
+    let mut w_rm = vec![0.0f64; dst_dim * src_dim];
     for j in 0..dst_dim {
-        let mut row = vec![0.0f64; src_dim];
+        let row = &mut w_rm[j * src_dim..(j + 1) * src_dim];
         for (k, xk) in x_fit.iter().enumerate() {
             let akj = a[k * dst_dim + j];
             if akj == 0.0 {
@@ -1097,12 +1323,38 @@ pub fn fit_rosetta_v2(
                 *dst += akj * xki;
             }
         }
-        for v in row {
-            w_f16_rounded.push(round_f32_through_f16(v as f32)?);
-        }
+    }
+    let w_polar = polar_semi_orthogonalize(&w_rm, src_dim, dst_dim)?;
+
+    // Compute held-out span energy in the projected `dst_dim` (256-D) Hub output space
+    // so wider spines (2560/4096/5120) are never penalized for ambient nullspace while
+    // low-rank output collapse (e.g. rank-64) is still caught cleanly.
+    let project_f64 = |xs: &[Vec<f64>]| -> Vec<Vec<f64>> {
+        xs.iter()
+            .map(|x| {
+                let mut z = vec![0.0f64; dst_dim];
+                for (j, zj) in z.iter_mut().enumerate() {
+                    let row = &w_polar[j * src_dim..(j + 1) * src_dim];
+                    let mut s = 0.0f64;
+                    for (&wji, &xi) in row.iter().zip(x.iter()) {
+                        s += wji * xi;
+                    }
+                    *zj = s;
+                }
+                z
+            })
+            .collect()
+    };
+    let z_fit = project_f64(&x_fit);
+    let z_val = project_f64(&x_val);
+    let val_span_energy = output_span_energy(&z_fit, &z_val, dst_dim, 1e-4);
+
+    let mut w_f16_rounded = Vec::with_capacity(dst_dim * src_dim);
+    for v in w_polar {
+        w_f16_rounded.push(round_f32_through_f16(v as f32)?);
     }
 
-    // 5. Evaluate exact serialized FP16 map on the strictly untouched held-out test split.
+    // 5. Evaluate exact serialized FP16 polar map on the strictly untouched held-out test split.
     let provisional = RosettaMapV2::new(
         src_dim,
         dst_dim,
@@ -1154,4 +1406,173 @@ pub fn fit_rosetta_v2(
         WeightFormat::F16,
         receipt,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lcg(seed: &mut u64) -> f64 {
+        *seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((*seed >> 11) as f64) / ((1u64 << 53) as f64) * 2.0 - 1.0
+    }
+
+    fn gram_err_fro(w_rm: &[f64], src_dim: usize, dst_dim: usize) -> f64 {
+        let mut sq = 0.0f64;
+        for a in 0..dst_dim {
+            let ra = &w_rm[a * src_dim..(a + 1) * src_dim];
+            for b in 0..dst_dim {
+                let rb = &w_rm[b * src_dim..(b + 1) * src_dim];
+                let dot: f64 = ra.iter().zip(rb.iter()).map(|(&x, &y)| x * y).sum();
+                let target = if a == b { 1.0 } else { 0.0 };
+                let diff = dot - target;
+                sq += diff * diff;
+            }
+        }
+        sq.sqrt()
+    }
+
+    #[test]
+    fn polar_semi_orthogonal_exact_orthonormality_and_cosine_preservation() {
+        let dst_dim = 256usize;
+        for src_dim in [512usize, 1024usize] {
+            let mut seed = 0xdead_beef_cafe_0000u64 + src_dim as u64;
+            // Intentionally anisotropic row scales (100x spread) mimicking dual-Ridge squashing.
+            let mut w_rm = vec![0.0f64; dst_dim * src_dim];
+            for r in 0..dst_dim {
+                let scale = 0.05 + 10.0 * (r as f64 / dst_dim as f64).powi(2);
+                let row = &mut w_rm[r * src_dim..(r + 1) * src_dim];
+                for v in row.iter_mut() {
+                    *v = lcg(&mut seed) * scale;
+                }
+            }
+            let w_polar = polar_semi_orthogonalize(&w_rm, src_dim, dst_dim).unwrap();
+            let err = gram_err_fro(&w_polar, src_dim, dst_dim);
+            assert!(
+                err < 1e-8,
+                "src_dim={src_dim}: ||W_polar^T W_polar - I_256||_F = {err:.3e} >= 1e-8"
+            );
+
+            // Out-of-domain vectors strictly inside span(W_polar): cosine must be preserved exactly.
+            let project = |w: &[f64], x: &[f64]| -> Vec<f64> {
+                (0..dst_dim)
+                    .map(|r| {
+                        w[r * src_dim..(r + 1) * src_dim]
+                            .iter()
+                            .zip(x.iter())
+                            .map(|(&a, &b)| a * b)
+                            .sum()
+                    })
+                    .collect()
+            };
+            let mut u = vec![0.0f64; src_dim];
+            let mut v = vec![0.0f64; src_dim];
+            for r in [3usize, 17, 64, 199, 250] {
+                let cu = lcg(&mut seed);
+                let cv = lcg(&mut seed);
+                for i in 0..src_dim {
+                    u[i] += cu * w_polar[r * src_dim + i];
+                    v[i] += cv * w_polar[r * src_dim + i];
+                }
+            }
+            let cos = |a: &[f64], b: &[f64]| -> f64 {
+                let dot: f64 = a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum();
+                let na: f64 = a.iter().map(|x| x * x).sum::<f64>().sqrt();
+                let nb: f64 = b.iter().map(|x| x * x).sum::<f64>().sqrt();
+                dot / (na * nb)
+            };
+            let c_in = cos(&u, &v);
+            let c_polar = cos(&project(&w_polar, &u), &project(&w_polar, &v));
+            assert!(
+                (c_in - c_polar).abs() < 1e-10,
+                "src_dim={src_dim}: polar cosine distorted {c_in} -> {c_polar}"
+            );
+        }
+    }
+
+    #[test]
+    fn polar_semi_orthogonal_rank_deficient_small_dims() {
+        let dst_dim = 256usize;
+        for src_dim in [8usize, 64usize] {
+            let mut seed = 0x1122_3344_5566_7788u64 + src_dim as u64;
+            let mut w_rm = vec![0.0f64; dst_dim * src_dim];
+            for v in &mut w_rm {
+                *v = lcg(&mut seed);
+            }
+            let w_polar = polar_semi_orthogonalize(&w_rm, src_dim, dst_dim).unwrap();
+            assert!(w_polar.iter().all(|v| v.is_finite()), "NaN/Inf for d={src_dim}");
+            // For d < 256, W_polar^T W_polar is a rank-d projector with trace(W_polar^T W_polar) == d.
+            let trace: f64 = (0..dst_dim)
+                .map(|r| {
+                    w_polar[r * src_dim..(r + 1) * src_dim]
+                        .iter()
+                        .map(|x| x * x)
+                        .sum::<f64>()
+                })
+                .sum();
+            assert!(
+                (trace - src_dim as f64).abs() < 1e-8,
+                "d={src_dim}: expected projector trace {src_dim}, got {trace}"
+            );
+        }
+    }
+
+    #[test]
+    fn wide_model_2560_output_span_energy_gate_passes_while_rank64_fails() {
+        let n = 1024usize;
+        let src_dim = 2560usize;
+        let mut seed = 0x4b4b_2560_1024_0001u64;
+        let hub = load_hub_anchors_f16().unwrap();
+        let mut src_wide = Vec::with_capacity(n);
+        for row in &hub {
+            let mut x = vec![0.0f32; src_dim];
+            for (j, &hv) in row.iter().enumerate() {
+                x[j] = hv + 0.01 * (lcg(&mut seed) as f32);
+            }
+            src_wide.push(x);
+        }
+        let wide_map = fit_rosetta_v2(
+            &src_wide,
+            &hub,
+            "model:wide2560:L12".into(),
+            "hub:qwen3_4b_l12".into(),
+        )
+        .unwrap();
+        let wr = wide_map.receipt();
+        assert!(
+            wr.val_span_energy >= 0.95,
+            "wide 2560-D model must pass output-space span energy >= 0.95: {wr:?}"
+        );
+        assert!(wr.verified, "wide 2560-D aligned model must verify true: {wr:?}");
+        assert!(wr.val_top1 >= 0.95 && wr.val_margin >= 0.50);
+
+        // Rank-64 underdetermined 2560-D model MUST still fail!
+        let basis: Vec<Vec<f32>> = (0..64)
+            .map(|_| (0..src_dim).map(|_| lcg(&mut seed) as f32).collect())
+            .collect();
+        let src_r64: Vec<Vec<f32>> = (0..n)
+            .map(|_| {
+                let mut x = vec![0.0f32; src_dim];
+                for b in &basis {
+                    let c = lcg(&mut seed) as f32;
+                    for (xi, &bi) in x.iter_mut().zip(b.iter()) {
+                        *xi += c * bi;
+                    }
+                }
+                x
+            })
+            .collect();
+        let r64_map = fit_rosetta_v2(
+            &src_r64,
+            &hub,
+            "model:r64_2560:L12".into(),
+            "hub:qwen3_4b_l12".into(),
+        )
+        .unwrap();
+        let rr = r64_map.receipt();
+        assert!(!rr.verified, "rank-64 2560-D model MUST fail gate: {rr:?}");
+        assert!(rr.effective_rank <= 64, "expected rank <= 64, got {}", rr.effective_rank);
+    }
 }

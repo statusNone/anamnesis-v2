@@ -30,6 +30,7 @@ pub struct Config {
     pub telemetry_path: Option<PathBuf>,
     pub wsig_layer_pinned: bool,
     pub hybrid_lexical: bool,
+    pub rosetta: bool,
     pub gates: BTreeMap<String, toml::GateSettings>,
 }
 
@@ -211,10 +212,15 @@ impl Config {
             }
         };
         let wsig_layer_pinned = settings.wsig_layer_pinned.unwrap_or(false);
-        let hybrid_lexical = settings
-            .retrieval
+        let retrieval = settings.retrieval;
+        let hybrid_lexical = retrieval
+            .as_ref()
             .and_then(|r| r.hybrid_lexical)
             .unwrap_or(true);
+        let rosetta = retrieval
+            .as_ref()
+            .and_then(|r| r.rosetta)
+            .unwrap_or(false);
         for (name, gate) in &settings.gates {
             loom::validate_gate_name(name)
                 .and_then(|()| loom::MemoryGate::from_settings(gate).map(|_| ()).map_err(|e| e.to_string()))
@@ -240,6 +246,7 @@ impl Config {
             telemetry_path,
             wsig_layer_pinned,
             hybrid_lexical,
+            rosetta,
             gates: settings.gates,
         })
     }

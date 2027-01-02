@@ -202,6 +202,8 @@ pub struct Engine {
     pub tabs: ViewportTabSet,
     pub(super) tab_pointers: BTreeMap<String, PackPointerId>,
     pub sources: Vec<(std::path::PathBuf, bool)>,
+    /// Runtime bank mounts added via `ctl ingest --bank` so `ctl model` replays them (M13).
+    pub runtime_bank_mounts: Vec<(std::path::PathBuf, String)>,
     pub kv: FoveaKv,
     // Field order invariant: `kv` and `compass` MUST precede `_backend_lib` so
     // `FoveaKv::drop` and `CompassSession::drop` always run before `LoadedBackendLib::drop` (`dlclose`).
@@ -307,7 +309,7 @@ impl Engine {
     }
 
     pub fn refresh_compass_landmarks(&mut self) {
-        let Some(rt) = self.lib.bank_runtime.as_ref() else {
+        let Some(rt) = self.lib.bank_runtimes.values().next() else {
             return;
         };
         if rt.active_centroids.is_empty() {
@@ -356,37 +358,45 @@ impl Engine {
             return;
         };
         let mounted = !mount.skipped && !mount.pages.is_empty();
-        let (bank_label, basin_id, wpk_norm, csls_score, z_score, mut ema_cos, gaze_score, energy_dustbin) =
-            if let Some(t) = telem_snapshot {
-                let bank = if t.bank.is_empty() {
-                    mount
-                        .pages
-                        .first()
-                        .and_then(|p| p.split(':').next())
-                        .unwrap_or("none")
-                        .to_owned()
-                } else {
-                    t.bank
-                };
-                (
-                    bank,
-                    t.basin_id,
-                    t.wpk_norm,
-                    t.csls_score,
-                    t.z_score,
-                    t.ema_cos,
-                    t.gaze_score,
-                    t.energy_dustbin,
-                )
-            } else {
-                let bank = mount
+        let (
+            bank_label,
+            basin_id,
+            wpk_norm,
+            csls_score,
+            z_score,
+            mut ema_cos,
+            identifier_coverage,
+            void_score,
+        ) = if let Some(t) = telem_snapshot {
+            let bank = if t.bank.is_empty() {
+                mount
                     .pages
                     .first()
                     .and_then(|p| p.split(':').next())
                     .unwrap_or("none")
-                    .to_owned();
-                (bank, None, 0.0, 0.0, -mount.void, 0.0, 0.0, mount.void)
+                    .to_owned()
+            } else {
+                t.bank
             };
+            (
+                bank,
+                t.basin_id,
+                t.wpk_norm,
+                t.csls_score,
+                t.z_score,
+                t.ema_cos,
+                t.identifier_coverage,
+                t.void_score.or(Some(mount.void)),
+            )
+        } else {
+            let bank = mount
+                .pages
+                .first()
+                .and_then(|p| p.split(':').next())
+                .unwrap_or("none")
+                .to_owned();
+            (bank, None, 0.0, 0.0, -mount.void, 0.0, None, Some(mount.void))
+        };
         let mut resolved_basin = basin_id;
         if let Some(hit) = compass_hit {
             if hit.topic_score.is_finite() && hit.topic_score > -1e8 {
@@ -395,9 +405,9 @@ impl Engine {
             if resolved_basin.is_none() && hit.topic_id != u32::MAX {
                 resolved_basin = self
                     .lib
-                    .bank_runtime
-                    .as_ref()
-                    .and_then(|r| {
+                    .bank_runtimes
+                    .values()
+                    .find_map(|r| {
                         r.basins
                             .iter()
                             .filter(|b| b.status == anamnesis_v2::BasinStatus::Active)
@@ -414,8 +424,8 @@ impl Engine {
             csls_score,
             z_score,
             ema_cos,
-            gaze_score,
-            energy_dustbin,
+            gaze_score: 0.0,
+            energy_dustbin: 0.0,
             mounted,
             outcome: if mount.skipped {
                 "skipped".into()
@@ -425,7 +435,7 @@ impl Engine {
                 "unmounted".into()
             },
         };
-        let _ = log.append(&rec);
+        let _ = log.append_truthful(&rec, identifier_coverage, void_score);
     }
     pub fn open(opts: Options) -> Result<Self> {
         let using_backend_lib = opts.backend_lib.is_some();
@@ -566,9 +576,7 @@ impl Engine {
         for pack in &opts.packs {
             lib.pack(Path::new(pack))?;
         }
-        for sel in &opts.banks {
-            lib.bank_selector(sel, opts.bank_file.as_deref())?;
-        }
+        lib.bank_selectors(&opts.banks, opts.bank_file.as_deref())?;
         // If no explicit --bank-file / [bank].file was set, derive active bank_file from
         // the first `--bank <file.bank[#node]>` selector so live `ctl ingest` unifies cleanly.
         let mut opts = opts;
@@ -716,10 +724,12 @@ impl Engine {
         // Attach Fovea Compass v2.4 on both `--backend-lib` plugins and native `libfovea_kv.so`,
         // immediately loading identity 256x256 FP16 W_PK so real `libfovea_kv.so` accepts `eval_host`.
         let max_lm = lib
-            .bank_runtime
-            .as_ref()
-            .map(|r| r.active_centroids.len().clamp(16, 65536))
-            .unwrap_or(64) as i32;
+            .bank_runtimes
+            .values()
+            .map(|r| r.active_centroids.len())
+            .max()
+            .unwrap_or(0)
+            .clamp(16, 65536) as i32;
         let proj_dim = anamnesis_v2::BANK_V2_WPK_DIM as i32;
         let mut compass = match slot.raw_lib_handle() {
             Some(handle) => {
@@ -733,7 +743,7 @@ impl Engine {
                 compass = None;
             }
         }
-        if let (Some(comp), Some(rt)) = (compass.as_mut(), lib.bank_runtime.as_ref()) {
+        if let (Some(comp), Some(rt)) = (compass.as_mut(), lib.bank_runtimes.values().next()) {
             if !rt.active_centroids.is_empty() {
                 let mut flat_f16 = Vec::with_capacity(
                     rt.active_centroids.len() * anamnesis_v2::BANK_V2_WPK_DIM,
@@ -765,6 +775,7 @@ impl Engine {
             tabs: ViewportTabSet::default(),
             tab_pointers: BTreeMap::new(),
             sources: Vec::new(),
+            runtime_bank_mounts: Vec::new(),
             assistant_prefix,
             last_sink_text: Some(initial_sink),
             kv,
@@ -792,6 +803,8 @@ impl Engine {
         budget: u32,
         emit: impl FnMut(&str) -> Result<()>,
     ) -> Result<Answer> {
+        // M18: Clear stale telemetry snapshot before every request.
+        self.lib.last_read_telemetry = None;
         let answer = self.generate(messages, tools, budget, None, emit);
         let reset = self.kv.stream_reset();
         let (answer, _) = match answer {
@@ -818,6 +831,8 @@ impl Engine {
         gate: &MemoryGate,
         emit: impl FnMut(&str) -> Result<()>,
     ) -> Result<(Answer, GateReport)> {
+        // M18: Clear stale telemetry snapshot before every request.
+        self.lib.last_read_telemetry = None;
         let res = self.generate(messages, tools, budget, Some(gate), emit);
         let reset = self.kv.stream_reset();
         let clear = self.clear_pool();
@@ -845,6 +860,8 @@ impl Engine {
         gate: &MemoryGate,
         mut emit: impl FnMut(usize, &str, &[StepLogprob], Option<&'static str>) -> Result<()>,
     ) -> Result<RawCompletion> {
+        // M18: Clear stale telemetry snapshot before every request.
+        self.lib.last_read_telemetry = None;
         let res = self.complete_raw_inner(req, gate, &mut emit);
         let reset = self.kv.stream_reset();
         let clear = self.clear_pool();

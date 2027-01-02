@@ -231,6 +231,7 @@ pub fn execute(e: &mut Engine, c: &Config, cmd: &str, body: &J) -> Result<J> {
         }
         "find" => {
             let q = string("query")?;
+            e.lib.last_read_telemetry = None;
             let (hits, sig, refreshed) = e.lib.rank_with_refresh(&mut e.kv, q)?;
             let skipped = e.lib.pin.is_none() && (hits.is_empty() || sig.is_void(-0.15));
             let telem_mount = super::catalog::Mounts {
@@ -359,6 +360,13 @@ pub fn execute(e: &mut Engine, c: &Config, cmd: &str, body: &J) -> Result<J> {
             drop(bank);
 
             let (pack_id, _doc_count) = e.lib.mount_bank_leaf_refresh(&bank_path, &leaf_id)?;
+            if !e
+                .runtime_bank_mounts
+                .iter()
+                .any(|(bp, lid)| bp == &bank_path && lid == &leaf_id)
+            {
+                e.runtime_bank_mounts.push((bank_path.clone(), leaf_id.clone()));
+            }
             e.refresh_compass_landmarks();
             let ingested = report.added.saturating_add(report.updated);
             J::obj(vec![
@@ -392,7 +400,12 @@ pub fn execute(e: &mut Engine, c: &Config, cmd: &str, body: &J) -> Result<J> {
             for (p, dir) in &e.sources {
                 next.lib.ingest(&mut next.kv, p, *dir)?;
             }
+            for (bp, lid) in &e.runtime_bank_mounts {
+                let _ = next.lib.mount_bank_leaf_refresh(bp, lid)?;
+            }
+            next.refresh_compass_landmarks();
             next.sources = e.sources.clone();
+            next.runtime_bank_mounts = e.runtime_bank_mounts.clone();
             next.tabs = e.tabs.clone();
             next.tab_pointers = e.tab_pointers.clone();
             next.turns = e.turns;

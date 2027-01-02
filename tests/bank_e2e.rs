@@ -317,7 +317,7 @@ fn bank_session_leaf_and_legacy_pack_backcompat_e2e() -> Result<()> {
         ],
     )?;
 
-    // Query the session turn -> mounts devchat:dev.jsonl@SHARP cleanly with lines 1-2 of 2.
+    // Query the session turn -> mounts strictly that single turn (H3 fixed: "line 1 of 2", not all lines).
     let r_sess = post(
         &addr,
         "/v1/chat/completions",
@@ -325,7 +325,7 @@ fn bank_session_leaf_and_legacy_pack_backcompat_e2e() -> Result<()> {
     )?;
     assert!(r_sess.starts_with("HTTP/1.1 200 "), "sess query failed: {r_sess}");
     assert!(r_sess.contains("devchat:dev.jsonl@SHARP"), "r_sess={r_sess}");
-    assert!(r_sess.contains("lines 1-2 of 2"), "expected session line header: {r_sess}");
+    assert!(r_sess.contains("line 1 of 2"), "expected exact single-turn line header: {r_sess}");
 
     stop_server(srv)?;
     Ok(())

@@ -6,7 +6,7 @@ use super::{
 };
 use super::{
     engine::{Engine, Messages},
-    json::{parse_json, JsonValue as J, MAX_JSON_BYTES},
+    json::{parse_json, JsonValue as J},
     loom, scratch, Result,
 };
 use std::{
@@ -84,7 +84,9 @@ fn http_token(token: &str) -> bool {
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || c == 96 || b"!#$%&'*+-.^_|~".contains(&c))
 }
+#[cfg(test)]
 fn read_request(s: &mut TcpStream) -> std::result::Result<Request, u16> {
+    use super::json::MAX_JSON_BYTES;
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut data = Vec::new();
     let mut buf = [0; 8192];
@@ -246,17 +248,34 @@ fn chat(body: &[u8], max: u32, base_model: &str, loom_enabled: bool) -> std::res
         .and_then(J::as_array)
         .ok_or_else(|| (400u16, "messages array required".into()))?
     {
-        let role = m
+        let raw_role = m
             .get("role")
             .and_then(J::as_str)
             .ok_or_else(|| (400u16, "role required".into()))?;
-        if !matches!(role, "system" | "assistant" | "user" | "tool") {
-            return Err((400, "unsupported role".into()));
-        }
+        let role = match raw_role {
+            "developer" => "system",
+            "system" | "assistant" | "user" | "tool" => raw_role,
+            _ => return Err((400, "unsupported role".into())),
+        };
         let mut text = match m.get("content") {
             Some(J::Str(s)) => s.clone(),
+            Some(J::Array(parts)) => {
+                let mut acc = String::new();
+                for part in parts {
+                    let ty = part.get("type").and_then(J::as_str).unwrap_or("");
+                    if ty != "text" {
+                        return Err((400, "only text content parts are supported".into()));
+                    }
+                    let t = part
+                        .get("text")
+                        .and_then(J::as_str)
+                        .ok_or_else(|| (400u16, "text content part requires string text".into()))?;
+                    acc.push_str(t);
+                }
+                acc
+            }
             Some(J::Null) | None if role == "assistant" => String::new(),
-            _ => return Err((400, "string content required".into())),
+            _ => return Err((400, "string or text-array content required".into())),
         };
         if let Some(calls) = m
             .get("tool_calls")
@@ -303,8 +322,43 @@ fn chat(body: &[u8], max: u32, base_model: &str, loom_enabled: bool) -> std::res
         .map(|s| s.as_bool().ok_or((400u16, "stream must be boolean".into())))
         .transpose()?
         .unwrap_or(false);
-    let budget = req
-        .get("max_tokens")
+    if let Some(t) = req.get("temperature").filter(|v| !matches!(v, J::Null)) {
+        let f = t
+            .as_f64()
+            .filter(|x| x.is_finite() && *x >= 0.0)
+            .ok_or((400u16, "temperature must be a finite number >= 0.0".into()))?;
+        let tf = f as f32;
+        if !tf.is_finite() || tf < 0.0 {
+            return Err((400u16, "temperature out of range".into()));
+        }
+    }
+    if let Some(p) = req.get("top_p").filter(|v| !matches!(v, J::Null)) {
+        let f = p
+            .as_f64()
+            .filter(|x| x.is_finite() && *x > 0.0 && *x <= 1.0)
+            .ok_or((400u16, "top_p must be in (0.0, 1.0]".into()))?;
+        let pf = f as f32;
+        if !pf.is_finite() || !(pf > 0.0 && pf <= 1.0) {
+            return Err((400u16, "top_p out of range".into()));
+        }
+    }
+    if let Some(stop_v) = req.get("stop").filter(|v| !matches!(v, J::Null)) {
+        match stop_v {
+            J::Str(s) if !s.is_empty() && !s.contains('\0') => {}
+            J::Array(arr)
+                if arr.len() <= 16
+                    && arr
+                        .iter()
+                        .all(|item| item.as_str().is_some_and(|s| !s.is_empty() && !s.contains('\0'))) => {}
+            _ => return Err((400u16, "stop must be a non-empty string or array of up to 16 non-empty strings".into())),
+        }
+    }
+    let budget_field = if req.get("max_completion_tokens").is_some_and(|v| !matches!(v, J::Null)) {
+        req.get("max_completion_tokens")
+    } else {
+        req.get("max_tokens")
+    };
+    let budget = budget_field
         .filter(|value| !matches!(value, J::Null))
         .map(|n| {
             n.as_u64()
@@ -466,6 +520,10 @@ fn handle_gate_preview(
             ("available_count", J::uint(report.available_count as u64)),
             ("blocked_count", J::uint(report.blocked_count as u64)),
             (
+                "unmatched_deny",
+                J::arr(report.unmatched_deny.iter().map(J::str).collect()),
+            ),
+            (
                 "valid_mounts",
                 J::arr(report.valid_mounts.iter().map(J::str).collect()),
             ),
@@ -506,7 +564,11 @@ fn handle_completions(
     }
     let parsed = (|| -> Result<(loom::CompletionRequest, loom::MemoryGate, String)> {
         let body = parse_json(std::str::from_utf8(&req.body)?)?;
-        let c = loom::parse_completion_request(&body, e.opts.max_tokens)?;
+        let mut c = loom::parse_completion_request(&body, e.opts.max_tokens)?;
+        // Enforce one consistent server `--max-tokens` cap policy across both endpoints (M17).
+        if c.max_tokens > e.opts.max_tokens {
+            c.max_tokens = e.opts.max_tokens;
+        }
         if e.backend_lib_display().is_some() && c.temperature > 1e-6 {
             return Err(
                 "callback backends currently support greedy sampling only (pass temperature: 0)"
@@ -681,18 +743,14 @@ fn handle_completions(
     }
     response(s, 200, J::obj(fields))
 }
-fn handle(
+fn dispatch_request(
     e: &mut Engine,
     config: &Config,
     bind: std::net::SocketAddr,
     s: &mut TcpStream,
+    req: Request,
     id: u64,
 ) -> Result<()> {
-    s.set_write_timeout(Some(Duration::from_secs(2)))?;
-    let req = match read_request(s) {
-        Ok(r) => r,
-        Err(code) => return error(s, code, "invalid or unsupported HTTP framing"),
-    };
     if let Some(cmd) = req.path.strip_prefix("/v1/anamnesis/") {
         if let Err((code, msg)) = control_gate(
             bind,
@@ -761,6 +819,15 @@ fn handle(
             return error(s, 405, "method not allowed")
         }
         _ => return error(s, 404, "unknown path"),
+    }
+    // M7: Enforce loopback Host, browser Origin, and application/json on ALL POST routes
+    // of a loopback listener — including plain /v1/chat/completions without `"anamnesis":{}`.
+    if !e.opts.allow_remote && bind.ip().is_loopback() {
+        if let Err((code, msg)) =
+            loom_request_guard(bind, e.opts.allow_remote, &req.control_headers, !req.body.is_empty())
+        {
+            return error(s, code, msg);
+        }
     }
     let c = match chat(&req.body, e.opts.max_tokens, &e.opts.model, e.opts.loom) {
         Ok(c) => c,
@@ -999,7 +1066,97 @@ fn handle(
         ]),
     )
 }
+fn is_transient_accept_err(err: &std::io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(23 | 24 | 71 | 103 | 104 | 110)
+    ) || matches!(
+        err.kind(),
+        ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset | ErrorKind::TimedOut
+    )
+}
+fn parse_buffered_request(data: &[u8]) -> std::result::Result<Option<Request>, u16> {
+    let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return if data.len() > 16384 {
+            Err(400)
+        } else {
+            Ok(None)
+        };
+    };
+    if end > 16384 {
+        return Err(400);
+    }
+    let header = std::str::from_utf8(&data[..end]).map_err(|_| 400u16)?;
+    let mut lines = header.split("\r\n");
+    let first = lines.next().ok_or(400u16)?;
+    let mut parts = first.split(' ');
+    let method = parts.next().ok_or(400u16)?;
+    let path = parts.next().ok_or(400u16)?;
+    let version = parts.next().ok_or(400u16)?;
+    if parts.next().is_some()
+        || !matches!(version, "HTTP/1.1" | "HTTP/1.0")
+        || !http_token(method)
+        || !path.starts_with('/')
+        || path.contains('\0')
+    {
+        return Err(400);
+    }
+    let mut length = None;
+    let mut content_type = None;
+    let mut hosts = 0usize;
+    let mut local_host = false;
+    let mut browser = false;
+    for line in lines {
+        let (k, v) = line.split_once(':').ok_or(400u16)?;
+        if !http_token(k) {
+            return Err(400);
+        }
+        let v = v.trim();
+        if k.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(400);
+        } else if k.eq_ignore_ascii_case("content-length") {
+            if length.is_some() || !v.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(400);
+            }
+            let n = v.parse::<usize>().map_err(|_| 400u16)?;
+            if n > 4 << 20 {
+                return Err(413);
+            }
+            length = Some(n);
+        } else if k.eq_ignore_ascii_case("content-type") {
+            if content_type.is_some() {
+                return Err(400);
+            }
+            content_type = Some(json_media_type(v));
+        } else if k.eq_ignore_ascii_case("host") {
+            hosts += 1;
+            local_host = loopback_host(v);
+        } else if k.eq_ignore_ascii_case("origin")
+            || k.eq_ignore_ascii_case("sec-fetch-site")
+            || k.eq_ignore_ascii_case("sec-fetch-mode")
+            || k.eq_ignore_ascii_case("sec-fetch-dest")
+        {
+            browser = true;
+        }
+    }
+    let need = length.unwrap_or(0);
+    let body_start = end + 4;
+    if data.len() < body_start + need {
+        return Ok(None);
+    }
+    Ok(Some(Request {
+        control_headers: ControlHeaders {
+            local_host: hosts == 1 && local_host,
+            browser,
+            json: content_type,
+        },
+        method: method.into(),
+        path: path.into(),
+        body: data[body_start..body_start + need].to_vec(),
+    }))
+}
 pub fn serve(e: &mut Engine, config: &Config) -> Result<()> {
+    const MAX_PENDING: usize = 32;
     unsafe {
         signal(2, stop);
         signal(15, stop);
@@ -1008,20 +1165,97 @@ pub fn serve(e: &mut Engine, config: &Config) -> Result<()> {
     listener.set_nonblocking(true)?;
     eprintln!("listening on {}", listener.local_addr()?);
     let bind = listener.local_addr()?;
-    let mut id = 0;
+    let mut id = 0u64;
+    let mut pending: Vec<(TcpStream, Vec<u8>, Instant)> = Vec::new();
     while !STOP.load(Ordering::Relaxed) {
-        match listener.accept() {
-            Ok((mut s, _)) => {
-                id += 1;
-                if let Err(err) = handle(e, config, bind, &mut s, id) {
-                    eprintln!("request {id}: {err}");
+        // Accept any ready sockets without blocking so idle connections never stall /health (M16).
+        loop {
+            match listener.accept() {
+                Ok((s, _)) => {
+                    if pending.len() >= MAX_PENDING {
+                        let mut s = s;
+                        let _ = s.set_nonblocking(false);
+                        let _ = error(&mut s, 503, "too many pending connections");
+                        continue;
+                    }
+                    if s.set_nonblocking(true).is_ok() {
+                        pending.push((s, Vec::new(), Instant::now() + Duration::from_secs(3)));
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) if is_transient_accept_err(&err) => {
+                    eprintln!("warning: transient accept error: {err}");
+                    thread::sleep(Duration::from_millis(50));
+                    break;
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        let now = Instant::now();
+        let mut ready: Vec<(TcpStream, Request)> = Vec::new();
+        let mut keep: Vec<(TcpStream, Vec<u8>, Instant)> = Vec::with_capacity(pending.len());
+        let mut tmp = [0u8; 8192];
+        for (mut s, mut buf, deadline) in pending.drain(..) {
+            if now >= deadline {
+                let _ = s.set_nonblocking(false);
+                let _ = error(&mut s, 408, "request timeout");
+                continue;
+            }
+            let mut failed = false;
+            let mut eof = false;
+            loop {
+                match s.read(&mut tmp) {
+                    Ok(0) => {
+                        if buf.is_empty() {
+                            failed = true;
+                        }
+                        eof = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.len() > (4 << 20) + 16384 {
+                            let _ = s.set_nonblocking(false);
+                            let _ = error(&mut s, 413, "request too large");
+                            failed = true;
+                            break;
+                        }
+                    }
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        failed = true;
+                        break;
+                    }
                 }
             }
-            Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(10))
+            if failed {
+                continue;
             }
-            Err(err) if err.kind() == ErrorKind::Interrupted => {}
-            Err(err) => return Err(err.into()),
+            match parse_buffered_request(&buf) {
+                Ok(Some(req)) => ready.push((s, req)),
+                Ok(None) if eof => {}
+                Ok(None) => keep.push((s, buf, deadline)),
+                Err(code) => {
+                    let _ = s.set_nonblocking(false);
+                    let _ = error(&mut s, code, "invalid or unsupported HTTP framing");
+                }
+            }
+        }
+        pending = keep;
+        for (mut s, req) in ready {
+            id += 1;
+            let _ = s.set_nonblocking(false);
+            let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
+            if let Err(err) = dispatch_request(e, config, bind, &mut s, req, id) {
+                eprintln!("request {id}: {err}");
+            }
+        }
+        if pending.is_empty() {
+            thread::sleep(Duration::from_millis(10));
+        } else {
+            thread::sleep(Duration::from_millis(2));
         }
     }
     Ok(())
@@ -1056,6 +1290,40 @@ mod tests {
         }
         assert!(json_media_type("APPLICATION/JSON; charset=\"utf-8\""));
         assert!(!json_media_type("application/json, text/plain"));
+    }
+    #[test]
+    fn m17_chat_validates_openai_params_and_developer_role() {
+        // Negative temperature rejected (M17).
+        assert!(chat(
+            br#"{"messages":[{"role":"user","content":"hi"}],"temperature":-1}"#,
+            16,
+            "m",
+            false
+        )
+        .is_err());
+        // Invalid top_p rejected (M17).
+        assert!(chat(
+            br#"{"messages":[{"role":"user","content":"hi"}],"top_p":1.5}"#,
+            16,
+            "m",
+            false
+        )
+        .is_err());
+        // max_completion_tokens honored and clamped to server max (M17).
+        let c = chat(
+            br#"{"messages":[{"role":"developer","content":"Be brief."},{"role":"user","content":[{"type":"text","text":"hello"}]}],"max_completion_tokens":5,"stop":["END"]}"#,
+            16,
+            "m",
+            false,
+        )
+        .unwrap();
+        assert_eq!(c.budget, 5);
+        assert_eq!(c.messages[0], ("system".into(), "Be brief.".into()));
+        assert_eq!(c.messages[1], ("user".into(), "hello".into()));
+        // Transient accept errors backed off instead of killing serve loop (M16).
+        assert!(is_transient_accept_err(&std::io::Error::from_raw_os_error(24)));
+        assert!(is_transient_accept_err(&std::io::Error::from_raw_os_error(23)));
+        assert!(is_transient_accept_err(&std::io::Error::from_raw_os_error(104)));
     }
     #[test]
     fn bound_address_gate() -> Result<()> {

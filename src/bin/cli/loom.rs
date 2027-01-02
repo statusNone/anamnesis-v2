@@ -224,6 +224,7 @@ pub struct GatePatch {
 pub struct PageEntry {
     pub pack_id: String,
     pub pack_slug: Option<String>,
+    pub orig_bank_id: Option<String>,
     pub pointer_hex: String,
     pub pool_id: String,
     pub rel_path: String,
@@ -237,6 +238,10 @@ fn strip_ascii_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
         .then(|| &s[prefix.len()..])
 }
 
+fn matches_scoped_subpath(rel_path: &str, sub: &str) -> bool {
+    sub.is_empty() || rel_path == sub || (sub.ends_with('/') && rel_path.starts_with(sub))
+}
+
 impl PageEntry {
     #[cfg(test)]
     pub fn matches_pattern(&self, raw_pattern: &str) -> bool {
@@ -244,14 +249,21 @@ impl PageEntry {
     }
 
     /// Evaluate `raw_pattern` against `self`, treating any leading `<seg>/` that
-    /// matches any mounted pack's `pack_id` or `pack_slug` (ASCII case-insensitively)
-    /// strictly as a pack-scoped selector (never falling back to `self.rel_path`).
+    /// matches any mounted pack's `pack_id`, original `bank_id` (e.g. `hr.v2`), or `pack_slug`
+    /// (ASCII case-insensitively) strictly as a pack-scoped selector (never falling back to `self.rel_path`).
     pub fn matches_pattern_in(&self, raw_pattern: &str, pack_names: &[String]) -> bool {
         let pat = raw_pattern.trim();
         if pat.is_empty() {
             return false;
         }
         if pat.eq_ignore_ascii_case(&self.pack_id) {
+            return true;
+        }
+        if self
+            .orig_bank_id
+            .as_deref()
+            .is_some_and(|bid| pat.eq_ignore_ascii_case(bid))
+        {
             return true;
         }
         if self
@@ -268,33 +280,24 @@ impl PageEntry {
         {
             return true;
         }
-        if let Some(slug) = self.pack_slug.as_deref() {
-            if let Some(rest) = strip_ascii_prefix_ci(pat, slug) {
+        for scope in [
+            Some(self.pack_id.as_str()),
+            self.orig_bank_id.as_deref(),
+            self.pack_slug.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(rest) = strip_ascii_prefix_ci(pat, scope) {
                 if let Some(sub) = rest.strip_prefix(':') {
-                    if sub.is_empty()
-                        || self.rel_path == sub
-                        || (sub.ends_with('/') && self.rel_path.starts_with(sub))
-                    {
+                    if matches_scoped_subpath(&self.rel_path, sub) {
                         return true;
                     }
                 }
                 if let Some(sub) = rest.strip_prefix('/') {
-                    if sub.is_empty()
-                        || self.rel_path == sub
-                        || (sub.ends_with('/') && self.rel_path.starts_with(sub))
-                    {
+                    if matches_scoped_subpath(&self.rel_path, sub) {
                         return true;
                     }
-                }
-            }
-        }
-        if let Some(rest) = strip_ascii_prefix_ci(pat, &self.pack_id) {
-            if let Some(sub) = rest.strip_prefix(':') {
-                if sub.is_empty()
-                    || self.rel_path == sub
-                    || (sub.ends_with('/') && self.rel_path.starts_with(sub))
-                {
-                    return true;
                 }
             }
         }
@@ -303,6 +306,10 @@ impl PageEntry {
                 .iter()
                 .any(|name| head.eq_ignore_ascii_case(name))
                 || head.eq_ignore_ascii_case(&self.pack_id)
+                || self
+                    .orig_bank_id
+                    .as_deref()
+                    .is_some_and(|bid| head.eq_ignore_ascii_case(bid))
                 || self
                     .pack_slug
                     .as_deref()
@@ -495,6 +502,12 @@ pub fn validate_gate_name(name: &str) -> std::result::Result<(), String> {
 pub fn validate_pattern(s: &str, field: &str) -> Result<()> {
     if s.trim().is_empty() || s.chars().any(char::is_control) {
         return Err(format!("invalid empty or control-character entry in {field}").into());
+    }
+    if s.chars().any(|c| matches!(c, '*' | '?' | '[' | ']')) {
+        return Err(format!(
+            "unsupported glob wildcard in {field} pattern {s:?}; use an exact filename, pack id, or trailing '/' directory prefix"
+        )
+        .into());
     }
     Ok(())
 }
@@ -1113,6 +1126,7 @@ mod tests {
         PageEntry {
             pack_id: pack_id.into(),
             pack_slug: Some(slug.into()),
+            orig_bank_id: None,
             pointer_hex: hex.into(),
             pool_id: format!("{pack_id}_{hex}"),
             rel_path: rel.into(),
@@ -1158,6 +1172,7 @@ mod tests {
         let beta_alpha_sub = PageEntry {
             pack_id: "pack2".into(),
             pack_slug: Some("beta".into()),
+            orig_bank_id: None,
             pointer_hex: "cccc".into(),
             pool_id: "pack2_cccc".into(),
             rel_path: "alpha/secret.txt".into(),
@@ -1165,6 +1180,46 @@ mod tests {
             canonical_label: "pack2:alpha/secret.txt".into(),
         };
         assert!(!allow_alpha.permits(&beta_alpha_sub));
+
+        // H5: pack_id/<subpath> ("work/private/") and original dotted bank_id ("hr.v2") match strictly!
+        let work_priv = PageEntry {
+            pack_id: "work".into(),
+            pack_slug: Some("proj".into()),
+            orig_bank_id: Some("work".into()),
+            pointer_hex: "dddd".into(),
+            pool_id: "work_dddd".into(),
+            rel_path: "private/b.txt".into(),
+            full_path: "/tmp/proj/private/b.txt".into(),
+            canonical_label: "work:private/b.txt".into(),
+        };
+        let work_pub = PageEntry {
+            pack_id: "work".into(),
+            pack_slug: Some("proj".into()),
+            orig_bank_id: Some("work".into()),
+            pointer_hex: "eeee".into(),
+            pool_id: "work_eeee".into(),
+            rel_path: "public/a.txt".into(),
+            full_path: "/tmp/proj/public/a.txt".into(),
+            canonical_label: "work:public/a.txt".into(),
+        };
+        let hr_dotted = PageEntry {
+            pack_id: "hr_v2".into(),
+            pack_slug: Some("other".into()),
+            orig_bank_id: Some("hr.v2".into()),
+            pointer_hex: "ffff".into(),
+            pool_id: "hr_v2_ffff".into(),
+            rel_path: "salary.txt".into(),
+            full_path: "/tmp/other/salary.txt".into(),
+            canonical_label: "hr_v2:salary.txt".into(),
+        };
+        let pnames = vec!["work".into(), "proj".into(), "hr_v2".into(), "hr.v2".into(), "other".into()];
+        assert!(work_priv.matches_pattern_in("work/private/", &pnames));
+        assert!(!work_pub.matches_pattern_in("work/private/", &pnames));
+        assert!(hr_dotted.matches_pattern_in("hr.v2", &pnames));
+        assert!(hr_dotted.matches_pattern_in("hr.v2/salary.txt", &pnames));
+        assert!(validate_pattern("private/*", "deny").is_err());
+        assert!(validate_pattern("a?.txt", "deny").is_err());
+        assert!(validate_pattern("[ab].txt", "deny").is_err());
 
         // M3: ancestor directory "work/" outside pack root must NOT match
         let allow_ancestor = MemoryGate {

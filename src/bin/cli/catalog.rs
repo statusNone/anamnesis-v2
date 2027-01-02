@@ -93,6 +93,8 @@ pub struct BankMountMeta {
     pub root_path: PathBuf,
     pub exclude_globs: Vec<String>,
     pub kind: BankKind,
+    pub bank_file: PathBuf,
+    pub single_file_scope: Option<String>,
 }
 
 /// Real numeric readout from the latest query ranking pass (zero prose, zero placeholders).
@@ -104,8 +106,8 @@ pub struct LiveReadTelemetry {
     pub csls_score: f32,
     pub z_score: f32,
     pub ema_cos: f32,
-    pub gaze_score: f32,
-    pub energy_dustbin: f32,
+    pub identifier_coverage: Option<f32>,
+    pub void_score: Option<f32>,
     pub query_wpk256: [f32; anamnesis_v2::BANK_V2_WPK_DIM],
 }
 
@@ -124,7 +126,10 @@ pub struct Library {
     pub pin: Option<PackPointerId>,
     pub pack_roots: BTreeMap<String, PathBuf>,
     pub bank_meta: BTreeMap<String, BankMountMeta>,
-    pub bank_runtime: Option<anamnesis_v2::BankRuntimeIndex>,
+    /// Per-`.bank`-file runtime routing index (M10: prevents a second bank from overwriting the first).
+    pub bank_runtimes: BTreeMap<PathBuf, anamnesis_v2::BankRuntimeIndex>,
+    /// Deduplicates mounted bank leaves by `(canonical_bank_file, leaf_id) -> pack_id` (M9).
+    pub mounted_bank_leaves: BTreeMap<(PathBuf, String), String>,
     pub bank_v2_stats: Option<anamnesis_v2::BankV2Stats>,
     pub jepa_v5: Option<std::sync::Arc<anamnesis_v2::JepaV5Projector>>,
     pub rosetta_passport: Option<std::sync::Arc<anamnesis_v2::RosettaPassport>>,
@@ -158,6 +163,7 @@ pub struct GateReport {
     pub blocked_count: usize,
     pub valid_mounts: Vec<String>,
     pub blocked_mounts: Vec<(String, String)>,
+    pub unmatched_deny: Vec<String>,
 }
 
 pub struct GatedMounts {
@@ -292,20 +298,20 @@ pub(super) fn read_verified_tab_bytes_in(
     }
 }
 
-fn format_record_page(record: &PointerRecord, text: &str) -> String {
-    let is_session_jsonl = matches!(
-        &record.source,
-        SourceRef::LocalFile {
-            whole_file: false,
-            rel_path,
-            ..
-        } if rel_path.ends_with(".jsonl")
-    );
-    if is_session_jsonl {
-        let rendered = format_session_jsonl_turn(text.as_bytes());
-        format_memory_page(record.birth_role, &record.source, rendered.as_bytes())
+fn format_record_page(record: &PointerRecord, is_session: bool, text: &str) -> Result<String> {
+    if is_session {
+        let rendered = format_session_jsonl_turn_strict(text.as_bytes())?;
+        Ok(format_memory_page(
+            record.birth_role,
+            &record.source,
+            rendered.as_bytes(),
+        ))
     } else {
-        format_memory_page(record.birth_role, &record.source, text.as_bytes())
+        Ok(format_memory_page(
+            record.birth_role,
+            &record.source,
+            text.as_bytes(),
+        ))
     }
 }
 
@@ -319,7 +325,8 @@ fn try_relocate_bank_file(
     id: &PackPointerId,
 ) -> Option<(String, Vec<u8>)> {
     let meta = bank_meta.get(&id.pack_id)?;
-    if meta.kind != BankKind::Fs {
+    // Disable relocation for session leaves and single-file leaves (M8).
+    if meta.kind != BankKind::Fs || meta.single_file_scope.is_some() {
         return None;
     }
     let rec = catalog.pack(&id.pack_id)?.index().get(&id.pointer_id)?;
@@ -962,75 +969,105 @@ impl Library {
         Ok(())
     }
 
-    /// Mounts a `--bank <selector>` entry once at startup/mount time (zero hot-path SQL).
-    ///
-    /// Selector resolution rules:
-    /// 1. `<file>.bank` or `<file>.bank#<node>` -> open that `.bank` file, resolve `<node>`
-    ///    (or all leaves if `#<node>` is omitted), deduplicate, and mount into `PackCatalog`.
-    /// 2. Existing directory containing legacy `pointers.anmp` -> mount as a legacy pack.
-    /// 3. Otherwise treat `<selector>` as a DAG node ID inside `default_bank_file`
-    ///    (falling back to `default_bank_path()`).
+    /// Resolves multiple `--bank` selectors together, grouping selectors targeting the same
+    /// canonical `.bank` file so overlapping groups (`--bank work --bank all`) mount each
+    /// leaf strictly once without creating duplicate `work_2` bypasses (M9).
+    pub fn bank_selectors(
+        &mut self,
+        selectors: &[String],
+        default_bank_file: Option<&Path>,
+    ) -> Result<Vec<String>> {
+        let mut grouped: BTreeMap<PathBuf, Vec<Option<String>>> = BTreeMap::new();
+        let mut mounted = Vec::new();
+        for selector in selectors {
+            let sel = selector.trim();
+            if sel.is_empty() {
+                return Err("empty --bank selector".into());
+            }
+            if sel.ends_with(".bank") || sel.contains(".bank#") {
+                let (file_str, node_opt) = match sel.split_once(".bank#") {
+                    Some((prefix, node)) => (format!("{prefix}.bank"), Some(node)),
+                    None => (sel.to_owned(), None),
+                };
+                if let Some(node) = node_opt {
+                    if node.is_empty() {
+                        return Err(format!("empty node name in --bank selector {sel:?}").into());
+                    }
+                    validate_bank_id(node)?;
+                }
+                let bank_path = super::config::expand(&file_str)?;
+                let canon = std::fs::canonicalize(&bank_path).unwrap_or(bank_path);
+                grouped
+                    .entry(canon)
+                    .or_default()
+                    .push(node_opt.map(str::to_owned));
+                continue;
+            }
+            if let Ok(expanded) = super::config::expand(sel) {
+                if expanded.is_dir() && expanded.join("pointers.anmp").is_file() {
+                    self.pack(&expanded.join("pointers.anmp"))?;
+                    mounted.push(sel.to_owned());
+                    continue;
+                }
+            }
+            validate_bank_id(sel)?;
+            let bank_path = match default_bank_file {
+                Some(p) => p.to_path_buf(),
+                None => default_bank_path()?,
+            };
+            let canon = std::fs::canonicalize(&bank_path).unwrap_or(bank_path);
+            grouped
+                .entry(canon)
+                .or_default()
+                .push(Some(sel.to_owned()));
+        }
+        for (bank_path, node_opts) in grouped {
+            let m = self.mount_nodes_from_bank_file(&bank_path, &node_opts)?;
+            mounted.extend(m);
+        }
+        Ok(mounted)
+    }
+
+    /// Mounts a single `--bank <selector>` entry once at startup/mount time (zero hot-path SQL).
+    #[allow(dead_code)]
     pub fn bank_selector(
         &mut self,
         selector: &str,
         default_bank_file: Option<&Path>,
     ) -> Result<Vec<String>> {
-        let sel = selector.trim();
-        if sel.is_empty() {
-            return Err("empty --bank selector".into());
-        }
-
-        // Case 1: explicit `.bank` file with optional `#node`
-        if sel.ends_with(".bank") || sel.contains(".bank#") {
-            let (file_str, node_opt) = match sel.split_once(".bank#") {
-                Some((prefix, node)) => (format!("{prefix}.bank"), Some(node)),
-                None => (sel.to_owned(), None),
-            };
-            if let Some(node) = node_opt {
-                if node.is_empty() {
-                    return Err(format!("empty node name in --bank selector {sel:?}").into());
-                }
-            }
-            let bank_path = super::config::expand(&file_str)?;
-            return self.mount_from_bank_file(&bank_path, node_opt);
-        }
-
-        // Case 2: existing directory with legacy pack artifacts
-        if let Ok(expanded) = super::config::expand(sel) {
-            if expanded.is_dir() && expanded.join("pointers.anmp").is_file() {
-                self.pack(&expanded.join("pointers.anmp"))?;
-                return Ok(vec![sel.to_owned()]);
-            }
-        }
-
-        // Case 3: node ID inside configured/default `anamnesis.bank`
-        validate_bank_id(sel)?;
-        let bank_path = match default_bank_file {
-            Some(p) => p.to_path_buf(),
-            None => default_bank_path()?,
-        };
-        self.mount_from_bank_file(&bank_path, Some(sel))
+        self.bank_selectors(&[selector.to_owned()], default_bank_file)
     }
 
-    fn mount_from_bank_file(
+    fn mount_nodes_from_bank_file(
         &mut self,
         bank_path: &Path,
-        node_opt: Option<&str>,
+        node_opts: &[Option<String>],
     ) -> Result<Vec<String>> {
-        let bank = Bank::open_readonly(bank_path)?;
-        // Wide-net 1-hop relational bank routing by default; `--strict` disables widening.
-        // Hard `exclude` privacy/isolation fences apply strictly FIRST inside `resolve_wide_net`.
-        let leaves = match node_opt {
-            Some(node_id) => bank.resolve_wide_net(&[node_id], self.bank_strict)?.leaves,
-            None => bank
-                .list_nodes()?
-                .into_iter()
-                .filter(|n| n.kind.is_leaf())
-                .collect(),
-        };
-        if let Ok(rt) = bank.load_runtime_index() {
-            self.bank_runtime = Some(rt);
+        let canon_bank = std::fs::canonicalize(bank_path).unwrap_or_else(|_| bank_path.to_path_buf());
+        let bank = Bank::open_readonly(&canon_bank)?;
+        let want_all = node_opts.iter().any(Option::is_none);
+        let mut leaves = Vec::new();
+        let mut seen_leaf_ids = BTreeSet::new();
+        if want_all {
+            for n in bank.list_nodes()? {
+                if n.kind.is_leaf() && seen_leaf_ids.insert(n.id.clone()) {
+                    leaves.push(n);
+                }
+            }
+        } else {
+            let req_ids: Vec<&str> = node_opts
+                .iter()
+                .filter_map(|o| o.as_deref())
+                .collect();
+            for n in bank.resolve_wide_net(&req_ids, self.bank_strict)?.leaves {
+                if seen_leaf_ids.insert(n.id.clone()) {
+                    leaves.push(n);
+                }
+            }
         }
+        // Surface runtime index load errors explicitly and store per bank file (M10).
+        let rt = bank.load_runtime_index()?;
+        self.bank_runtimes.insert(canon_bank.clone(), rt);
         if let Ok(st) = bank.stats_v2() {
             self.bank_v2_stats = Some(st);
         }
@@ -1043,6 +1080,11 @@ impl Library {
         let mut mounted = Vec::with_capacity(leaves.len());
 
         for leaf in leaves {
+            let dedup_key = (canon_bank.clone(), leaf.id.clone());
+            if let Some(existing_pid) = self.mounted_bank_leaves.get(&dedup_key) {
+                mounted.push(existing_pid.clone());
+                continue;
+            }
             let (node, mount_root, index, sidecar) = bank.load_leaf_pack_parts(&leaf.id)?;
             if !mount_root.is_dir() {
                 return Err(Error::SourceMissing {
@@ -1051,6 +1093,7 @@ impl Library {
                 }
                 .into());
             }
+            let single_file_scope = bank.single_file_scope(&node.id)?;
             let pack_id = Bank::safe_pack_id(&node.id, &mut used_ids);
             let mode = if sidecar.is_some() {
                 RetrievalMode::Bm25Hybrid
@@ -1074,8 +1117,11 @@ impl Library {
                     root_path: mount_root,
                     exclude_globs: node.exclude_globs,
                     kind: node.kind,
+                    bank_file: canon_bank.clone(),
+                    single_file_scope,
                 },
             );
+            self.mounted_bank_leaves.insert(dedup_key, pack_id.clone());
             mounted.push(pack_id);
         }
         Ok(mounted)
@@ -1088,11 +1134,11 @@ impl Library {
         bank_path: &Path,
         leaf_id: &str,
     ) -> Result<(String, usize)> {
-        let bank = Bank::open_readonly(bank_path)?;
+        let canon_bank = std::fs::canonicalize(bank_path).unwrap_or_else(|_| bank_path.to_path_buf());
+        let bank = Bank::open_readonly(&canon_bank)?;
         let (node, mount_root, index, sidecar) = bank.load_leaf_pack_parts(leaf_id)?;
-        if let Ok(rt) = bank.load_runtime_index() {
-            self.bank_runtime = Some(rt);
-        }
+        let rt = bank.load_runtime_index()?;
+        self.bank_runtimes.insert(canon_bank.clone(), rt);
         if let Ok(st) = bank.stats_v2() {
             self.bank_v2_stats = Some(st);
         }
@@ -1103,12 +1149,15 @@ impl Library {
             }
             .into());
         }
+        let single_file_scope = bank.single_file_scope(&node.id)?;
         let doc_count = index.len();
-        let existing_pid = self
-            .catalog
-            .mounted_packs()
-            .find(|p| p.card().description.as_deref() == Some(&format!("bank:{}", node.id)))
-            .map(|p| p.id().to_owned());
+        let dedup_key = (canon_bank.clone(), node.id.clone());
+        let existing_pid = self.mounted_bank_leaves.get(&dedup_key).cloned().or_else(|| {
+            self.catalog
+                .mounted_packs()
+                .find(|p| p.card().description.as_deref() == Some(&format!("bank:{}", node.id)))
+                .map(|p| p.id().to_owned())
+        });
         let pack_id = if let Some(pid) = existing_pid {
             let _ = self.catalog.unmount_pack(&pid);
             pid
@@ -1142,8 +1191,11 @@ impl Library {
                 root_path: mount_root,
                 exclude_globs: node.exclude_globs,
                 kind: node.kind,
+                bank_file: canon_bank,
+                single_file_scope,
             },
         );
+        self.mounted_bank_leaves.insert(dedup_key, pack_id.clone());
         Ok((pack_id, doc_count))
     }
     pub fn index(&mut self, kv: &mut FoveaKv, root: &Path) -> Result<()> {
@@ -1311,11 +1363,18 @@ impl Library {
                         .to_string_lossy()
                         .into_owned()
                 };
+                let orig_bank_id = p
+                    .card()
+                    .description
+                    .as_deref()
+                    .and_then(|d| d.strip_prefix("bank:"))
+                    .map(str::to_owned);
                 let canonical_label = format!("{}:{rel_path}", p.id());
                 let pool_id = format!("{}_{pointer_hex}", p.id());
                 out.push(PageEntry {
                     pack_id: p.id().to_owned(),
                     pack_slug: pack_slug.clone(),
+                    orig_bank_id,
                     pointer_hex,
                     pool_id,
                     rel_path,
@@ -1379,6 +1438,14 @@ impl Library {
         let mut names = Vec::new();
         for p in self.catalog.mounted_packs() {
             names.push(p.id().to_owned());
+            if let Some(orig) = p
+                .card()
+                .description
+                .as_deref()
+                .and_then(|d| d.strip_prefix("bank:"))
+            {
+                names.push(orig.to_owned());
+            }
             if let Some(slug) = self
                 .pack_roots
                 .get(p.id())
@@ -1390,6 +1457,24 @@ impl Library {
             }
         }
         names
+    }
+    pub fn is_session_pack(&self, pack_id: &str) -> bool {
+        self.bank_meta
+            .get(pack_id)
+            .is_some_and(|m| m.kind == BankKind::Session)
+    }
+    fn find_unmatched_deny(
+        gate: &MemoryGate,
+        entries: &[PageEntry],
+        pack_names: &[String],
+    ) -> Vec<String> {
+        let mut unmatched = Vec::new();
+        for pat in &gate.deny {
+            if !entries.iter().any(|e| e.matches_pattern_in(pat, pack_names)) {
+                unmatched.push(pat.clone());
+            }
+        }
+        unmatched
     }
     pub fn validate_gate(&self, backend_caps: u64, gate: &MemoryGate) -> Result<()> {
         let supports_beta = backend_caps & FOVEA_KV_CAP_NOPE_DIMMER != 0;
@@ -1459,6 +1544,13 @@ impl Library {
                 }
             }
         }
+        let unmatched_deny = Self::find_unmatched_deny(gate, &entries, &pack_names);
+        if !unmatched_deny.is_empty() {
+            eprintln!(
+                "[gate] warning: unmatched deny pattern(s): {}",
+                unmatched_deny.join(", ")
+            );
+        }
         let available_count = available_pages.len();
         GateReport {
             recall: gate.recall,
@@ -1467,6 +1559,7 @@ impl Library {
             blocked_count,
             valid_mounts,
             blocked_mounts,
+            unmatched_deny,
         }
     }
     #[allow(clippy::too_many_arguments)]
@@ -1474,10 +1567,11 @@ impl Library {
         catalog: &PackCatalog,
         pack_wpk256: &BTreeMap<String, BTreeMap<PointerId, [f32; anamnesis_v2::BANK_V2_WPK_DIM]>>,
         pack_window_vecs: &BTreeMap<String, BTreeMap<PointerId, Vec<NativeWindow>>>,
+        bank_meta: &BTreeMap<String, BankMountMeta>,
+        bank_runtimes: &BTreeMap<PathBuf, anamnesis_v2::BankRuntimeIndex>,
         kv: &mut FoveaKv,
         q: &str,
         hybrid_lexical: bool,
-        bank_runtime: Option<&anamnesis_v2::BankRuntimeIndex>,
         rosetta: Option<&anamnesis_v2::RosettaPassport>,
         jepa: Option<&anamnesis_v2::JepaV5Projector>,
     ) -> Result<RankOutcome> {
@@ -1620,20 +1714,59 @@ impl Library {
                 }
             }
         }
-        // Additive Wide-Net scoring pass using in-RAM BankRuntimeIndex (zero hot-path SQL!).
-        // Centroids and delta_w stored in `.bank` files are always unrotated `to_wpk256_unit(rec.jepa_512)`,
-        // so query, doc, centroid, and delta_w ALL stay in the exact same unrotated native space.
+        // Detect mixed vector spaces (e.g. bank TextSketch512 + non-bank neural WsigProjected512)
+        // so we never compare incompatible z-scores across spaces (H4).
+        let mut hit_spaces = BTreeSet::new();
+        for h in &hits {
+            if let Some(rec) = catalog
+                .pack(&h.id.pack_id)
+                .and_then(|p| p.index().get(&h.id.pointer_id))
+            {
+                hit_spaces.insert((rec.jepa_source_tag as u8, rec.projector_fp));
+            }
+        }
+        let mixed_spaces = hit_spaces.len() > 1;
+        // Fetch lexical BM25 scores for apples-to-apples mixed-space comparison (H4).
+        let mut lex_scores: BTreeMap<PackPointerId, f64> = BTreeMap::new();
+        if mixed_spaces {
+            if let Ok(bm_hits) = catalog.search_packs_with_mode(
+                q,
+                None,
+                None,
+                None,
+                RetrievalMode::Bm25Only,
+                shortlist_k.max(total.min(64)),
+            ) {
+                for bh in bm_hits {
+                    if bh.bm25_score > 0.0 {
+                        lex_scores.insert(bh.id, bh.bm25_score);
+                    }
+                }
+            }
+            for h in &mut hits {
+                if let Some(&bs) = lex_scores.get(&h.id) {
+                    h.bm25_score = bs;
+                }
+            }
+        }
+        // Additive Wide-Net scoring pass using per-bank-file BankRuntimeIndex (M10 + H4).
+        // Never compare z-scores across incompatible vector spaces when `mixed_spaces` is true.
         let mut wide_hits_by_id: BTreeMap<PackPointerId, anamnesis_v2::WideNetHit> =
             BTreeMap::new();
         let mut winning_is_text_sketch = false;
-        if let Some(rt) = bank_runtime.filter(|r| !r.basins.is_empty()) {
-            let mut active_slot_by_basin: BTreeMap<&str, usize> = BTreeMap::new();
-            let mut active_i = 0usize;
-            for b in &rt.basins {
-                if b.status == anamnesis_v2::BasinStatus::Active {
-                    active_slot_by_basin.insert(b.basin_id.as_str(), active_i);
-                    active_i += 1;
+        let has_active_runtime = bank_runtimes.values().any(|r| !r.basins.is_empty());
+        if has_active_runtime && !mixed_spaces {
+            let mut active_slots_by_bank: BTreeMap<&Path, BTreeMap<&str, usize>> = BTreeMap::new();
+            for (bp, rt) in bank_runtimes {
+                let mut slots = BTreeMap::new();
+                let mut active_i = 0usize;
+                for b in &rt.basins {
+                    if b.status == anamnesis_v2::BasinStatus::Active {
+                        slots.insert(b.basin_id.as_str(), active_i);
+                        active_i += 1;
+                    }
                 }
+                active_slots_by_bank.insert(bp.as_path(), slots);
             }
             let mut wn_sketch_cands = Vec::new();
             let mut wn_jl_cands = Vec::new();
@@ -1664,35 +1797,53 @@ impl Library {
                 let pkey = format!("{bank_id}|{rel_path}|{byte_start}|{byte_end}");
                 let doc_f32: Vec<f32> = rec.jepa_512.iter().map(|&b| f16_to_f32(b)).collect();
                 let doc_wpk = anamnesis_v2::to_wpk256_unit(&doc_f32);
+                let sub_anchors = pack_window_vecs
+                    .get(&h.id.pack_id)
+                    .and_then(|m| m.get(&h.id.pointer_id))
+                    .filter(|ws| !ws.is_empty())
+                    .map(|ws| ws.iter().map(|w| w.wpk256).collect::<Vec<_>>())
+                    .unwrap_or_else(|| vec![doc_wpk]);
+                let meta_rt = bank_meta
+                    .get(&h.id.pack_id)
+                    .and_then(|m| {
+                        bank_runtimes
+                            .get(&m.bank_file)
+                            .map(|rt| (m.bank_file.as_path(), rt))
+                    });
                 let (basin_id, basin_centroid, delta_w, mu_cos, sigma_cos, hub_bias) =
-                    if let Some(edge) = rt.pointer_edges.get(&pkey).and_then(|es| es.first()) {
-                        let b_opt = rt
-                            .basin_by_id
-                            .get(&edge.basin_id)
-                            .and_then(|&idx| rt.basins.get(idx));
-                        let cent = b_opt.map(|b| anamnesis_v2::bank_v2::decode_wpk256_f16(&b.centroid_f16));
-                        let dw = Some(anamnesis_v2::bank_v2::decode_wpk256_f16(&edge.delta_w_f16));
-                        let mu = b_opt.map_or(0.0, |b| b.mu_cos);
-                        let sig = b_opt.map_or(0.04, |b| b.sigma_cos);
-                        let hb = active_slot_by_basin
-                            .get(edge.basin_id.as_str())
-                            .and_then(|&si| rt.hub_bias.get(si))
-                            .map_or(0.0, |&x| f64::from(x));
-                        (Some(edge.basin_id.clone()), cent, dw, mu, sig, hb)
-                    } else if let Some(b) = rt.basins.iter().find(|b| b.bank_id == bank_id) {
-                        let cent = anamnesis_v2::bank_v2::decode_wpk256_f16(&b.centroid_f16);
-                        let hb = active_slot_by_basin
-                            .get(b.basin_id.as_str())
-                            .and_then(|&si| rt.hub_bias.get(si))
-                            .map_or(0.0, |&x| f64::from(x));
-                        (
-                            Some(b.basin_id.clone()),
-                            Some(cent),
-                            None,
-                            b.mu_cos,
-                            b.sigma_cos,
-                            hb,
-                        )
+                    if let Some((bp, rt)) = meta_rt {
+                        let active_slot = active_slots_by_bank.get(bp);
+                        if let Some(edge) = rt.pointer_edges.get(&pkey).and_then(|es| es.first()) {
+                            let b_opt = rt
+                                .basin_by_id
+                                .get(&edge.basin_id)
+                                .and_then(|&idx| rt.basins.get(idx));
+                            let cent = b_opt.map(|b| anamnesis_v2::bank_v2::decode_wpk256_f16(&b.centroid_f16));
+                            let dw = Some(anamnesis_v2::bank_v2::decode_wpk256_f16(&edge.delta_w_f16));
+                            let mu = b_opt.map_or(0.0, |b| b.mu_cos);
+                            let sig = b_opt.map_or(0.04, |b| b.sigma_cos);
+                            let hb = active_slot
+                                .and_then(|s| s.get(edge.basin_id.as_str()))
+                                .and_then(|&si| rt.hub_bias.get(si))
+                                .map_or(0.0, |&x| f64::from(x));
+                            (Some(edge.basin_id.clone()), cent, dw, mu, sig, hb)
+                        } else if let Some(b) = rt.basins.iter().find(|b| b.bank_id == bank_id) {
+                            let cent = anamnesis_v2::bank_v2::decode_wpk256_f16(&b.centroid_f16);
+                            let hb = active_slot
+                                .and_then(|s| s.get(b.basin_id.as_str()))
+                                .and_then(|&si| rt.hub_bias.get(si))
+                                .map_or(0.0, |&x| f64::from(x));
+                            (
+                                Some(b.basin_id.clone()),
+                                Some(cent),
+                                None,
+                                b.mu_cos,
+                                b.sigma_cos,
+                                hb,
+                            )
+                        } else {
+                            (None, None, None, 0.0, 0.04, 0.0)
+                        }
                     } else {
                         (None, None, None, 0.0, 0.04, 0.0)
                     };
@@ -1702,7 +1853,7 @@ impl Library {
                     bank_id,
                     basin_id,
                     wpk256: doc_wpk,
-                    sub_anchors: vec![doc_wpk],
+                    sub_anchors,
                     delta_w,
                     basin_centroid,
                     basin_mu_cos: mu_cos,
@@ -1749,6 +1900,11 @@ impl Library {
                     }
                 }
             }
+        } else if mixed_spaces {
+            for h in &mut hits {
+                // Report comparable lexical BM25 score on mixed-space shelves (H4).
+                h.z_score = h.bm25_score;
+            }
         }
         // SatGate measures query evidence separately from model-driven ranking.
         let (_, signal) = match catalog.search_packs_with_void(q, Some(&v), None, None, 1) {
@@ -1792,12 +1948,18 @@ impl Library {
         let mut first_broken_err: Option<Error> = None;
         for hit in hits {
             let hint = winning_spans.get(&hit.id).copied();
-            let viewport = match catalog.materialize_viewport(
-                &hit.id,
-                q,
-                hint,
-                ViewportConfig::default(),
-            ) {
+            let is_session = bank_meta
+                .get(&hit.id.pack_id)
+                .is_some_and(|m| m.kind == BankKind::Session);
+            let vp_res = if is_session {
+                catalog
+                    .pack(&hit.id.pack_id)
+                    .ok_or_else(|| Error::NotFound(hit.id.pack_id.clone()))
+                    .and_then(|p| p.index().materialize_fixed_span(p.policy(), hit.id.pointer_id))
+            } else {
+                catalog.materialize_viewport(&hit.id, q, hint, ViewportConfig::default())
+            };
+            let viewport = match vp_res {
                 Ok(vp) => vp,
                 Err(source @ Error::PointerStale { .. }) => {
                     return Err(Box::new(StaleHitError {
@@ -1822,8 +1984,18 @@ impl Library {
                 return Err(err.into());
             }
         }
-        let wide_net_active = !wide_hits_by_id.is_empty();
-        sort_candidates_by_mode(&mut candidates, wide_net_active);
+        let wide_net_active = !wide_hits_by_id.is_empty() && !mixed_spaces;
+        if mixed_spaces {
+            candidates.sort_by(|(ha, ca, ea), (hb, cb, eb)| {
+                cb.total_cmp(ca)
+                    .then_with(|| hb.bm25_score.total_cmp(&ha.bm25_score))
+                    .then_with(|| ea.void_score.total_cmp(&eb.void_score))
+                    .then_with(|| hb.dense_score.total_cmp(&ha.dense_score))
+                    .then_with(|| ha.id.cmp(&hb.id))
+            });
+        } else {
+            sort_candidates_by_mode(&mut candidates, wide_net_active);
+        }
         let (best_cov, mut best_sig) = candidates
             .first()
             .map_or((0.0, signal), |(_, cov, sig)| (*cov, *sig));
@@ -1878,8 +2050,8 @@ impl Library {
                     .map(|w| w.z_score as f32)
                     .unwrap_or(hit.z_score as f32),
                 ema_cos: wh.map(|w| w.raw_cos as f32).unwrap_or(hit.dense_score),
-                gaze_score: *cov,
-                energy_dustbin: sig.void_score,
+                identifier_coverage: Some(*cov),
+                void_score: Some(sig.void_score),
                 query_wpk256: q_telem,
             }
         });
@@ -2104,10 +2276,11 @@ impl Library {
                 &self.catalog,
                 &self.pack_wpk256,
                 &self.pack_window_vecs,
+                &self.bank_meta,
+                &self.bank_runtimes,
                 kv,
                 q,
                 self.hybrid_lexical,
-                self.bank_runtime.as_ref(),
                 self.rosetta_passport.as_deref(),
                 self.jepa_v5.as_deref(),
             ) {
@@ -2136,10 +2309,11 @@ impl Library {
             &self.catalog,
             &self.pack_wpk256,
             &self.pack_window_vecs,
+            &self.bank_meta,
+            &self.bank_runtimes,
             kv,
             q,
             self.hybrid_lexical,
-            self.bank_runtime.as_ref(),
             self.rosetta_passport.as_deref(),
             self.jepa_v5.as_deref(),
         )?;
@@ -2173,6 +2347,16 @@ impl Library {
         hint: Option<u64>,
         cfg: ViewportConfig,
     ) -> Result<MaterializedViewport> {
+        // H3: Session turn records ALWAYS materialize strictly their fixed [byte_start, byte_end] span.
+        if self.is_session_pack(&id.pack_id) {
+            let pack = catalog
+                .pack(&id.pack_id)
+                .ok_or_else(|| Error::NotFound(id.pack_id.clone()))?;
+            return pack
+                .index()
+                .materialize_fixed_span(pack.policy(), id.pointer_id)
+                .map_err(Into::into);
+        }
         match catalog.materialize_viewport(id, q, hint, cfg) {
             Ok(vp) => Ok(vp),
             Err(Error::SourceMissing { .. }) => {
@@ -2275,7 +2459,7 @@ impl Library {
                 .and_then(|p| p.index().get(&id.pointer_id))
                 .ok_or("missing pointer")?;
             let page = format!("{}_{}", id.pack_id, id.pointer_id.to_hex());
-            let formatted = format_record_page(record, &vp.center_text);
+            let formatted = format_record_page(record, self.is_session_pack(&id.pack_id), &vp.center_text)?;
             wanted_ids.insert(page.clone());
             planned.push((i, id.clone(), vp.state.rel_path, page, formatted));
         }
@@ -2429,6 +2613,13 @@ impl Library {
             validated_mounts.push((spec.clone(), entry, id));
         }
 
+        let unmatched_deny = Self::find_unmatched_deny(gate, &entries, &pack_names);
+        if !unmatched_deny.is_empty() {
+            eprintln!(
+                "[gate] warning: unmatched deny pattern(s): {}",
+                unmatched_deny.join(", ")
+            );
+        }
         let report = GateReport {
             recall: gate.recall,
             available_count: available_pages.len(),
@@ -2436,6 +2627,7 @@ impl Library {
             blocked_count,
             valid_mounts,
             blocked_mounts: Vec::new(),
+            unmatched_deny,
         };
 
         let start = Instant::now();
@@ -2479,10 +2671,11 @@ impl Library {
                         &filtered,
                         &self.pack_wpk256,
                         &self.pack_window_vecs,
+                        &self.bank_meta,
+                        &self.bank_runtimes,
                         kv,
                         q,
                         self.hybrid_lexical,
-                        self.bank_runtime.as_ref(),
                         self.rosetta_passport.as_deref(),
                         self.jepa_v5.as_deref(),
                     ) {
@@ -2530,10 +2723,11 @@ impl Library {
                             &filtered,
                             &self.pack_wpk256,
                             &self.pack_window_vecs,
+                            &self.bank_meta,
+                            &self.bank_runtimes,
                             kv,
                             q,
                             self.hybrid_lexical,
-                            self.bank_runtime.as_ref(),
                             self.rosetta_passport.as_deref(),
                             self.jepa_v5.as_deref(),
                         )?;
@@ -2608,8 +2802,55 @@ impl Library {
                 .pack(&id.pack_id)
                 .and_then(|p| p.index().get(&id.pointer_id))
                 .ok_or("missing pointer")?;
+            // M8: If relocation changed the file's path, re-evaluate the Loom gate against the
+            // NEW relocated path BEFORE encoding or mounting into Band-1!
+            let orig_rel = match &record.source {
+                SourceRef::LocalFile { rel_path, .. } => rel_path.as_str(),
+                _ => "",
+            };
+            if !orig_rel.is_empty() && vp.state.rel_path != orig_rel {
+                let pack_root = self
+                    .pack_roots
+                    .get(&id.pack_id)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let pack_slug = self
+                    .pack_roots
+                    .get(&id.pack_id)
+                    .and_then(|r| r.file_name())
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let orig_bank_id = self
+                    .catalog
+                    .pack(&id.pack_id)
+                    .and_then(|p| p.card().description.as_deref())
+                    .and_then(|d| d.strip_prefix("bank:"))
+                    .map(str::to_owned);
+                let new_full = if pack_root.is_empty() {
+                    vp.state.rel_path.clone()
+                } else {
+                    Path::new(&pack_root)
+                        .join(&vp.state.rel_path)
+                        .to_string_lossy()
+                        .into_owned()
+                };
+                let new_entry = PageEntry {
+                    pack_id: id.pack_id.clone(),
+                    pack_slug,
+                    orig_bank_id,
+                    pointer_hex: id.pointer_id.to_hex(),
+                    pool_id: format!("{}_{}", id.pack_id, id.pointer_id.to_hex()),
+                    rel_path: vp.state.rel_path.clone(),
+                    full_path: new_full,
+                    canonical_label: format!("{}:{}", id.pack_id, vp.state.rel_path),
+                };
+                if !gate.permits_in(&new_entry, &pack_names) {
+                    continue;
+                }
+            }
             let page = format!("{}_{}", id.pack_id, id.pointer_id.to_hex());
-            let formatted = format_record_page(record, &vp.center_text);
+            let formatted = format_record_page(record, self.is_session_pack(&id.pack_id), &vp.center_text)?;
             wanted_ids.insert(page.clone());
             planned_pages.push((id, vp.state.rel_path, page, formatted, focus, beta));
         }
@@ -2709,6 +2950,13 @@ impl Library {
                 }
             }
             self.validate_gate(kv.backend_caps(), g)?;
+            let unmatched_deny = Self::find_unmatched_deny(g, &entries, &pack_names);
+            if !unmatched_deny.is_empty() {
+                eprintln!(
+                    "[gate] warning: unmatched deny pattern(s): {}",
+                    unmatched_deny.join(", ")
+                );
+            }
             let rep = GateReport {
                 recall: g.recall,
                 available_count: available_pages.len(),
@@ -2716,6 +2964,7 @@ impl Library {
                 blocked_count,
                 valid_mounts: Vec::new(),
                 blocked_mounts: Vec::new(),
+                unmatched_deny,
             };
             (blocked_count > 0, Some(rep), permitted)
         } else {
@@ -2959,12 +3208,17 @@ impl Library {
                     byte_end,
                 );
                 let page_id = format!("{}_{}", id.pack_id, id.pointer_id.to_hex());
+                let excerpt = if self.is_session_pack(&id.pack_id) {
+                    format_session_jsonl_turn_strict(vp.center_text.as_bytes())?
+                } else {
+                    vp.center_text
+                };
                 hops.push(DirectPagingHopPlan {
                     id: id.clone(),
                     session_id: sel.session_id,
                     page_id,
                     rel_path: vp.state.rel_path,
-                    excerpt: vp.center_text,
+                    excerpt,
                     score: sel.score,
                     z_score: sel.z_score,
                     date: sel.date,

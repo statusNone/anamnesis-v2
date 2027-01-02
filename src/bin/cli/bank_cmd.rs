@@ -172,7 +172,12 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             let name = &positional[0];
             let dir = config::expand(&positional[1])?;
             let bank = Bank::open_or_create(&bank_path)?;
-            let node = bank.add_fs_leaf(name, &dir, &exclude_globs)?;
+            let globs_opt = if exclude_globs.is_empty() {
+                None
+            } else {
+                Some(exclude_globs.as_slice())
+            };
+            let node = bank.add_or_refresh_fs_leaf(name, &dir, globs_opt)?;
             println!(
                 "✓ added fs leaf {} -> {} ({})",
                 ui::safe(&node.id),

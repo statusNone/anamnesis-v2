@@ -463,8 +463,17 @@ fn repl(e: &mut Engine, config: &mut config::Config) -> Result<()> {
             Some(p) => p.to_path_buf(),
             None => anamnesis_v2::default_bank_path()?,
         };
-        let log_path = anamnesis_v2::default_sessions_dir()?.join(format!("{sess_name}.jsonl"));
         let bank = anamnesis_v2::Bank::open_or_create(&bank_path)?;
+        // Reuse an existing session leaf's configured log path instead of rebinding it to default (M12).
+        let log_path = match bank.get_node(&sess_name)? {
+            Some(existing) if existing.kind == anamnesis_v2::BankKind::Session => {
+                match existing.root_path {
+                    Some(p) => p,
+                    None => anamnesis_v2::default_sessions_dir()?.join(format!("{sess_name}.jsonl")),
+                }
+            }
+            _ => anamnesis_v2::default_sessions_dir()?.join(format!("{sess_name}.jsonl")),
+        };
         bank.add_session_leaf(&sess_name, &log_path)?;
         Some((bank, sess_name))
     } else {

@@ -402,6 +402,47 @@ impl PointerIndex {
         Ok(r)
     }
 
+    /// Materializes a strict fixed span reading ONLY `[byte_start, byte_end]` with SHA-256
+    /// verification and zero chunkless expansion (used for session JSONL turns so adjacent
+    /// or denied turns can never leak into Band-1).
+    pub fn materialize_fixed_span(
+        &self,
+        policy: &RootPolicy,
+        id: PointerId,
+    ) -> Result<MaterializedViewport> {
+        let record = self.view_record(id)?;
+        match &record.source {
+            SourceRef::LocalFile {
+                root_id,
+                rel_path,
+                byte_start,
+                byte_end,
+                ..
+            } => {
+                let bytes = verified_span(record, policy)?;
+                let center_text = String::from_utf8(bytes).map_err(|_| invalid())?;
+                Ok(MaterializedViewport {
+                    state: ViewportState {
+                        pointer_id: record.pointer_id,
+                        root_id: root_id.clone(),
+                        rel_path: rel_path.clone(),
+                        file_len: *byte_end,
+                        center_start: *byte_start,
+                        center_end: *byte_end,
+                        anchor_byte: byte_start
+                            .saturating_add(floor(&center_text, center_text.len() / 2) as u64),
+                    },
+                    center_text,
+                    has_left: false,
+                    has_right: false,
+                    left_flank: None,
+                    right_flank: None,
+                })
+            }
+            _ => fixed(record, policy),
+        }
+    }
+
     /// Offline equivalent of the engine method. The optional hint is an absolute file offset.
     pub fn materialize_viewport(
         &self,

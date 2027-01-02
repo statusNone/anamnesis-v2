@@ -33,6 +33,8 @@ pub fn default_state_telemetry_path() -> Result<PathBuf> {
 }
 
 /// Strictly numeric/structural multi-read state telemetry record (zero prose).
+/// Note: `identifier_coverage` and `void_score` carry real retrieval measurements;
+/// `gaze_score` and `energy_dustbin` are populated only when genuine model/energy signals exist.
 #[derive(Debug, Clone)]
 pub struct StateReadRecord {
     pub ts_ms: u64,
@@ -73,14 +75,38 @@ impl StateReadRecord {
 
     /// Formats a single JSONL line guaranteed to contain zero raw prose or control chars.
     pub fn to_jsonl_line(&self) -> String {
+        self.to_jsonl_line_with_truthful_labels(None, None)
+    }
+
+    /// Formats a telemetry JSONL line with explicit truthful `identifier_coverage` and
+    /// `void_score` fields (`gaze_score`/`energy_dustbin` remain `null` when unavailable).
+    pub fn to_jsonl_line_with_truthful_labels(
+        &self,
+        identifier_coverage: Option<f32>,
+        void_score: Option<f32>,
+    ) -> String {
         let bank = Self::sanitize_token(&self.bank, 64);
         let basin = match self.basin_id.as_deref() {
             Some(b) => format!("\"{}\"", Self::sanitize_token(b, 64)),
             None => "null".into(),
         };
         let outcome = Self::sanitize_token(&self.outcome, 32);
+        let opt_num = |v: Option<f32>| match v {
+            Some(x) => Self::fmt_num(x),
+            None => "null".into(),
+        };
+        let gaze = if identifier_coverage.is_some() {
+            "null".into()
+        } else {
+            Self::fmt_num(self.gaze_score)
+        };
+        let dustbin = if void_score.is_some() {
+            "null".into()
+        } else {
+            Self::fmt_num(self.energy_dustbin)
+        };
         format!(
-            "{{\"ts\":{},\"bank\":\"{}\",\"basin_id\":{},\"wpk_norm\":{},\"csls_score\":{},\"z_score\":{},\"ema_cos\":{},\"gaze_score\":{},\"energy_dustbin\":{},\"mounted\":{},\"outcome\":\"{}\"}}\n",
+            "{{\"ts\":{},\"bank\":\"{}\",\"basin_id\":{},\"wpk_norm\":{},\"csls_score\":{},\"z_score\":{},\"ema_cos\":{},\"gaze_score\":{},\"energy_dustbin\":{},\"identifier_coverage\":{},\"void_score\":{},\"mounted\":{},\"outcome\":\"{}\"}}\n",
             self.ts_ms,
             bank,
             basin,
@@ -88,8 +114,10 @@ impl StateReadRecord {
             Self::fmt_num(self.csls_score),
             Self::fmt_num(self.z_score),
             Self::fmt_num(self.ema_cos),
-            Self::fmt_num(self.gaze_score),
-            Self::fmt_num(self.energy_dustbin),
+            gaze,
+            dustbin,
+            opt_num(identifier_coverage),
+            opt_num(void_score),
             if self.mounted { "true" } else { "false" },
             outcome,
         )
@@ -114,6 +142,21 @@ impl StateTelemetryLog {
     /// Appends a single numeric telemetry record, creating parent directories if needed
     /// and enforcing strict `0600` file permissions and `O_NOFOLLOW`.
     pub fn append(&self, rec: &StateReadRecord) -> Result<()> {
+        self.append_line(&rec.to_jsonl_line())
+    }
+
+    /// Appends a telemetry record with truthful `identifier_coverage` / `void_score` fields
+    /// (leaving `gaze_score` and `energy_dustbin` as `null` when real signals are absent).
+    pub fn append_truthful(
+        &self,
+        rec: &StateReadRecord,
+        identifier_coverage: Option<f32>,
+        void_score: Option<f32>,
+    ) -> Result<()> {
+        self.append_line(&rec.to_jsonl_line_with_truthful_labels(identifier_coverage, void_score))
+    }
+
+    fn append_line(&self, line: &str) -> Result<()> {
         if let Some(parent) = self.path.parent() {
             if !parent.as_os_str().is_empty()
                 && !matches!(parent.to_str(), Some("/" | "/tmp" | "/var/tmp"))
@@ -146,7 +189,6 @@ impl StateTelemetryLog {
                     detail: e.to_string(),
                 })?;
         }
-        let line = rec.to_jsonl_line();
         f.write_all(line.as_bytes()).map_err(|e| Error::Io {
             context: format!("write telemetry {}", self.path.display()),
             detail: e.to_string(),

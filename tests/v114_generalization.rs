@@ -303,7 +303,13 @@ fn wide_net_strict_exclude_and_cross_bank_z_isolation() {
     let hits = score_wide_net_additive(&q, &cands, 0.5, 5);
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].pointer_key, "crisp");
-    assert!(hits[0].z_score > 5.0);
+    // Under H4-fixed shared query-to-doc background calibration, the winner of a 2-doc
+    // distribution has exact population z = +1.0 (never inflated by fake basin_mu_cos).
+    assert!(
+        hits[0].z_score >= 0.99,
+        "expected crisp background z >= 0.99, got {}",
+        hits[0].z_score
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1424,4 +1430,208 @@ fn v1141_shared_header_12_docs_sub_anchor_maxsim_with_anmx2() {
             .unwrap();
         assert_eq!(winner, gold, "SubAnchor MaxSim missed doc {gold} behind shared header");
     }
+}
+
+#[test]
+fn grok5_h3_session_fixed_span_and_strict_jsonl_formatter() {
+    let dir = temp_dir("h3-session");
+    let log_path = dir.join("chat.jsonl");
+    let line1 = r#"{"role":"user","content":"DENIED-TURN my private medical diagnosis is confidential"}"#;
+    let line2 = r#"{"role":"user","content":"What is the orbital period of the Kepler telescope satellite?"}"#;
+    let line3 = r#"{"role":"assistant","content":"The orbital period of the Kepler telescope satellite is 372 days."}"#;
+    fs::write(&log_path, format!("{line1}\n{line2}\n{line3}\n")).unwrap();
+
+    // Strict formatter MUST reject multi-line JSONL payloads (fail closed).
+    assert!(anamnesis_v2::format_session_jsonl_turn_strict(
+        format!("{line1}\n{line2}\n").as_bytes()
+    )
+    .is_err());
+    let single = anamnesis_v2::format_session_jsonl_turn_strict(line2.as_bytes()).unwrap();
+    assert!(single.contains("Kepler") && !single.contains("DENIED-TURN"));
+
+    let bank_path = dir.join("sess.bank");
+    let bank = Bank::open_or_create(&bank_path).unwrap();
+    bank.add_session_leaf("chat", &log_path).unwrap();
+    let rep = bank.sync_bank("chat").unwrap();
+    assert_eq!(rep.doc_count, 3);
+
+    // Fixed-span materialization on Turn #2 MUST read ONLY Turn #2 bytes and ZERO DENIED-TURN!
+    let (_node, root, index, _sidecar) = bank.load_leaf_pack_parts("chat").unwrap();
+    let mut policy = anamnesis_v2::RootPolicy::new();
+    let _ = policy.register_root(anamnesis_v2::ROOT_WORKSPACE, &root).unwrap();
+    let recs: Vec<_> = index.records().to_vec();
+    assert_eq!(recs.len(), 3);
+    let turn2 = recs
+        .iter()
+        .find(|r| {
+            matches!(&r.source, anamnesis_v2::SourceRef::LocalFile { byte_start, .. } if *byte_start == (line1.len() + 1) as u64)
+        })
+        .expect("turn 2 record");
+    let vp = index.materialize_fixed_span(&policy, turn2.pointer_id).unwrap();
+    assert_eq!(vp.state.center_start, (line1.len() + 1) as u64);
+    assert_eq!(vp.state.center_end, (line1.len() + 1 + line2.len()) as u64);
+    assert!(vp.center_text.contains("Kepler"));
+    assert!(!vp.center_text.contains("DENIED-TURN"));
+    assert!(!vp.center_text.contains("372 days"));
+
+    // M11: Equal-length in-place edit (372 -> 999) MUST re-index cleanly on sync!
+    fs::write(
+        &log_path,
+        format!("{line1}\n{line2}\n{}\n", line3.replace("372", "999")),
+    )
+    .unwrap();
+    let rep_edit = bank.sync_bank("chat").unwrap();
+    assert_eq!(rep_edit.doc_count, 3);
+    let (_n, _r, idx_after, _s) = bank.load_leaf_pack_parts("chat").unwrap();
+    let turn3 = idx_after
+        .records()
+        .iter()
+        .find(|r| {
+            matches!(&r.source, anamnesis_v2::SourceRef::LocalFile { byte_start, .. } if *byte_start == (line1.len() + line2.len() + 2) as u64)
+        })
+        .expect("turn 3 record");
+    let vp3 = idx_after
+        .materialize_fixed_span(&policy, turn3.pointer_id)
+        .unwrap();
+    assert!(vp3.center_text.contains("999 days"), "M11 stale turn 3: {}", vp3.center_text);
+
+    // M19: Deleting the session log and syncing MUST remove all basins for that leaf!
+    assert!(!bank.list_basins(Some("chat")).unwrap().is_empty());
+    fs::remove_file(&log_path).unwrap();
+    let rep_del = bank.sync_bank("chat").unwrap();
+    assert_eq!(rep_del.doc_count, 0);
+    assert!(
+        bank.list_basins(Some("chat")).unwrap().is_empty(),
+        "M19 ghost basins survived session log deletion!"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn grok5_h4_repro2_singleton_vs_cluster_background_z() {
+    let unit = |mut v: [f32; 256]| -> [f32; 256] {
+        let n = v.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>().sqrt() as f32;
+        for x in &mut v {
+            *x /= n;
+        }
+        v
+    };
+    let make_cluster = |k: usize| {
+        let mut v = [0.0f32; 256];
+        v[0] = 1.0;
+        v[k] = 0.8;
+        unit(v)
+    };
+    let mut solo = [0.0f32; 256];
+    solo[10] = 1.0;
+    let mut o1 = [0.0f32; 256];
+    o1[20] = 1.0;
+    let mut o2 = [0.0f32; 256];
+    o2[30] = 1.0;
+    let items = vec![
+        ("c1".into(), make_cluster(1)),
+        ("c2".into(), make_cluster(2)),
+        ("c3".into(), make_cluster(3)),
+        ("solo".into(), solo),
+        ("o1".into(), o1),
+        ("o2".into(), o2),
+    ];
+    let (basins, edges, _cone) = build_basins_online("kb", &items);
+    let bmap: BTreeMap<_, _> = basins.iter().map(|b| (b.basin_id.as_str(), b)).collect();
+    let emap: BTreeMap<_, _> = edges.iter().map(|e| (e.pointer_key.as_str(), e)).collect();
+    let cands: Vec<WideNetCandidate> = items
+        .iter()
+        .map(|(k, v)| {
+            let e = emap[k.as_str()];
+            let b = bmap[e.basin_id.as_str()];
+            WideNetCandidate {
+                pointer_key: k.clone(),
+                bank_id: "kb".into(),
+                basin_id: Some(b.basin_id.clone()),
+                wpk256: *v,
+                sub_anchors: vec![*v],
+                delta_w: Some(anamnesis_v2::bank_v2::decode_wpk256_f16(&e.delta_w_f16)),
+                basin_centroid: Some(anamnesis_v2::bank_v2::decode_wpk256_f16(&b.centroid_f16)),
+                basin_mu_cos: b.mu_cos,
+                basin_sigma_cos: b.sigma_cos,
+                hub_bias: 0.0,
+            }
+        })
+        .collect();
+
+    // Query with cos=0.55 to solo and 0.45 to each of c1..c3 MUST rank solo #1!
+    let mut q = [0.0f32; 256];
+    let c_norm = (1.0f64 + 0.64f64).sqrt();
+    q[0] = (0.45 * c_norm) as f32;
+    q[10] = 0.55;
+    let q = unit(q);
+    let hits = score_wide_net_additive(&q, &cands, f64::NEG_INFINITY, 6);
+    assert_eq!(hits[0].pointer_key, "solo", "H4 Repro 2: solo lost to cluster: {hits:?}");
+    assert!(hits[0].z_score > 0.0, "H4 Repro 2: expected positive z for solo, got {}", hits[0].z_score);
+
+    // Querying solo with itself and min_z=0 MUST return solo with z > 0!
+    let self_hits = score_wide_net_additive(&solo, &cands, 0.0, 6);
+    assert_eq!(self_hits.first().map(|h| h.pointer_key.as_str()), Some("solo"));
+    assert!(self_hits[0].z_score > 0.0);
+}
+
+#[test]
+fn grok5_m12_leaf_preservation_root_reset_and_single_file_guard() {
+    let dir = temp_dir("m12-bank");
+    let d1 = dir.join("d1");
+    let d2 = dir.join("d2");
+    fs::create_dir_all(&d1).unwrap();
+    fs::create_dir_all(&d2).unwrap();
+    fs::write(d1.join("a.txt"), "Alpha public document one.\n").unwrap();
+    fs::write(d1.join("b.txt"), "Beta public document two.\n").unwrap();
+    fs::write(d1.join("secret.txt"), "Top secret credentials file.\n").unwrap();
+    fs::write(d2.join("new.txt"), "Fresh document in new directory.\n").unwrap();
+
+    let bank = Bank::open_or_create(dir.join("m12.bank")).unwrap();
+    bank.add_fs_leaf("notes", &d1, &["secret*".into()]).unwrap();
+    assert_eq!(bank.sync_bank("notes").unwrap().doc_count, 2);
+
+    // Re-adding with exclude_globs = None MUST preserve existing exclusion globs.
+    bank.add_or_refresh_fs_leaf("notes", &d1, None).unwrap();
+    let rep = bank.sync_bank("notes").unwrap();
+    assert_eq!(rep.doc_count, 2, "M12 omitted exclude globs were dropped!");
+
+    // Refuse to silently convert multi-file directory leaf into single_file leaf.
+    assert!(
+        bank.sync_single_file_leaf("notes", d1.join("a.txt")).is_err(),
+        "M12 must refuse converting directory leaf into single_file leaf"
+    );
+
+    // Changing root directory MUST purge old pointers and basins in the same transaction.
+    bank.add_or_refresh_fs_leaf("notes", &d2, None).unwrap();
+    let rep2 = bank.sync_bank("notes").unwrap();
+    assert_eq!(rep2.doc_count, 1);
+    let ptrs = bank.list_pointers("notes").unwrap();
+    assert_eq!(ptrs.len(), 1);
+    assert_eq!(ptrs[0].rel_path, "new.txt");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn grok5_m18_truthful_telemetry_labels() {
+    let rec = StateReadRecord {
+        ts_ms: 42,
+        bank: "kb".into(),
+        basin_id: Some("kb:b0001".into()),
+        wpk_norm: 1.0,
+        csls_score: 0.75,
+        z_score: 1.8,
+        ema_cos: 0.75,
+        gaze_score: 0.0,
+        energy_dustbin: 0.0,
+        mounted: true,
+        outcome: "mounted".into(),
+    };
+    let line = rec.to_jsonl_line_with_truthful_labels(Some(1.0), Some(-0.6));
+    assert!(line.contains("\"identifier_coverage\":1.000000"), "{line}");
+    assert!(line.contains("\"void_score\":-0.600000"), "{line}");
+    assert!(line.contains("\"gaze_score\":null"), "{line}");
+    assert!(line.contains("\"energy_dustbin\":null"), "{line}");
 }

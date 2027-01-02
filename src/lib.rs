@@ -35,8 +35,9 @@ pub use fovea_kv;
 pub use autobrane_tap::DEFAULT_TAP_DGRAM_SOCKET;
 pub use bank::{
     default_bank_path, default_sessions_dir, find_relocated_file_in_scope,
-    find_relocated_file_in_scope_counted, format_session_jsonl_turn, validate_bank_id, Bank,
-    BankEdge, BankKind, BankNode, BankPointer, EdgeMode, LeafPlacementScore, PlacementFit,
+    find_relocated_file_in_scope_counted, format_session_jsonl_turn,
+    format_session_jsonl_turn_strict, validate_bank_id, Bank, BankEdge, BankKind, BankNode,
+    BankPointer, EdgeMode, LeafPlacementScore, PlacementFit,
     PlacementReport, PlacementVerdict, ResolvedBankView, SyncReport, BANK_APP_ID,
     BANK_DEFAULT_FILENAME, BANK_MAX_FILE_CAP, BANK_RELOCATE_MAX_ENTRIES, BANK_USER_VERSION,
     BANK_USER_VERSION_V1,

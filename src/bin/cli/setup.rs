@@ -194,6 +194,9 @@ pub fn walk(
     let profiles = quoted(path_str(&c.profiles_dir)?)?;
     let indexes = array(&c.default_index_dirs)?;
     let mut extra = String::new();
+    if c.wsig_layer_pinned {
+        extra.push_str("\n# Pin explicit wsig_layer depth across v1.14 migrations\nwsig_layer_pinned = true\n");
+    }
     if c.loom {
         extra.push_str("\n# Stateless Loom mode (/v1/completions, gates, aliases)\nloom = true\n");
     } else {
@@ -228,9 +231,6 @@ pub fn walk(
                 c.pagination.min_z
             }
         ));
-    }
-    if c.wsig_layer_pinned {
-        extra.push_str("\n# Pin explicit wsig_layer depth across v1.14 migrations\nwsig_layer_pinned = true\n");
     }
     if c.bank_file.is_some() || c.bank_default.is_some() || c.bank_strict {
         extra.push_str("\n# Pure routing atlas (anamnesis.bank)\n[bank]\n");
@@ -298,6 +298,9 @@ default_index_dirs = {indexes}
     if data.len() > 65536 {
         return Err("config exceeds 64 KiB".into());
     }
+    // Validate the generated TOML in memory before overwriting the user's file (M14).
+    super::toml::parse(&data)
+        .map_err(|e| format!("refusing to write invalid config.toml: {e}"))?;
     println!("\n┌─ {}", ui::path(&c.path));
     for line in data.lines() {
         println!("│ {line}");
@@ -529,6 +532,28 @@ mod tests {
             resolve_rosetta_wsig_layer(12, Some(24), false, false, false, Some(36))?,
             24
         );
+        Ok(())
+    }
+
+    #[test]
+    fn m14_setup_emits_wsig_layer_pinned_before_tables_and_validates() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("anamnesis-m14-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        let cfg_path = dir.join("c.toml");
+        fs::write(
+            &cfg_path,
+            "model_dirs = []\nwsig_layer_pinned = true\n[retrieval]\nhybrid_lexical = false\n",
+        )?;
+        let loaded = Config::load(Some(cfg_path.to_str().ok_or("utf8")?))?;
+        let mut lines = ["", "", "", "", "Y"].into_iter().map(|s| Ok(s.to_owned()));
+        let updated = walk(loaded, &mut lines, true)?;
+        assert!(updated.is_some());
+        let saved = fs::read_to_string(&cfg_path)?;
+        let parsed = super::super::toml::parse(&saved)?;
+        assert_eq!(parsed.wsig_layer_pinned, Some(true));
+        assert_eq!(parsed.retrieval.and_then(|r| r.hybrid_lexical), Some(false));
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }

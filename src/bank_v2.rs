@@ -839,7 +839,8 @@ pub fn score_wide_net_additive(
         }
     }
 
-    let mut hits = Vec::with_capacity(candidates.len());
+    let mut raw_rows = Vec::with_capacity(candidates.len());
+    let mut base_sims = Vec::with_capacity(candidates.len());
     for c in candidates {
         let raw_cos = dot256(query_wpk, &c.wpk256);
         let csls_score = 2.0 * raw_cos - c.hub_bias;
@@ -865,15 +866,35 @@ pub fn score_wide_net_additive(
                 .map(|sa| dot256(query_wpk, sa))
                 .fold(-1.0f64, f64::max)
         };
-        // Per-basin normalization prevents huge noisy banks from distorting crisp small-bank z-scores.
-        // Convex weights sum to 1.0 on the same cosine scale as `basin_mu_cos`, and hubness
-        // centering penalizes strictly *excess* neighborhood density above the basin baseline
-        // so exact matches (`raw_cos = 1.0, sub_maxsim = 1.0`) in tight anisotropic cones stay `z > 0`.
-        let sigma = c.basin_sigma_cos.max(BANK_V2_MIN_SIGMA);
         let base_sim = 0.65 * raw_cos + 0.35 * sub_maxsim;
-        let hub_excess = (c.hub_bias - c.basin_mu_cos).max(0.0);
+        base_sims.push(base_sim);
+        raw_rows.push((c, raw_cos, csls_score, delta_w_boost, sub_maxsim, base_sim));
+    }
+
+    // Calibrate against the shared query-to-document background cosine distribution in this
+    // vector space (never subtracting self-inflated intra-basin `basin_mu_cos = 1.0` on singletons!).
+    let n = base_sims.len() as f64;
+    let bg_mu = base_sims.iter().sum::<f64>() / n;
+    let bg_var = base_sims
+        .iter()
+        .map(|&s| {
+            let d = s - bg_mu;
+            d * d
+        })
+        .sum::<f64>()
+        / n;
+    let bg_sigma = bg_var.sqrt().max(BANK_V2_MIN_SIGMA);
+
+    let mut hits = Vec::with_capacity(candidates.len());
+    for (c, raw_cos, csls_score, delta_w_boost, sub_maxsim, base_sim) in raw_rows {
+        // Penalize strictly excess hubness above the shared query-to-doc background baseline.
+        let hub_excess = (c.hub_bias - bg_mu).max(0.0);
         let combined = base_sim - 0.20 * hub_excess + delta_w_boost;
-        let z_score = (combined - c.basin_mu_cos) / sigma;
+        let z_score = if candidates.len() == 1 {
+            combined / BANK_V2_MIN_SIGMA
+        } else {
+            (combined - bg_mu) / bg_sigma
+        };
         if z_score > min_z {
             hits.push(WideNetHit {
                 pointer_key: c.pointer_key.clone(),

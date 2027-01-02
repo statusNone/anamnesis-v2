@@ -40,7 +40,9 @@ const O_NOFOLLOW: c_int = 0o100000;
 const O_CLOEXEC: c_int = 0o2000000;
 const RTLD_NOW: c_int = 2;
 const RTLD_LOCAL: c_int = 0;
-const KNOWN_CAPS_MASK: u64 = (1u64 << 9) - 1;
+const FOVEA_KV_CAP_CLAMPED_CLOCK: u64 = 1u64 << 9;
+const FOVEA_KV_CAP_EARLY_LANDING: u64 = 1u64 << 10;
+const KNOWN_CAPS_MASK: u64 = (1u64 << 11) - 1;
 
 const CAP_NAMES: &[(u64, &str)] = &[
     (FOVEA_KV_CAP_PAGE_TABLE, "PAGE_TABLE"),
@@ -52,6 +54,8 @@ const CAP_NAMES: &[(u64, &str)] = &[
     (FOVEA_KV_CAP_ELASTIC_LOOPS, "ELASTIC_LOOPS"),
     (FOVEA_KV_CAP_RECURRENT_ISOLATED, "RECURRENT_ISOLATED"),
     (FOVEA_KV_CAP_CKVP_WARM, "CKVP_WARM"),
+    (FOVEA_KV_CAP_CLAMPED_CLOCK, "CLAMPED_CLOCK"),
+    (FOVEA_KV_CAP_EARLY_LANDING, "EARLY_LANDING"),
 ];
 
 type OpenFn = unsafe extern "C" fn(
@@ -504,11 +508,23 @@ mod tests {
 
     #[test]
     fn caps_labels_formats_flags() {
-        let caps = FOVEA_KV_CAP_PAGE_TABLE | FOVEA_KV_CAP_NOPE_DIMMER | FOVEA_KV_CAP_ELASTIC_LOOPS;
+        let caps = FOVEA_KV_CAP_PAGE_TABLE
+            | FOVEA_KV_CAP_NOPE_DIMMER
+            | FOVEA_KV_CAP_ELASTIC_LOOPS
+            | FOVEA_KV_CAP_CLAMPED_CLOCK
+            | FOVEA_KV_CAP_EARLY_LANDING;
         assert_eq!(
             caps_labels(caps),
-            vec!["PAGE_TABLE", "NOPE_DIMMER", "ELASTIC_LOOPS"]
+            vec![
+                "PAGE_TABLE",
+                "NOPE_DIMMER",
+                "ELASTIC_LOOPS",
+                "CLAMPED_CLOCK",
+                "EARLY_LANDING",
+            ]
         );
+        assert_eq!(KNOWN_CAPS_MASK & FOVEA_KV_CAP_CLAMPED_CLOCK, FOVEA_KV_CAP_CLAMPED_CLOCK);
+        assert_eq!(KNOWN_CAPS_MASK & FOVEA_KV_CAP_EARLY_LANDING, FOVEA_KV_CAP_EARLY_LANDING);
         assert!(caps_labels(0).is_empty());
     }
 }

@@ -877,18 +877,33 @@ fn session_line_searchable_text(line: &str) -> String {
     }
 }
 
-/// Formats a verified JSONL session turn byte slice cleanly for Band-1 mounting.
-pub fn format_session_jsonl_turn(slice: &[u8]) -> String {
-    let line = String::from_utf8_lossy(slice);
-    let trimmed = line.trim();
+/// Formats a verified JSONL session turn byte slice strictly, failing closed if the slice
+/// contains more than one non-empty JSONL record (prevents leaking adjacent/denied turns).
+pub fn format_session_jsonl_turn_strict(slice: &[u8]) -> Result<String> {
+    let text = std::str::from_utf8(slice)
+        .map_err(|_| Error::CorruptFormat("session turn is not valid UTF-8".into()))?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(Error::CorruptFormat("session turn is empty".into()));
+    }
+    if trimmed.contains(['\n', '\r']) {
+        return Err(Error::CorruptFormat(
+            "session turn slice contains multiple JSONL records".into(),
+        ));
+    }
     let role = extract_json_string_field(trimmed, "role");
     let content = extract_json_string_field(trimmed, "content")
         .or_else(|| extract_json_string_field(trimmed, "text"));
-    match (role, content) {
+    Ok(match (role, content) {
         (Some(r), Some(c)) => format!("[{r}]\n{c}\n"),
         (None, Some(c)) => format!("{c}\n"),
         _ => format!("{trimmed}\n"),
-    }
+    })
+}
+
+/// Formats a verified JSONL session turn byte slice cleanly for Band-1 mounting.
+pub fn format_session_jsonl_turn(slice: &[u8]) -> String {
+    format_session_jsonl_turn_strict(slice).unwrap_or_default()
 }
 
 fn looks_like_json_object(line: &str) -> bool {
@@ -1441,6 +1456,12 @@ impl Bank {
         self.step_done(guard.0)
     }
 
+    /// Returns the optional `single_file:<id>` filename scope for a bank leaf.
+    pub fn single_file_scope(&self, id: &str) -> Result<Option<String>> {
+        validate_bank_id(id)?;
+        self.get_meta(&format!("single_file:{id}"))
+    }
+
     fn get_meta(&self, key: &str) -> Result<Option<String>> {
         let guard = self.prepare("SELECT value FROM meta WHERE key = ?1;")?;
         bind_text(guard.0, 1, key)?;
@@ -1535,13 +1556,41 @@ impl Bank {
         let now = now_unix_s();
 
         self.with_immediate_tx(|| {
-            if let Some(existing) = self.get_node_inner(id)? {
+            let root_changed = if let Some(existing) = self.get_node_inner(id)? {
                 if existing.kind != BankKind::Fs {
                     return Err(Error::InvalidArg(format!(
                         "bank node {id:?} already exists with kind {}",
                         existing.kind.as_str()
                     )));
                 }
+                existing.root_path.as_deref() != Some(canon.as_path())
+            } else {
+                false
+            };
+            if root_changed {
+                let prefix = format!("{id}:");
+                let ptr_prefix = format!("{id}|");
+                if self.table_exists("bridges")? {
+                    let del_br = self.prepare(
+                        "DELETE FROM bridges WHERE substr(src_id, 1, length(?1)) = ?1 \
+                         OR substr(dst_id, 1, length(?1)) = ?1 \
+                         OR substr(src_id, 1, length(?2)) = ?2 \
+                         OR substr(dst_id, 1, length(?2)) = ?2;",
+                    )?;
+                    bind_text(del_br.0, 1, &prefix)?;
+                    bind_text(del_br.0, 2, &ptr_prefix)?;
+                    self.step_done(del_br.0)?;
+                }
+                if self.table_exists("basins")? {
+                    let del_b = self.prepare("DELETE FROM basins WHERE bank_id = ?1;")?;
+                    bind_text(del_b.0, 1, id)?;
+                    self.step_done(del_b.0)?;
+                }
+                let del_p = self.prepare("DELETE FROM pointers WHERE bank_id = ?1;")?;
+                bind_text(del_p.0, 1, id)?;
+                self.step_done(del_p.0)?;
+                self.replace_term_blob(id, None, 0, now)?;
+                self.update_node_geometry(id, None, None, None, None, 0, now)?;
             }
             match globs_opt {
                 Some(ref globs_str) => {
@@ -2878,16 +2927,37 @@ impl Bank {
         if !log_path.exists() {
             let deleted = existing_rows.len();
             let has_blob = self.load_term_blob(&node.id)?.is_some();
-            if deleted > 0 || has_blob || node.doc_count != 0 {
-                self.with_immediate_tx(|| {
+            self.with_immediate_tx(|| {
+                let prefix = format!("{}:", node.id);
+                let ptr_prefix = format!("{}|", node.id);
+                let mut had_basins = false;
+                if self.table_exists("basins")? {
+                    let del_b = self.prepare("DELETE FROM basins WHERE bank_id = ?1;")?;
+                    bind_text(del_b.0, 1, &node.id)?;
+                    self.step_done(del_b.0)?;
+                    had_basins = unsafe { sqlite3_changes(self.db) } > 0;
+                }
+                if self.table_exists("bridges")? {
+                    let del_br = self.prepare(
+                        "DELETE FROM bridges WHERE substr(src_id, 1, length(?1)) = ?1 \
+                         OR substr(dst_id, 1, length(?1)) = ?1 \
+                         OR substr(src_id, 1, length(?2)) = ?2 \
+                         OR substr(dst_id, 1, length(?2)) = ?2;",
+                    )?;
+                    bind_text(del_br.0, 1, &prefix)?;
+                    bind_text(del_br.0, 2, &ptr_prefix)?;
+                    self.step_done(del_br.0)?;
+                }
+                if deleted > 0 || has_blob || had_basins || node.doc_count != 0 {
                     let del = self.prepare("DELETE FROM pointers WHERE bank_id = ?1;")?;
                     bind_text(del.0, 1, &node.id)?;
                     self.step_done(del.0)?;
                     self.update_node_geometry(&node.id, None, None, None, None, 0, now)?;
                     self.replace_term_blob(&node.id, None, 0, now)?;
-                    self.touch_updated_at()
-                })?;
-            }
+                    self.touch_updated_at()?;
+                }
+                Ok(())
+            })?;
             return Ok(SyncReport {
                 bank_id: node.id.clone(),
                 kind: BankKind::Session,
@@ -2958,12 +3028,14 @@ impl Bank {
             }
             let span_len = byte_end.saturating_sub(byte_start);
             let searchable = session_line_searchable_text(line_str);
+            // Always verify SHA-256 so equal-length in-place edits re-index cleanly (M11).
+            let sha_hex = hex_encode(&sha256_bytes(slice));
 
             if let Some(prev) = existing_by_span.get(&(byte_start, byte_end)) {
-                // Append-only incremental fast path: skip re-hashing/re-vectorizing unchanged prefix lines.
                 if prev.rel_path == file_name
                     && prev.line_start == line_no
                     && prev.size_bytes == span_len
+                    && prev.sha256_hex == sha_hex
                     && hint.size >= prev.byte_end
                 {
                     let mut kept = prev.clone();
@@ -2979,7 +3051,6 @@ impl Bank {
                 }
             }
 
-            let sha_hex = hex_encode(&sha256_bytes(slice));
             let vec_f16 = text_to_jepa512_sketch(&searchable).to_vec();
             let doc_len_tokens = count_doc_tokens(&searchable);
             let ptr = BankPointer {
@@ -3523,6 +3594,25 @@ impl Bank {
                 "expected non-empty UTF-8 text file: {}",
                 path.display()
             )));
+        }
+        // Refuse to silently convert an existing multi-file directory leaf into a single_file leaf (M12).
+        if let Some(existing) = self.get_node(id)? {
+            if existing.kind != BankKind::Fs {
+                return Err(Error::InvalidArg(format!(
+                    "bank node {id:?} already exists with kind {}",
+                    existing.kind.as_str()
+                )));
+            }
+            if self.get_meta(&format!("single_file:{id}"))?.is_none() {
+                let existing_ptrs = self.list_pointers(id)?;
+                if existing_ptrs.len() > 1
+                    || existing_ptrs.iter().any(|p| p.rel_path != fname)
+                {
+                    return Err(Error::InvalidArg(format!(
+                        "refusing to convert directory leaf {id:?} into single-file leaf for {fname:?}; use a separate --bank name"
+                    )));
+                }
+            }
         }
         self.upsert_fs_leaf_inner(id, parent, Some(&[]), Some(fname))?;
         self.sync_bank(id)

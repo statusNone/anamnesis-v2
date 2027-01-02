@@ -409,16 +409,8 @@ fn bank_relocated_file_resolves_and_outside_move_fails_closed_e2e() -> Result<()
         "out-of-scope move must return HTTP 400: {r_gone}"
     );
     let (_hdr, body) = r_gone.split_once("\r\n\r\n").ok_or("missing HTTP body")?;
-    let marker = "\"message\":\"";
-    let msg_start = body
-        .find(marker)
-        .ok_or_else(|| format!("missing error.message in body: {body}"))?
-        + marker.len();
-    let msg_tail = &body[msg_start..];
-    let msg_end = msg_tail
-        .find('"')
-        .ok_or_else(|| format!("unterminated error.message in body: {body}"))?;
-    let err_msg = &msg_tail[..msg_end];
+    let err_msg = parse_error_message(body)
+        .ok_or_else(|| format!("missing or invalid JSON error.message in body: {body}"))?;
     assert!(
         err_msg.contains("SourceMissing") && err_msg.contains("alpha.txt"),
         "expected error.message to contain SourceMissing and alpha.txt, got: {err_msg}"
@@ -426,6 +418,288 @@ fn bank_relocated_file_resolves_and_outside_move_fails_closed_e2e() -> Result<()
 
     stop_server(srv)?;
     Ok(())
+}
+
+/// Strict zero-dependency JSON parser that extracts root `error.message` only.
+/// Rejects malformed JSON, trailing garbage, top-level `"message"`, and non-string values.
+fn parse_error_message(input: &str) -> Option<String> {
+    struct P<'a> {
+        s: &'a str,
+        pos: usize,
+    }
+    impl<'a> P<'a> {
+        fn ws(&mut self) {
+            while let Some(b) = self.s.as_bytes().get(self.pos) {
+                if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        fn peek(&self) -> Option<u8> {
+            self.s.as_bytes().get(self.pos).copied()
+        }
+        fn take(&mut self, expected: u8) -> Option<()> {
+            if self.peek() == Some(expected) {
+                self.pos += 1;
+                Some(())
+            } else {
+                None
+            }
+        }
+        fn parse_str(&mut self) -> Option<String> {
+            self.take(b'"')?;
+            let mut out = String::new();
+            loop {
+                let ch = self.s.get(self.pos..)?.chars().next()?;
+                self.pos += ch.len_utf8();
+                match ch {
+                    '"' => return Some(out),
+                    '\\' => {
+                        let esc = self.s.get(self.pos..)?.chars().next()?;
+                        self.pos += esc.len_utf8();
+                        match esc {
+                            '"' => out.push('"'),
+                            '\\' => out.push('\\'),
+                            '/' => out.push('/'),
+                            'b' => out.push('\u{08}'),
+                            'f' => out.push('\u{0c}'),
+                            'n' => out.push('\n'),
+                            'r' => out.push('\r'),
+                            't' => out.push('\t'),
+                            'u' => {
+                                let hex = self.s.get(self.pos..self.pos + 4)?;
+                                self.pos += 4;
+                                let code = u32::from_str_radix(hex, 16).ok()?;
+                                if (0xD800..=0xDBFF).contains(&code) {
+                                    if self.s.get(self.pos..self.pos + 2) != Some("\\u") {
+                                        return None;
+                                    }
+                                    let low_hex = self.s.get(self.pos + 2..self.pos + 6)?;
+                                    let low = u32::from_str_radix(low_hex, 16).ok()?;
+                                    if !(0xDC00..=0xDFFF).contains(&low) {
+                                        return None;
+                                    }
+                                    self.pos += 6;
+                                    let combined =
+                                        0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                                    out.push(char::from_u32(combined)?);
+                                } else {
+                                    out.push(char::from_u32(code)?);
+                                }
+                            }
+                            _ => return None,
+                        }
+                    }
+                    c if (c as u32) < 0x20 => return None,
+                    c => out.push(c),
+                }
+            }
+        }
+        fn skip_value(&mut self) -> Option<()> {
+            self.ws();
+            match self.peek()? {
+                b'"' => {
+                    self.parse_str()?;
+                    Some(())
+                }
+                b'{' => {
+                    self.pos += 1;
+                    self.ws();
+                    if self.peek() == Some(b'}') {
+                        self.pos += 1;
+                        return Some(());
+                    }
+                    loop {
+                        self.ws();
+                        self.parse_str()?;
+                        self.ws();
+                        self.take(b':')?;
+                        self.skip_value()?;
+                        self.ws();
+                        match self.peek()? {
+                            b',' => self.pos += 1,
+                            b'}' => {
+                                self.pos += 1;
+                                return Some(());
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+                b'[' => {
+                    self.pos += 1;
+                    self.ws();
+                    if self.peek() == Some(b']') {
+                        self.pos += 1;
+                        return Some(());
+                    }
+                    loop {
+                        self.skip_value()?;
+                        self.ws();
+                        match self.peek()? {
+                            b',' => self.pos += 1,
+                            b']' => {
+                                self.pos += 1;
+                                return Some(());
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+                b't' => self.take_lit(b"true"),
+                b'f' => self.take_lit(b"false"),
+                b'n' => self.take_lit(b"null"),
+                b'-' | b'0'..=b'9' => {
+                    if self.peek() == Some(b'-') {
+                        self.pos += 1;
+                    }
+                    let start = self.pos;
+                    while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                        self.pos += 1;
+                    }
+                    if self.pos == start {
+                        return None;
+                    }
+                    if self.peek() == Some(b'.') {
+                        self.pos += 1;
+                        let fstart = self.pos;
+                        while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                            self.pos += 1;
+                        }
+                        if self.pos == fstart {
+                            return None;
+                        }
+                    }
+                    if matches!(self.peek(), Some(b'e' | b'E')) {
+                        self.pos += 1;
+                        if matches!(self.peek(), Some(b'+' | b'-')) {
+                            self.pos += 1;
+                        }
+                        let estart = self.pos;
+                        while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                            self.pos += 1;
+                        }
+                        if self.pos == estart {
+                            return None;
+                        }
+                    }
+                    Some(())
+                }
+                _ => None,
+            }
+        }
+        fn take_lit(&mut self, lit: &[u8]) -> Option<()> {
+            if self.s.as_bytes().get(self.pos..self.pos + lit.len()) == Some(lit) {
+                self.pos += lit.len();
+                Some(())
+            } else {
+                None
+            }
+        }
+        fn parse_object_extract(&mut self, target_key: &str) -> Option<Option<String>> {
+            self.ws();
+            self.take(b'{')?;
+            self.ws();
+            let mut found = None;
+            if self.peek() == Some(b'}') {
+                self.pos += 1;
+                return Some(None);
+            }
+            loop {
+                self.ws();
+                let key = self.parse_str()?;
+                self.ws();
+                self.take(b':')?;
+                self.ws();
+                if key == target_key {
+                    let s = self.parse_str()?;
+                    found = Some(s);
+                } else {
+                    self.skip_value()?;
+                }
+                self.ws();
+                match self.peek()? {
+                    b',' => self.pos += 1,
+                    b'}' => {
+                        self.pos += 1;
+                        return Some(found);
+                    }
+                    _ => return None,
+                }
+            }
+        }
+    }
+
+    let mut p = P { s: input, pos: 0 };
+    p.ws();
+    p.take(b'{')?;
+    p.ws();
+    let mut err_msg = None;
+    if p.peek() == Some(b'}') {
+        p.pos += 1;
+    } else {
+        loop {
+            p.ws();
+            let key = p.parse_str()?;
+            p.ws();
+            p.take(b':')?;
+            p.ws();
+            if key == "error" {
+                err_msg = p.parse_object_extract("message")?;
+            } else {
+                p.skip_value()?;
+            }
+            p.ws();
+            match p.peek()? {
+                b',' => p.pos += 1,
+                b'}' => {
+                    p.pos += 1;
+                    break;
+                }
+                _ => return None,
+            }
+        }
+    }
+    p.ws();
+    if p.pos != p.s.len() {
+        return None;
+    }
+    err_msg
+}
+
+#[test]
+fn json_error_message_parser_strict() {
+    // Top-level "message" must be rejected.
+    assert_eq!(
+        parse_error_message(r#"{"message":"SourceMissing alpha.txt"}"#),
+        None
+    );
+    // Nested unrelated "error.message" must be rejected.
+    assert_eq!(
+        parse_error_message(r#"{"other":{"error":{"message":"SourceMissing alpha.txt"}}}"#),
+        None
+    );
+    // Arbitrary valid JSON whitespace succeeds.
+    assert_eq!(
+        parse_error_message(
+            "{\n  \"error\": { \"message\" : \"SourceMissing(): workspace:alpha.txt\" }\n}"
+        )
+        .as_deref(),
+        Some("SourceMissing(): workspace:alpha.txt")
+    );
+    // Escapes decode cleanly and trailing garbage is rejected.
+    assert_eq!(
+        parse_error_message(r#"{"error":{"type":"invalid","message":"a \"b\" \\ c \u0041"}}"#)
+            .as_deref(),
+        Some("a \"b\" \\ c A")
+    );
+    assert_eq!(
+        parse_error_message(r#"{"error":{"message":"SourceMissing alpha.txt"}} trailing"#),
+        None
+    );
+    assert_eq!(parse_error_message(r#"{"error":{"message":123}}"#), None);
 }
 
 #[test]

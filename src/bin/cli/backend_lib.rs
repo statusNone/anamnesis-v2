@@ -81,6 +81,14 @@ pub struct LoadedBackendLib {
     pub symbol: String,
 }
 
+impl LoadedBackendLib {
+    /// Returns the raw `dlopen` handle for optional ABI probes (e.g. `Fovea Compass v2.4`).
+    /// Callers MUST drop any derived sessions before `LoadedBackendLib` drops (`dlclose`).
+    pub(super) fn raw_handle(&self) -> *mut c_void {
+        self.handle
+    }
+}
+
 impl Drop for LoadedBackendLib {
     fn drop(&mut self) {
         if !self.handle.is_null() {

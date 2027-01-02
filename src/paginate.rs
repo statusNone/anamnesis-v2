@@ -1423,7 +1423,10 @@ impl ViewportTabSet {
         let step = step_bytes.unwrap_or(tab.window_bytes / 2).max(1);
         let width = tab.window_bytes.min(tab.doc_len);
         let new_start = tab.byte_start.saturating_sub(step);
-        let new_end = new_start.saturating_add(width).min(tab.doc_len);
+        let new_end = new_start
+            .saturating_add(width)
+            .min(tab.doc_len)
+            .min(tab.byte_end);
         if new_start == tab.byte_start && new_end == tab.byte_end {
             return None;
         }
@@ -1433,7 +1436,8 @@ impl ViewportTabSet {
     }
 
     /// Slides the active tab's viewport downward by `step_bytes.unwrap_or(window_bytes / 2).max(1)`,
-    /// clamping at `doc_len` while preserving `window_bytes` width where `doc_len >= window_bytes`.
+    /// clamping at `doc_len` while preserving `window_bytes` width where `doc_len >= window_bytes`
+    /// and never retreating `byte_start` backwards (`R3-L1` monotonicity).
     /// Returns `None` when no tab is active or the active tab is already pinned at `doc_len`.
     pub fn pan_down(&mut self, step_bytes: Option<usize>) -> Option<&TabCursor> {
         let active_id = self.active.as_deref()?;
@@ -1445,7 +1449,7 @@ impl ViewportTabSet {
         let step = step_bytes.unwrap_or(tab.window_bytes / 2).max(1);
         let width = tab.window_bytes.min(tab.doc_len);
         let new_end = tab.byte_end.saturating_add(step).min(tab.doc_len);
-        let new_start = new_end.saturating_sub(width);
+        let new_start = new_end.saturating_sub(width).max(tab.byte_start);
         if new_start == tab.byte_start && new_end == tab.byte_end {
             return None;
         }

@@ -1,0 +1,205 @@
+/* SPDX-License-Identifier: MIT
+ * Test-only pure C11 Fovea Compass v2.4.0 mock shared library.
+ * Compiled with -std=c11 -shared -fPIC -O2 -I../fovea-kv/include.
+ * Omarchy hygiene: zero <assert.h>, zero assert(), zero abort(), zero CUDA.
+ */
+#define _POSIX_C_SOURCE 200809L
+#include "fovea_kv_compass.h"
+
+#include <math.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+struct fovea_kv_compass_s {
+    int32_t  hidden_dim;
+    int32_t  proj_dim;
+    int32_t  max_landmarks;
+    int32_t  n_active;
+    float    ema_alpha;
+    float    lambda_hub;
+    uint64_t seq;
+    uint16_t *centroids_f16;
+    uint32_t *ids;
+    uint8_t  *kinds;
+    float    *hub_bias;
+};
+
+static float f16_bits_to_f32(uint16_t bits) {
+    uint32_t sign = (uint32_t)(bits >> 15) << 31;
+    uint32_t exp  = (uint32_t)((bits >> 10) & 0x1fu);
+    uint32_t mant = (uint32_t)(bits & 0x03ffu);
+    uint32_t out_bits = 0u;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            out_bits = sign;
+        } else {
+            int32_t e = -14;
+            while ((mant & 0x0400u) == 0u) {
+                mant <<= 1;
+                e -= 1;
+            }
+            mant &= 0x03ffu;
+            out_bits = sign | ((uint32_t)(e + 127) << 23) | (mant << 13);
+        }
+    } else if (exp == 31u) {
+        return 0.0f;
+    } else {
+        out_bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float f = 0.0f;
+    memcpy(&f, &out_bits, sizeof(f));
+    return f;
+}
+
+uint32_t fovea_kv_compass_abi_version(void) {
+    return FOVEA_KV_COMPASS_ABI_VERSION;
+}
+
+fovea_kv_compass_t *fovea_kv_compass_create(
+    int32_t hidden_dim,
+    int32_t proj_dim,
+    int32_t max_landmarks,
+    int32_t top_k) {
+    if (hidden_dim <= 0 || proj_dim <= 0 || max_landmarks <= 0 || top_k != (int32_t)FOVEA_KV_COMPASS_TOP_K) {
+        return NULL;
+    }
+    fovea_kv_compass_t *ctx = (fovea_kv_compass_t *)calloc(1, sizeof(*ctx));
+    if (!ctx) {
+        return NULL;
+    }
+    ctx->hidden_dim = hidden_dim;
+    ctx->proj_dim = proj_dim;
+    ctx->max_landmarks = max_landmarks;
+    ctx->ema_alpha = 1.0f;
+    ctx->lambda_hub = 1.0f;
+    ctx->centroids_f16 = (uint16_t *)calloc((size_t)max_landmarks * (size_t)proj_dim, sizeof(uint16_t));
+    ctx->ids = (uint32_t *)calloc((size_t)max_landmarks, sizeof(uint32_t));
+    ctx->kinds = (uint8_t *)calloc((size_t)max_landmarks, sizeof(uint8_t));
+    ctx->hub_bias = (float *)calloc((size_t)max_landmarks, sizeof(float));
+    if (!ctx->centroids_f16 || !ctx->ids || !ctx->kinds || !ctx->hub_bias) {
+        fovea_kv_compass_destroy(ctx);
+        return NULL;
+    }
+    return ctx;
+}
+
+void fovea_kv_compass_destroy(fovea_kv_compass_t *ctx) {
+    if (!ctx) {
+        return;
+    }
+    free(ctx->centroids_f16);
+    free(ctx->ids);
+    free(ctx->kinds);
+    free(ctx->hub_bias);
+    free(ctx);
+}
+
+int32_t fovea_kv_compass_upload_landmarks_f16(
+    fovea_kv_compass_t *ctx,
+    int32_t             count,
+    const uint16_t     *L_unit_f16,
+    const uint32_t     *ids,
+    const uint8_t      *kinds) {
+    if (!ctx || count < 0 || count > ctx->max_landmarks) {
+        return FOVEA_KV_COMPASS_ERR_ARG;
+    }
+    if (count > 0 && (!L_unit_f16 || !ids || !kinds)) {
+        return FOVEA_KV_COMPASS_ERR_ARG;
+    }
+    memset(ctx->centroids_f16, 0, (size_t)ctx->max_landmarks * (size_t)ctx->proj_dim * sizeof(uint16_t));
+    memset(ctx->ids, 0xFF, (size_t)ctx->max_landmarks * sizeof(uint32_t));
+    memset(ctx->kinds, 0, (size_t)ctx->max_landmarks * sizeof(uint8_t));
+    memset(ctx->hub_bias, 0, (size_t)ctx->max_landmarks * sizeof(float));
+    if (count > 0) {
+        memcpy(ctx->centroids_f16, L_unit_f16, (size_t)count * (size_t)ctx->proj_dim * sizeof(uint16_t));
+        memcpy(ctx->ids, ids, (size_t)count * sizeof(uint32_t));
+        memcpy(ctx->kinds, kinds, (size_t)count * sizeof(uint8_t));
+    }
+    ctx->n_active = count;
+    return FOVEA_KV_COMPASS_OK;
+}
+
+int32_t fovea_kv_compass_upload_hub_bias_f32(
+    fovea_kv_compass_t *ctx,
+    int32_t             count,
+    const float        *hub_bias,
+    float               lambda_hub) {
+    if (!ctx || count < 0 || count > ctx->n_active || !isfinite(lambda_hub)) {
+        return FOVEA_KV_COMPASS_ERR_ARG;
+    }
+    if (count > 0 && !hub_bias) {
+        return FOVEA_KV_COMPASS_ERR_ARG;
+    }
+    memset(ctx->hub_bias, 0, (size_t)ctx->max_landmarks * sizeof(float));
+    for (int32_t i = 0; i < count; ++i) {
+        if (!isfinite(hub_bias[i])) {
+            return FOVEA_KV_COMPASS_ERR_ARG;
+        }
+        /* Safety invariant: apply CSLS hub_bias strictly on TOPIC slots. */
+        if (ctx->kinds[i] == FOVEA_KV_LM_TOPIC) {
+            ctx->hub_bias[i] = hub_bias[i];
+        }
+    }
+    ctx->lambda_hub = lambda_hub;
+    return FOVEA_KV_COMPASS_OK;
+}
+
+int32_t fovea_kv_compass_set_ema(fovea_kv_compass_t *ctx, float alpha) {
+    if (!ctx || !isfinite(alpha) || alpha <= 0.0f || alpha > 1.0f) {
+        return FOVEA_KV_COMPASS_ERR_ARG;
+    }
+    ctx->ema_alpha = alpha;
+    return FOVEA_KV_COMPASS_OK;
+}
+
+int32_t fovea_kv_compass_eval_host(
+    fovea_kv_compass_t     *ctx,
+    const float            *h_hidden_f32,
+    int32_t                 n_rows,
+    int32_t                 pool_mode,
+    fovea_kv_compass_hit_t *out_hit) {
+    (void)pool_mode;
+    if (!ctx || !h_hidden_f32 || n_rows <= 0 || !out_hit) {
+        return FOVEA_KV_COMPASS_ERR_ARG;
+    }
+    memset(out_hit, 0, sizeof(*out_hit));
+    ctx->seq += 1u;
+    out_hit->seq = ctx->seq;
+    out_hit->n_active = (uint32_t)ctx->n_active;
+    out_hit->action_id = FOVEA_KV_COMPASS_INVALID_ID;
+    out_hit->mounted_id = FOVEA_KV_COMPASS_INVALID_ID;
+    out_hit->topic_id = FOVEA_KV_COMPASS_INVALID_ID;
+    out_hit->topic_score = -1e9f;
+    out_hit->topic_second_score = -1e9f;
+    for (uint32_t k = 0; k < FOVEA_KV_COMPASS_TOP_K; ++k) {
+        out_hit->top_ids[k] = FOVEA_KV_COMPASS_INVALID_ID;
+        out_hit->top_scores[k] = -1e9f;
+    }
+
+    int32_t d = ctx->proj_dim;
+    if (d > ctx->hidden_dim) {
+        d = ctx->hidden_dim;
+    }
+    for (int32_t i = 0; i < ctx->n_active; ++i) {
+        if (ctx->kinds[i] == FOVEA_KV_LM_EMPTY || ctx->ids[i] == FOVEA_KV_COMPASS_INVALID_ID) {
+            continue;
+        }
+        float dot = 0.0f;
+        const uint16_t *row = ctx->centroids_f16 + (size_t)i * (size_t)ctx->proj_dim;
+        for (int32_t c = 0; c < d; ++c) {
+            dot += h_hidden_f32[c] * f16_bits_to_f32(row[c]);
+        }
+        if (ctx->kinds[i] == FOVEA_KV_LM_TOPIC) {
+            dot -= ctx->lambda_hub * ctx->hub_bias[i];
+            if (dot > out_hit->topic_score) {
+                out_hit->topic_second_score = out_hit->topic_score;
+                out_hit->topic_score = dot;
+                out_hit->topic_id = ctx->ids[i];
+            } else if (dot > out_hit->topic_second_score) {
+                out_hit->topic_second_score = dot;
+            }
+        }
+    }
+    return FOVEA_KV_COMPASS_OK;
+}

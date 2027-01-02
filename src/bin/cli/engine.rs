@@ -197,9 +197,13 @@ pub struct Engine {
     pub(super) tab_pointers: BTreeMap<String, PackPointerId>,
     pub sources: Vec<(std::path::PathBuf, bool)>,
     pub kv: FoveaKv,
-    // Field order invariant: `kv` MUST precede `_backend_lib` so `FoveaKv::drop`
-    // (`vtable.destroy`) always runs before `LoadedBackendLib::drop` (`dlclose`).
+    // Field order invariant: `kv` and `compass` MUST precede `_backend_lib` so
+    // `FoveaKv::drop` and `CompassSession::drop` always run before `LoadedBackendLib::drop` (`dlclose`).
+    pub compass: Option<super::compass::CompassSession>,
     _backend_lib: Option<backend_lib::LoadedBackendLib>,
+    pub jepa_v5: Option<anamnesis_v2::JepaV5Projector>,
+    pub rosetta_passport: Option<anamnesis_v2::ProcrustesMap>,
+    pub telemetry: Option<anamnesis_v2::StateTelemetryLog>,
     pub lib: Library,
     pub opts: Options,
     pub tap: Option<Tap>,
@@ -295,6 +299,44 @@ impl Engine {
             .and_then(|l| l.path.to_str())
             .or(self.opts.backend_lib.as_deref())
     }
+
+    fn record_state_telemetry(&self, mount: &Mounts) {
+        let Some(log) = self.telemetry.as_ref() else {
+            return;
+        };
+        let mounted = !mount.skipped && !mount.pages.is_empty();
+        let bank_label = mount
+            .pages
+            .first()
+            .and_then(|p| p.split(':').next())
+            .unwrap_or("none")
+            .to_owned();
+        let basin_id = self
+            .lib
+            .bank_runtime
+            .as_ref()
+            .and_then(|r| r.basins.first().map(|b| b.basin_id.clone()));
+        let rec = anamnesis_v2::StateReadRecord {
+            ts_ms: anamnesis_v2::StateReadRecord::now_ms(),
+            bank: bank_label,
+            basin_id,
+            wpk_norm: if mounted { 1.0 } else { 0.0 },
+            csls_score: 0.0,
+            z_score: -mount.void,
+            ema_cos: 0.0,
+            gaze_score: 0.0,
+            energy_dustbin: mount.void,
+            mounted,
+            outcome: if mount.skipped {
+                "skipped".into()
+            } else if mounted {
+                "mounted".into()
+            } else {
+                "unmounted".into()
+            },
+        };
+        let _ = log.append(&rec);
+    }
     pub fn open(opts: Options) -> Result<Self> {
         let using_backend_lib = opts.backend_lib.is_some();
         if !using_backend_lib {
@@ -342,21 +384,34 @@ impl Engine {
         cfg.threads = opts.threads;
         cfg.band1_max_slots = if opts.loom { 16 } else { 3 };
         let explicit_profile = std::env::var_os("FOVEA_KV_PROFILE").is_some_and(|s| !s.is_empty());
+        let n_layer_hint = if !using_backend_lib && !explicit_profile {
+            super::tap::metadata_string(&opts.model, "general.architecture")
+                .ok()
+                .flatten()
+                .and_then(|arch| {
+                    let key = format!("{arch}.block_count");
+                    super::tap::metadata_u32(&opts.model, &key).ok().flatten()
+                })
+        } else {
+            None
+        };
         let delta = if using_backend_lib {
             0
         } else {
-            profile::apply(&mut cfg, &opts.profiles_dir)?
+            profile::apply_with_options(
+                &mut cfg,
+                &opts.profiles_dir,
+                opts.wsig_layer.is_some() || opts.wsig_layer_pinned,
+                n_layer_hint,
+            )?
         };
         if let Some(layer) = opts.wsig_layer {
             cfg.wsig_layer = i32::try_from(layer).map_err(|_| "wsig_layer out of range")?;
         } else if !using_backend_lib && !explicit_profile {
             // Prefer lower-spine semantic depth (~33%) when no explicit profile or layer override is set.
-            if let Ok(Some(arch)) = super::tap::metadata_string(&opts.model, "general.architecture") {
-                let key = format!("{arch}.block_count");
-                if let Ok(Some(n_layer)) = super::tap::metadata_u32(&opts.model, &key) {
-                    if n_layer >= 3 {
-                        cfg.wsig_layer = lower_spine_wsig_layer(n_layer);
-                    }
+            if let Some(n_layer) = n_layer_hint {
+                if n_layer >= 3 {
+                    cfg.wsig_layer = lower_spine_wsig_layer(n_layer);
                 }
             }
         }
@@ -414,6 +469,7 @@ impl Engine {
         slot.kv_mut().set_sinks_text(&initial_sink)?;
         let mut lib = Library {
             hybrid_lexical: opts.hybrid_lexical,
+            bank_strict: opts.bank_strict,
             ..Default::default()
         };
         for dir in &opts.index {
@@ -452,6 +508,72 @@ impl Engine {
             })
             .transpose()?;
         let (kv, _backend_lib) = slot.into_parts();
+        // Optional auto-load of JEPA v5 (`JPV50001`) + cached `ANMX0001` Rosetta passport
+        // (clean fail-open fallback to raw SubAnchor + CSLS if absent or disabled).
+        let models_cache = anamnesis_v2::default_models_dir().ok();
+        let jepa_v5 = if opts.no_jepa {
+            None
+        } else {
+            models_cache.as_deref().and_then(|dir| {
+                anamnesis_v2::discover_jepa_v5(dir, false)
+                    .ok()
+                    .flatten()
+                    .map(|(_, m)| m)
+            })
+        };
+        let rosetta_passport = if opts.no_rosetta {
+            None
+        } else {
+            models_cache.as_deref().and_then(|dir| {
+                let hash = std::fs::File::open(&opts.model)
+                    .ok()
+                    .and_then(|f| {
+                        let len = f.metadata().ok()?.len();
+                        let h = anamnesis_v2::sha256_bytes(&len.to_le_bytes());
+                        Some(anamnesis_v2::hex_encode(&h[..8]))
+                    })?;
+                anamnesis_v2::discover_passport(dir, &hash)
+                    .ok()
+                    .flatten()
+                    .map(|(_, m)| m)
+            })
+        };
+        // Optional Fovea Compass v2.4 dynamic hook + TOPIC basin centroid & 4 KiB hub_bias upload.
+        let mut compass = _backend_lib.as_ref().and_then(|bl| {
+            let max_lm = lib
+                .bank_runtime
+                .as_ref()
+                .map(|r| r.active_centroids.len().max(16))
+                .unwrap_or(64)
+                .min(65536) as i32;
+            super::compass::CompassSession::try_create(
+                bl.raw_handle(),
+                anamnesis_v2::BANK_V2_WPK_DIM as i32,
+                anamnesis_v2::BANK_V2_WPK_DIM as i32,
+                max_lm,
+            )
+        });
+        if let (Some(comp), Some(rt)) = (compass.as_mut(), lib.bank_runtime.as_ref()) {
+            if !rt.active_centroids.is_empty() {
+                let mut flat_f16 = Vec::with_capacity(
+                    rt.active_centroids.len() * anamnesis_v2::BANK_V2_WPK_DIM,
+                );
+                let mut ids = Vec::with_capacity(rt.active_centroids.len());
+                for (i, c) in rt.active_centroids.iter().enumerate() {
+                    flat_f16.extend(c.iter().map(|&v| anamnesis_v2::f32_to_f16(v)));
+                    ids.push(i as u32);
+                }
+                let _ = comp.upload_topic_basins(&flat_f16, &ids, &rt.hub_bias, 1.0);
+            }
+        }
+        let telemetry = if opts.log_states {
+            opts.telemetry_path
+                .clone()
+                .or_else(|| anamnesis_v2::default_state_telemetry_path().ok())
+                .map(anamnesis_v2::StateTelemetryLog::new)
+        } else {
+            None
+        };
         Ok(Self {
             turns: 0,
             saved: 0,
@@ -463,7 +585,11 @@ impl Engine {
             assistant_prefix,
             last_sink_text: Some(initial_sink),
             kv,
+            compass,
             _backend_lib,
+            jepa_v5,
+            rosetta_passport,
+            telemetry,
             lib,
             opts,
             tap,
@@ -498,6 +624,7 @@ impl Engine {
         self.saved += u64::from(answer.mount.saved);
         self.last_pages = answer.mount.pages.clone();
         self.last_paging = answer.paging.clone();
+        self.record_state_telemetry(&answer.mount);
         Ok(answer)
     }
     pub fn turn_gated(
@@ -526,6 +653,7 @@ impl Engine {
         self.saved += u64::from(answer.mount.saved);
         self.last_pages = answer.mount.pages.clone();
         self.last_paging = answer.paging.clone();
+        self.record_state_telemetry(&answer.mount);
         Ok((answer, report))
     }
     pub fn complete_raw(
@@ -551,6 +679,7 @@ impl Engine {
         self.saved += u64::from(out.mount.saved);
         self.last_pages = out.mount.pages.clone();
         self.last_paging = out.paging.clone();
+        self.record_state_telemetry(&out.mount);
         Ok(out)
     }
     fn complete_raw_inner(
@@ -1720,9 +1849,40 @@ impl Engine {
             return Err("step must be > 0".into());
         }
         let saved_tabs = self.tabs.clone();
-        let Some(_) = self.tabs.active() else {
+        let Some(prev) = self.tabs.active().cloned() else {
             return Ok(None);
         };
+        if dir > 0 && prev.byte_end >= prev.doc_len {
+            // `R3-L1`: check for file growth past cached EOF before returning None so
+            // `/down` extends forward monotonically without dropping or reordering lines.
+            match self.mount_tab_cursor(&prev.session_id) {
+                Ok(refreshed) => {
+                    if refreshed.byte_end > prev.byte_end || refreshed.doc_len > prev.doc_len {
+                        let next_byte_start = refreshed.byte_start.max(prev.byte_start);
+                        let next_byte_end = refreshed.byte_end.max(next_byte_start);
+                        if next_byte_start != refreshed.byte_start
+                            || next_byte_end != refreshed.byte_end
+                        {
+                            let _ = self.tabs.update_active_document(
+                                refreshed.doc_len,
+                                next_byte_start,
+                                next_byte_end,
+                                refreshed.window_bytes,
+                                refreshed.line_span,
+                            );
+                            let updated = self.mount_tab_cursor(&prev.session_id)?;
+                            return Ok(Some(updated));
+                        }
+                        return Ok(Some(refreshed));
+                    }
+                    return Ok(None);
+                }
+                Err(err) => {
+                    self.tabs = saved_tabs;
+                    return Err(err);
+                }
+            }
+        }
         let moved = if dir < 0 {
             self.tabs.pan_up(step_bytes).cloned()
         } else {
@@ -1732,7 +1892,24 @@ impl Engine {
             return Ok(None);
         };
         match self.mount_tab_cursor(&next.session_id) {
-            Ok(updated) => Ok(Some(updated)),
+            Ok(updated) => {
+                // `R3-L1`: guarantee monotonic forward byte/line ordering on `/down` even if
+                // a concurrent EOF append triggered a refresh mid-pan.
+                if dir > 0 && updated.byte_start < prev.byte_start {
+                    let s = prev.byte_start.min(updated.doc_len.saturating_sub(1));
+                    let e = updated.byte_end.max(s).min(updated.doc_len);
+                    let _ = self.tabs.update_active_document(
+                        updated.doc_len,
+                        s,
+                        e,
+                        updated.window_bytes.max(e.saturating_sub(s)).max(1),
+                        None,
+                    );
+                    let repaired = self.mount_tab_cursor(&next.session_id)?;
+                    return Ok(Some(repaired));
+                }
+                Ok(Some(updated))
+            }
             Err(err) => {
                 self.tabs = saved_tabs;
                 Err(err)

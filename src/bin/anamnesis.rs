@@ -5,6 +5,8 @@ mod backend_lib;
 mod bank_cmd;
 #[path = "cli/catalog.rs"]
 mod catalog;
+#[path = "cli/compass.rs"]
+mod compass;
 #[path = "cli/config.rs"]
 mod config;
 #[path = "cli/control.rs"]
@@ -45,7 +47,7 @@ anamnesis ctl [--url http://host:port] [--json] [--no-color] <command> [--] [arg
   mount <target> | unmount | tap on|off [socket] | python on|off | system <prompt> | model <name>
   gate [--model <m>] [--recall <mode>] [--allow <p>] [--deny <p>] [--mount <s>]
 anamnesis models [--config <path>] [--no-color] [--paths]
-anamnesis bank <add|add-session|group|remove|sync|tree|place|export> [options]
+anamnesis bank <add|add-session|group|remove|sync|tree|inspect|basins|bridges|place|export> [options]
 anamnesis update [--check] [--pull] [--force] [--backend auto|cuda|cpu]
 anamnesis repl|serve [--model <path-or-name>] [options]
   -m, --model <name>  GGUF path or model name (defaults to default_model)
@@ -55,6 +57,10 @@ anamnesis repl|serve [--model <path-or-name>] [options]
   --pack <path>       Mount a pointer index (repeatable)
   --bank <selector>   Mount a bank node, .bank[#node], or legacy pack dir (repeatable)
   --bank-file <path>  Override anamnesis.bank file path
+  --strict            Disable wide-net 1-hop bank bridge widening (tight isolation)
+  --log-states        Append zero-prose numeric state telemetry (0600 JSONL)
+  --no-jepa           Disable automatic JEPA v5 projector loading
+  --no-rosetta        Disable automatic ANMX0001 Rosetta passport loading
   --session <name>    Append REPL turns to ~/.local/share/anamnesis/sessions/<name>.jsonl & sync bank
   --python            Enable offline bubblewrap Python (caller-supplied tools use passthrough)
   --tap [socket]      Publish Autobrane telemetry
@@ -117,6 +123,12 @@ struct Options {
     direct_paging_cfg: anamnesis_v2::DirectPagingConfig,
     hybrid_lexical: bool,
     wsig_layer: Option<u32>,
+    wsig_layer_pinned: bool,
+    bank_strict: bool,
+    log_states: bool,
+    telemetry_path: Option<PathBuf>,
+    no_jepa: bool,
+    no_rosetta: bool,
 }
 pub(crate) fn resolve_model_for_backend(
     config: &config::Config,
@@ -202,6 +214,10 @@ fn run() -> Result<()> {
     let mut max_hops_override = None;
     let mut hybrid_lexical_override = None;
     let mut wsig_layer_override = None;
+    let mut bank_strict_override = None;
+    let mut log_states_override = None;
+    let mut no_jepa = false;
+    let mut no_rosetta = false;
     let mut backend_lib_override = None;
     let mut backend_symbol_override = None;
     let mut loops_override = None;
@@ -234,6 +250,12 @@ fn run() -> Result<()> {
         direct_paging_cfg: anamnesis_v2::DirectPagingConfig::default(),
         hybrid_lexical: false,
         wsig_layer: None,
+        wsig_layer_pinned: false,
+        bank_strict: false,
+        log_states: false,
+        telemetry_path: None,
+        no_jepa: false,
+        no_rosetta: false,
     };
     while let Some(arg) = args.next() {
         let mut value = || {
@@ -275,6 +297,10 @@ fn run() -> Result<()> {
             "--hybrid-lexical" => hybrid_lexical_override = Some(true),
             "--no-hybrid-lexical" => hybrid_lexical_override = Some(false),
             "--wsig-layer" => wsig_layer_override = Some(value()?.parse::<u32>()?),
+            "--strict" => bank_strict_override = Some(true),
+            "--log-states" => log_states_override = Some(true),
+            "--no-jepa" => no_jepa = true,
+            "--no-rosetta" => no_rosetta = true,
             "--bind" if cmd == "serve" => o.bind = value()?,
             "--python" => o.python = true,
             "--nope" => o.nope = true,
@@ -323,6 +349,12 @@ fn run() -> Result<()> {
     o.direct_paging_cfg = config.pagination;
     o.hybrid_lexical = hybrid_lexical_override.unwrap_or(config.hybrid_lexical);
     o.wsig_layer = wsig_layer_override;
+    o.wsig_layer_pinned = config.wsig_layer_pinned || wsig_layer_override.is_some();
+    o.bank_strict = bank_strict_override.unwrap_or(config.bank_strict);
+    o.log_states = log_states_override.unwrap_or(config.log_states);
+    o.telemetry_path = config.telemetry_path.clone();
+    o.no_jepa = no_jepa;
+    o.no_rosetta = no_rosetta;
     if let Some(hops) = max_hops_override {
         o.direct_paging_cfg.max_hops = hops;
     }

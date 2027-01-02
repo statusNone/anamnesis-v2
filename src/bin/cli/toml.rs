@@ -15,6 +15,13 @@ pub struct PaginationSettings {
 pub struct BankSettings {
     pub file: Option<String>,
     pub default: Option<String>,
+    pub strict: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TelemetrySettings {
+    pub log_states: Option<bool>,
+    pub path: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -43,7 +50,9 @@ pub struct Settings {
     pub backend_loops: Option<u64>,
     pub pagination: Option<PaginationSettings>,
     pub bank: Option<BankSettings>,
+    pub telemetry: Option<TelemetrySettings>,
     pub retrieval: Option<RetrievalSettings>,
+    pub wsig_layer_pinned: Option<bool>,
     pub gates: BTreeMap<String, GateSettings>,
 }
 
@@ -343,6 +352,7 @@ impl Parser<'_> {
             Root,
             Pagination,
             Bank,
+            Telemetry,
             Retrieval,
             Gate(String),
         }
@@ -377,6 +387,14 @@ impl Parser<'_> {
                     }
                     s.retrieval = Some(RetrievalSettings::default());
                     current = Table::Retrieval;
+                    continue;
+                }
+                if header == "telemetry" {
+                    if s.telemetry.is_some() {
+                        return Err("duplicate table [telemetry]".into());
+                    }
+                    s.telemetry = Some(TelemetrySettings::default());
+                    current = Table::Telemetry;
                     continue;
                 }
                 let Some(name) = header.strip_prefix("gates.") else {
@@ -417,10 +435,24 @@ impl Parser<'_> {
                         "default" if bank.default.is_none() => {
                             bank.default = Some(self.string()?)
                         }
-                        "file" | "default" => {
+                        "strict" if bank.strict.is_none() => bank.strict = Some(self.boolean()?),
+                        "file" | "default" | "strict" => {
                             return Err(format!("duplicate key {key} in [bank]"))
                         }
                         _ => return Err(format!("unknown key {key} in [bank]")),
+                    }
+                }
+                Table::Telemetry => {
+                    let tel = s.telemetry.as_mut().ok_or("missing telemetry table state")?;
+                    match key.as_str() {
+                        "log_states" if tel.log_states.is_none() => {
+                            tel.log_states = Some(self.boolean()?)
+                        }
+                        "path" if tel.path.is_none() => tel.path = Some(self.string()?),
+                        "log_states" | "path" => {
+                            return Err(format!("duplicate key {key} in [telemetry]"))
+                        }
+                        _ => return Err(format!("unknown key {key} in [telemetry]")),
                     }
                 }
                 Table::Retrieval => {
@@ -476,6 +508,9 @@ impl Parser<'_> {
                     "backend_loops" if s.backend_loops.is_none() => {
                         s.backend_loops = Some(self.uint()?)
                     }
+                    "wsig_layer_pinned" if s.wsig_layer_pinned.is_none() => {
+                        s.wsig_layer_pinned = Some(self.boolean()?)
+                    }
                     "model_dirs"
                     | "default_index_dirs"
                     | "default_model"
@@ -483,7 +518,8 @@ impl Parser<'_> {
                     | "loom"
                     | "backend_lib"
                     | "backend_symbol"
-                    | "backend_loops" => return Err(format!("duplicate key {key}")),
+                    | "backend_loops"
+                    | "wsig_layer_pinned" => return Err(format!("duplicate key {key}")),
                     _ => return Err(format!("unknown key {key}")),
                 },
             }

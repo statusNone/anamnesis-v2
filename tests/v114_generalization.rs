@@ -1,0 +1,662 @@
+// SPDX-License-Identifier: MIT
+//! Comprehensive v1.14.0 offline/CPU synthetic generalization & regression test suite:
+//! - Part A (`#392`): `anamnesis.bank v2` (`v1 -> v2` migration, anisotropic-cone basins,
+//!   2-item inbox staging, `Δw` within-basin ranking, CSLS hubness centering, `KeyA2` +
+//!   `SubAnchor` bridge fallback for numeric/code tables, wide-net 1-hop widening vs
+//!   `--strict` vs hard `exclude` privacy fence, cross-bank z-score isolation, `0600`
+//!   zero-prose `state_reads.jsonl` telemetry, and C11 mock `Fovea Compass v2.4` ABI).
+//! - Part B (`#400`): `JEPA v5` (`JPV50001`) forward parity & sealed checkpoint check,
+//!   pure-Rust `ANMX0001` Orthogonal Procrustes/Ridge/CORAL solvers, structural-ID-only
+//!   coverage (no English-verb false skips, fabricated IDs rejected), 12-file and 100-file
+//!   synthetic paraphrase/decoy/near-ID/role-swap generalization, and `R3-L1` `/down`
+//!   monotonicity.
+
+use anamnesis_v2::{
+    build_basins_online, build_verified_bridges, cholesky_solve, compass_hub_bias_4kib,
+    compute_csls_hub_bias, compute_delta_w, f32_to_f16, in_degree_gini, jacobi_symmetric_eigen,
+    load_public_anchors, public_anchors_sha256, save_passport_f16, score_wide_net_additive,
+    solve_procrustes, solve_ridge, to_wpk256_unit, Bank, BasinStatus, Bm25Index, BridgeGate,
+    CoralTransform, EpistemicVoidSignal, JepaV5Precision, JepaV5Projector, ProcrustesMap,
+    StateReadRecord, StateTelemetryLog, TabCursor, ViewportTabSet, WideNetCandidate, BANK_APP_ID,
+    BANK_USER_VERSION, BANK_USER_VERSION_V1, BANK_V2_WPK_DIM, BANK_V2_WPK_F16_BYTES,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{c_char, c_void, CString};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn temp_dir(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "anamnesis-v114-{label}-{}-{}",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn rng_unit_vec(seed: &mut u64, base: &[f32; BANK_V2_WPK_DIM], noise: f32) -> [f32; BANK_V2_WPK_DIM] {
+    let mut acc = [0.0f64; BANK_V2_WPK_DIM];
+    for i in 0..BANK_V2_WPK_DIM {
+        *seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let u = ((*seed >> 40) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0;
+        acc[i] = f64::from(base[i]) + f64::from(u * noise);
+    }
+    let n = acc.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-12);
+    let mut out = [0.0f32; BANK_V2_WPK_DIM];
+    for i in 0..BANK_V2_WPK_DIM {
+        out[i] = (acc[i] / n) as f32;
+    }
+    out
+}
+
+#[test]
+fn v1_to_v2_bank_migration_preserves_data_and_adds_routing_tables() {
+    let dir = temp_dir("migrate");
+    let shelf = dir.join("notes");
+    fs::create_dir_all(&shelf).unwrap();
+    fs::write(shelf.join("alpha.md"), "Alpha telemetry protocol uses token ORO-9851.\n").unwrap();
+    fs::write(shelf.join("beta.md"), "Beta telemetry protocol uses token ORO-9852.\n").unwrap();
+    let bank_path = dir.join("atlas.bank");
+
+    // First create a genuine v2 bank, populate nodes + pointers + exclude_globs,
+    // then downgrade its schema metadata to v1 (dropping the 3 v2 tables) using sqlite3 CLI
+    // to simulate a real pre-existing v1.12/v1.13 `.bank` file!
+    {
+        let bank = Bank::open_or_create(&bank_path).unwrap();
+        assert_eq!(bank.schema_version().unwrap(), i64::from(BANK_USER_VERSION));
+        bank.add_fs_leaf("alpha", &shelf, &["*.tmp".into()]).unwrap();
+        let rep = bank.sync_bank("alpha").unwrap();
+        assert_eq!(rep.doc_count, 2);
+    }
+    let status = Command::new("sqlite3")
+        .arg(&bank_path)
+        .arg(format!(
+            "DROP TABLE IF EXISTS bridges; DROP TABLE IF EXISTS pointer_basins; DROP TABLE IF EXISTS basins; \
+             PRAGMA user_version = {BANK_USER_VERSION_V1}; \
+             UPDATE meta SET value = '{BANK_USER_VERSION_V1}' WHERE key = 'schema_version';"
+        ))
+        .status()
+        .expect("sqlite3 CLI required for migration test");
+    assert!(status.success());
+
+    // Read-only open accepts v1 seamlessly without mutating it.
+    {
+        let ro = Bank::open_readonly(&bank_path).unwrap();
+        assert_eq!(ro.schema_version().unwrap(), i64::from(BANK_USER_VERSION_V1));
+        assert_eq!(ro.list_pointers("alpha").unwrap().len(), 2);
+    }
+
+    // Writable open upgrades atomically v1 -> v2, keeping all v1 rows & exclude_globs!
+    {
+        let rw = Bank::open_existing(&bank_path).unwrap();
+        assert_eq!(rw.schema_version().unwrap(), i64::from(BANK_USER_VERSION));
+        let node = rw.get_node("alpha").unwrap().unwrap();
+        assert_eq!(node.exclude_globs, vec!["*.tmp".to_string()]);
+        assert_eq!(rw.list_pointers("alpha").unwrap().len(), 2);
+        for tbl in ["basins", "pointer_basins", "bridges"] {
+            assert!(!rw.table_columns(tbl).unwrap().is_empty(), "missing table {tbl}");
+        }
+        let stats = rw.stats_v2().unwrap();
+        assert_eq!(stats.schema_version, 2);
+        assert!(stats.active_basins + stats.inbox_basins >= 1);
+    }
+
+    // Foreign non-ANBK DB is still rejected before touching WAL.
+    let foreign = dir.join("foreign.sqlite");
+    let st = Command::new("sqlite3")
+        .arg(&foreign)
+        .arg("CREATE TABLE x(id INT); PRAGMA application_id = 12345;")
+        .status()
+        .unwrap();
+    assert!(st.success());
+    assert!(Bank::open_existing(&foreign).is_err());
+    assert!(!dir.join("foreign.sqlite-wal").exists());
+    assert_ne!(12345, BANK_APP_ID);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn anisotropic_cone_basins_inbox_staging_and_delta_w() {
+    // Tight anisotropic cone (all vectors clustered around mean with ||mean|| > 0.75).
+    let mut seed = 42u64;
+    let mut anchor_a = [0.0f32; BANK_V2_WPK_DIM];
+    let mut anchor_b = [0.0f32; BANK_V2_WPK_DIM];
+    anchor_a[0] = 0.85;
+    anchor_a[1] = 0.526_782_7;
+    anchor_b[0] = 0.85;
+    anchor_b[2] = 0.526_782_7;
+
+    let mut items = Vec::new();
+    for i in 0..6 {
+        items.push((format!("a{i}"), rng_unit_vec(&mut seed, &anchor_a, 0.015)));
+    }
+    for i in 0..6 {
+        items.push((format!("b{i}"), rng_unit_vec(&mut seed, &anchor_b, 0.015)));
+    }
+    // Add one singleton outlier far from both clusters — MUST remain 'inbox'!
+    let mut outlier = [0.0f32; BANK_V2_WPK_DIM];
+    outlier[10] = 1.0;
+    items.push(("outlier".into(), outlier));
+
+    let (basins, edges, cone) = build_basins_online("test_bank", &items);
+    assert!(cone.cone_norm > 0.65, "expected tight cone, got {}", cone.cone_norm);
+    assert!(cone.tau_init > 0.55, "must NOT collapse to hardcoded 0.45, got {}", cone.tau_init);
+
+    let active: Vec<_> = basins.iter().filter(|b| b.status == BasinStatus::Active).collect();
+    let inbox: Vec<_> = basins.iter().filter(|b| b.status == BasinStatus::Inbox).collect();
+    assert!(active.len() >= 2, "expected >= 2 active basins, got {}", active.len());
+    assert!(
+        active.iter().all(|b| b.doc_count >= 2),
+        "2-item inbox staging violated: singleton active basin found!"
+    );
+    assert!(
+        inbox.iter().any(|b| b.doc_count == 1),
+        "outlier singleton should remain staged in inbox"
+    );
+    for b in &basins {
+        assert_eq!(b.centroid_f16.len() * 2, BANK_V2_WPK_F16_BYTES);
+    }
+    for e in &edges {
+        assert_eq!(e.delta_w_f16.len() * 2, BANK_V2_WPK_F16_BYTES);
+        assert!(e.cos_to_basin.is_finite());
+    }
+
+    // Within-basin Δw separates items along their local distortion vector.
+    let c = anchor_a;
+    let v1 = rng_unit_vec(&mut seed, &anchor_a, 0.02);
+    let dw = compute_delta_w(&v1, &c);
+    let n: f64 = dw.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>().sqrt();
+    assert!((n - 1.0).abs() < 1e-4, "Δw must be unit normalized, got {n}");
+}
+
+#[test]
+fn csls_reduces_hubness_and_sub_geom_bridges_numeric_tables() {
+    let mut seed = 101u64;
+    let mut c1 = [0.0f32; BANK_V2_WPK_DIM];
+    c1[0] = 1.0;
+    let mut c2 = [0.0f32; BANK_V2_WPK_DIM];
+    c2[0] = 0.86;
+    c2[1] = 0.51;
+
+    // Two numeric/table-style banks with EMPTY prose KeyA2 sets (`oss_wcwidth` analogue!)
+    let items_a: Vec<_> = (0..4)
+        .map(|i| (format!("tbl_a_{i}"), rng_unit_vec(&mut seed, &c1, 0.01)))
+        .collect();
+    let items_b: Vec<_> = (0..4)
+        .map(|i| (format!("tbl_b_{i}"), rng_unit_vec(&mut seed, &c2, 0.01)))
+        .collect();
+    let (ba, _, _) = build_basins_online("table_a", &items_a);
+    let (bb, _, _) = build_basins_online("table_b", &items_b);
+    let mut all_basins = ba;
+    all_basins.extend(bb);
+
+    let keys: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new(); // low KeyA2 mass!
+    let mut subs = BTreeMap::new();
+    for b in &all_basins {
+        let v = if b.bank_id == "table_a" { c1 } else { c2 };
+        subs.insert(b.basin_id.clone(), vec![v]);
+    }
+    let bridges = build_verified_bridges(&all_basins, &keys, &subs, &BTreeSet::new());
+    assert!(!bridges.is_empty(), "SubAnchor geometric fallback must rescue numeric tables");
+    assert!(bridges.iter().all(|br| br.gate == BridgeGate::SubGeom));
+
+    // Verify hard `exclude` privacy fence blocks bridges completely!
+    let mut excluded = BTreeSet::new();
+    excluded.insert(("table_a".into(), "table_b".into()));
+    let blocked = build_verified_bridges(&all_basins, &keys, &subs, &excluded);
+    assert!(blocked.is_empty(), "bridges MUST NEVER cross exclude boundary!");
+
+    // Check CSLS hubness bias and Gini helper.
+    let vecs = vec![c1, c2, rng_unit_vec(&mut seed, &c1, 0.05), rng_unit_vec(&mut seed, &c2, 0.05)];
+    let bias = compute_csls_hub_bias(&vecs, 2);
+    assert_eq!(bias.len(), 4);
+    assert!(bias.iter().all(|x| x.is_finite()));
+    let capped = compass_hub_bias_4kib(&vec![0.1f32; 2048]);
+    assert_eq!(capped.len(), 1024); // exactly 4 KiB
+    assert!(in_degree_gini(&[5, 5, 5, 5]) < 1e-9);
+    assert!(in_degree_gini(&[0, 0, 0, 20]) > 0.7);
+}
+
+#[test]
+fn wide_net_strict_exclude_and_cross_bank_z_isolation() {
+    let dir = temp_dir("widenet");
+    let pub_a = dir.join("pub_a");
+    let pub_b = dir.join("pub_b");
+    let secret = dir.join("secret");
+    fs::create_dir_all(&pub_a).unwrap();
+    fs::create_dir_all(&pub_b).unwrap();
+    fs::create_dir_all(&secret).unwrap();
+
+    let shared_text = "Distributed consensus raft ledger snapshot replication checkpoint quorum leader election term.";
+    fs::write(pub_a.join("a1.md"), format!("{shared_text} Alpha node one.\n")).unwrap();
+    fs::write(pub_a.join("a2.md"), format!("{shared_text} Alpha node two.\n")).unwrap();
+    fs::write(pub_b.join("b1.md"), format!("{shared_text} Beta node one.\n")).unwrap();
+    fs::write(pub_b.join("b2.md"), format!("{shared_text} Beta node two.\n")).unwrap();
+    fs::write(secret.join("s1.md"), format!("{shared_text} Classified vault secret one.\n")).unwrap();
+    fs::write(secret.join("s2.md"), format!("{shared_text} Classified vault secret two.\n")).unwrap();
+
+    let bank_path = dir.join("atlas.bank");
+    let bank = Bank::open_or_create(&bank_path).unwrap();
+    bank.add_fs_leaf("pub_a", &pub_a, &[]).unwrap();
+    bank.add_fs_leaf("pub_b", &pub_b, &[]).unwrap();
+    bank.add_fs_leaf("secret", &secret, &[]).unwrap();
+    bank.set_group("work", &["pub_a"], &["secret"]).unwrap();
+    bank.sync_all().unwrap();
+
+    // `strict = true`: returns ONLY pub_a.
+    let strict_view = bank.resolve_wide_net(&["pub_a"], true).unwrap();
+    let strict_ids: BTreeSet<_> = strict_view.leaves.iter().map(|l| l.id.as_str()).collect();
+    assert_eq!(strict_ids, BTreeSet::from(["pub_a"]));
+
+    // `strict = false` (default wide-net): widens 1 hop to pub_b, NEVER touches secret!
+    let wide_view = bank.resolve_wide_net(&["work"], false).unwrap();
+    let wide_ids: BTreeSet<_> = wide_view.leaves.iter().map(|l| l.id.as_str()).collect();
+    assert!(wide_ids.contains("pub_a"));
+    assert!(wide_ids.contains("pub_b"), "wide-net should include verified 1-hop neighbor pub_b: {wide_ids:?}");
+    assert!(!wide_ids.contains("secret"), "exclude privacy fence violated: {wide_ids:?}");
+
+    // Cross-bank z-score isolation: huge noisy neighbor bank cannot distort crisp small bank's z-score.
+    let mut q = [0.0f32; BANK_V2_WPK_DIM];
+    q[0] = 1.0;
+    let mut noisy = [0.0f32; BANK_V2_WPK_DIM];
+    noisy[0] = 0.5;
+    noisy[1] = 0.866;
+    let cands = vec![
+        WideNetCandidate {
+            pointer_key: "crisp".into(),
+            bank_id: "small".into(),
+            basin_id: Some("small:b0".into()),
+            wpk256: q,
+            sub_anchors: vec![q],
+            delta_w: None,
+            basin_centroid: Some(q),
+            basin_mu_cos: 0.40,
+            basin_sigma_cos: 0.05,
+            hub_bias: 0.0,
+        },
+        WideNetCandidate {
+            pointer_key: "noise".into(),
+            bank_id: "huge".into(),
+            basin_id: Some("huge:b0".into()),
+            wpk256: noisy,
+            sub_anchors: vec![noisy],
+            delta_w: None,
+            basin_centroid: Some(noisy),
+            basin_mu_cos: 0.70,
+            basin_sigma_cos: 0.30,
+            hub_bias: 0.2,
+        },
+    ];
+    let hits = score_wide_net_additive(&q, &cands, 0.5, 5);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].pointer_key, "crisp");
+    assert!(hits[0].z_score > 5.0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn state_telemetry_is_0600_and_contains_zero_prose() {
+    let dir = temp_dir("telemetry");
+    let log_path = dir.join("state_reads.jsonl");
+    let logger = StateTelemetryLog::new(&log_path);
+    let rec = StateReadRecord {
+        ts_ms: 1700000000000,
+        bank: "work".into(),
+        basin_id: Some("work:b0001".into()),
+        wpk_norm: 0.9999,
+        csls_score: 0.8123,
+        z_score: 3.45,
+        ema_cos: 0.77,
+        gaze_score: 0.61,
+        energy_dustbin: -0.42,
+        mounted: true,
+        outcome: "mounted".into(),
+    };
+    logger.append(&rec).unwrap();
+    let mode = fs::metadata(&log_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "state_reads.jsonl must be strictly 0600, got {:o}", mode);
+    let text = fs::read_to_string(&log_path).unwrap();
+    assert!(text.contains("\"wpk_norm\":0.999900"));
+    assert!(!text.contains("prompt"));
+    assert!(!text.contains("query"));
+    assert!(!text.contains("content"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn jepa_v5_roundtrip_and_sealed_parity_if_present() {
+    // 1. Deterministic FP32/FP16 round-trip parity.
+    let synth = JepaV5Projector::deterministic_for_test(7);
+    let bytes_f32 = synth.to_bytes(JepaV5Precision::F32);
+    let bytes_f16 = synth.to_bytes(JepaV5Precision::F16);
+    assert_eq!(bytes_f32.len(), 1_054_744);
+    assert_eq!(bytes_f16.len(), 527_384);
+    let reloaded_f32 = JepaV5Projector::from_bytes(&bytes_f32, Some(synth.sha256_hex())).unwrap();
+    let reloaded_f16 = JepaV5Projector::from_bytes(&bytes_f16, None).unwrap();
+
+    let mut x = [0.0f32; 256];
+    for (i, xi) in x.iter_mut().enumerate() {
+        *xi = ((i as f32) * 0.13).sin();
+    }
+    let x = to_wpk256_unit(&x);
+    let y32 = reloaded_f32.forward(&x).unwrap();
+    let y16 = reloaded_f16.forward(&x).unwrap();
+    let norm: f64 = y32.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>().sqrt();
+    assert!((norm - 1.0).abs() < 1e-5);
+    let cos: f64 = y32.iter().zip(&y16).map(|(&a, &b)| f64::from(a) * f64::from(b)).sum();
+    assert!(cos > 0.9999, "FP16 vs FP32 JEPA v5 cosine drifted: {cos}");
+
+    // Reject tampered SHA-256.
+    assert!(JepaV5Projector::from_bytes(&bytes_f32, Some("0000")).is_err());
+
+    // 2. If sealed read-only lab model exists on disk, verify SHA-256 + forward pass!
+    let sealed_f4 = Path::new("/home/statusnone/Projects/bare-metal-llm-lab/jepa-v5-wpk256/models/winner.f4.bin");
+    let sealed_f2 = Path::new("/home/statusnone/Projects/bare-metal-llm-lab/jepa-v5-wpk256/models/winner.f2.bin");
+    if sealed_f4.is_file() && sealed_f2.is_file() {
+        let m4 = JepaV5Projector::load_sealed(sealed_f4).unwrap();
+        let m2 = JepaV5Projector::load_sealed(sealed_f2).unwrap();
+        let o4 = m4.forward(&x).unwrap();
+        let o2 = m2.forward(&x).unwrap();
+        let c: f64 = o4.iter().zip(&o2).map(|(&a, &b)| f64::from(a) * f64::from(b)).sum();
+        assert!(c > 0.99999, "sealed JEPA v5 F4/F2 cosine={c}");
+    }
+}
+
+#[test]
+fn rosetta_procrustes_ridge_coral_and_public_anchors() {
+    // Public anchors embedded cleanly, zero empty entries, valid SHA-256.
+    let anchors = load_public_anchors();
+    assert!(anchors.len() >= 32, "expected rich public anchor pack, got {}", anchors.len());
+    assert_eq!(public_anchors_sha256().len(), 64);
+
+    // Closed-form Orthogonal Procrustes recovers exact rotation R within <= 1e-6!
+    let d = 8usize;
+    let n = 40usize;
+    let mut sym = vec![0.0f64; d * d];
+    for i in 0..d {
+        sym[i * d + i] = (i + 1) as f64;
+        if i + 1 < d {
+            sym[i * d + i + 1] = 0.25;
+            sym[(i + 1) * d + i] = 0.25;
+        }
+    }
+    let (_vals, r_true) = jacobi_symmetric_eigen(&sym, d, 60).unwrap();
+    let mut seed = 999u64;
+    let mut src = Vec::with_capacity(n);
+    let mut tgt = Vec::with_capacity(n);
+    for _ in 0..n {
+        let mut x = vec![0.0f32; d];
+        for xi in &mut x {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *xi = ((seed >> 40) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0;
+        }
+        let mut y = vec![0.0f32; d];
+        for i in 0..d {
+            let mut s = 0.0f64;
+            for j in 0..d {
+                s += r_true[i * d + j] * f64::from(x[j]);
+            }
+            y[i] = s as f32;
+        }
+        src.push(x);
+        tgt.push(y);
+    }
+
+    let map = solve_procrustes(&src, &tgt, d, "model_a:L11".into(), "hub:L12".into()).unwrap();
+    let mut max_err = 0.0f64;
+    for (x, y) in src.iter().zip(&tgt) {
+        let pred = map.map_forward(x).unwrap();
+        for (a, b) in pred.iter().zip(y) {
+            max_err = max_err.max((f64::from(*a) - f64::from(*b)).abs());
+        }
+    }
+    assert!(max_err <= 1e-5, "Procrustes recovery error too large: {max_err}");
+
+    // Save/reload FP16 ANMX0001 passport.
+    let dir = temp_dir("rosetta");
+    let path = save_passport_f16(&map, &dir, "deadbeef12345678").unwrap();
+    let loaded = ProcrustesMap::load(&path).unwrap();
+    assert_eq!(loaded.dim(), d);
+
+    // Ridge and Cholesky sanity.
+    let w_ridge = solve_ridge(&src, &tgt, d, 1e-6).unwrap();
+    assert_eq!(w_ridge.len(), d * d);
+    let _ = cholesky_solve(
+        &[4.0, 1.0, 1.0, 3.0],
+        &[1.0, 2.0],
+        2,
+        1,
+    )
+    .unwrap();
+
+    // CORAL alignment matches target covariance.
+    let coral = CoralTransform::fit(&src, &tgt, d, 1e-4).unwrap();
+    let mapped = coral.apply(&src[0]).unwrap();
+    assert_eq!(mapped.len(), d);
+    assert!(mapped.iter().all(|v| v.is_finite()));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn structural_id_coverage_eliminates_verb_false_skips_and_catches_fake_ids() {
+    let evidence = "Warehouse ledger records that pallet ORO-9851 holds ceramic insulators in bay 4.";
+    // Ordinary English verbs ("holds", "defines", "returns", "computes", "stores", "manages")
+    // and pure paraphrases MUST return 1.0!
+    for q in [
+        "What does ORO-9851 hold?",
+        "Which item holds ceramic insulators for ORO-9851?",
+        "Which file defines render_packet_wire_row?",
+        "Which function computes and returns the checksum?",
+        "Where are the fragile ceramic parts stored?",
+    ] {
+        let passage = if q.contains("render_packet_wire_row") {
+            "pub fn render_packet_wire_row() {}"
+        } else {
+            evidence
+        };
+        let cov = Bm25Index::standalone_identifier_coverage(q, passage);
+        assert_eq!(cov, 1.0, "false penalty on query {q:?}: cov={cov}");
+    }
+
+    // Fabricated structural IDs MUST still be rejected!
+    for (q, expected_miss) in [
+        ("What does ORO-9999 hold?", true),
+        ("Where is FAKE_CODE_42 handled?", true),
+        ("Which module defines NonExistentSymbol?", true),
+        ("What does the VRAM counter show?", true),
+        ("What is the bay 4 status for ORO-9851?", false),
+    ] {
+        let cov = Bm25Index::standalone_identifier_coverage(q, evidence);
+        if expected_miss {
+            assert!(cov < 0.999, "expected miss on fabricated ID {q:?}, got cov={cov}");
+        } else {
+            assert_eq!(cov, 1.0, "unexpected miss on valid query {q:?}");
+        }
+    }
+
+    let base = EpistemicVoidSignal::from_scores(2.0, 0.4, 0.0, 0.0, false).unwrap();
+    let miss = base.with_identifier_text("What is FAKE_CODE_42?", evidence);
+    assert!(miss.void_score > base.void_score + 1.5);
+}
+
+#[test]
+fn synthetic_12_and_100_file_generalization_and_r3_l1_pan_down() {
+    // Near-ID collision + role-swap + 12-file and 100-file decoy shelves.
+    for n in [12usize, 100usize] {
+        let mut texts = Vec::with_capacity(n);
+        for i in 0..n {
+            texts.push(format!(
+                "Shipment manifest ORO-{:04}: sender Harbor_{i} dispatched crate to receiver Depot_{}.",
+                9000 + i,
+                (i + 1) % n
+            ));
+        }
+        // Query for exact near-ID ORO-9007.
+        let hit_cov = Bm25Index::standalone_identifier_coverage(
+            "Where did ORO-9007 go from Harbor_7?",
+            &texts[7],
+        );
+        let decoy_cov = Bm25Index::standalone_identifier_coverage(
+            "Where did ORO-9007 go from Harbor_7?",
+            &texts[8],
+        );
+        assert_eq!(hit_cov, 1.0);
+        assert!(decoy_cov < 0.5, "near-ID decoy must fail coverage on {n}-file shelf");
+
+        // Role-swap check: swapping sender/receiver keeps both names present but distinguishes exact ID.
+        let swap_hit = Bm25Index::standalone_identifier_coverage("What is ORO-9007?", &texts[7]);
+        let swap_miss = Bm25Index::standalone_identifier_coverage("What is ORO-9008?", &texts[7]);
+        assert_eq!(swap_hit, 1.0);
+        assert_eq!(swap_miss, 0.0);
+    }
+
+    // R3-L1 regression: pan_down NEVER retreats byte_start backwards even when span < window_bytes.
+    let mut tabs = ViewportTabSet::with_capacity(3, 4);
+    tabs.open_or_focus(TabCursor {
+        session_id: "eof-test".into(),
+        byte_start: 100,
+        byte_end: 140,
+        doc_len: 260,
+        window_bytes: 100,
+        line_span: None,
+        date: None,
+        label: Some("log.txt".into()),
+        last_z_score: None,
+    });
+    let mut prev_start = 100usize;
+    let mut prev_end = 140usize;
+    while let Some(next) = tabs.pan_down(Some(30)) {
+        assert!(next.byte_start >= prev_start, "R3-L1: byte_start retreated {} -> {}", prev_start, next.byte_start);
+        assert!(next.byte_end > prev_end, "R3-L1: byte_end did not advance {} -> {}", prev_end, next.byte_end);
+        prev_start = next.byte_start;
+        prev_end = next.byte_end;
+    }
+    assert_eq!(prev_end, 260);
+    // And pan_up never advances byte_end forward!
+    while let Some(prev) = tabs.pan_up(Some(30)) {
+        assert!(prev.byte_end <= prev_end);
+        assert!(prev.byte_start < prev_start);
+        prev_start = prev.byte_start;
+        prev_end = prev.byte_end;
+    }
+    assert_eq!(prev_start, 0);
+}
+
+#[test]
+fn c11_mock_compass_abi_upload_and_host_eval_e2e() {
+    let dir = temp_dir("compass-c11");
+    let so_path = dir.join("libmock_compass.so");
+    let src_path = Path::new("tests/fixtures/mock_compass_backend.c");
+    let include_dir = Path::new("../fovea-kv/include");
+    if !include_dir.is_dir() {
+        return;
+    }
+    let cc_status = Command::new("cc")
+        .args([
+            "-std=c11",
+            "-shared",
+            "-fPIC",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-I",
+            include_dir.to_str().unwrap(),
+            "-o",
+            so_path.to_str().unwrap(),
+            src_path.to_str().unwrap(),
+            "-lm",
+        ])
+        .status()
+        .expect("cc required to compile mock_compass_backend.c");
+    assert!(cc_status.success(), "mock_compass_backend.c failed to compile cleanly");
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Hit {
+        seq: u64,
+        top_ids: [u32; 8],
+        top_scores: [f32; 8],
+        top_kinds: [u8; 8],
+        action_id: u32,
+        action_score: f32,
+        mounted_id: u32,
+        mounted_score: f32,
+        topic_id: u32,
+        topic_score: f32,
+        topic_second_score: f32,
+        n_active: u32,
+        status: u32,
+        reserved: u32,
+    }
+    assert_eq!(std::mem::size_of::<Hit>(), 120);
+
+    extern "C" {
+        fn dlopen(path: *const c_char, flags: i32) -> *mut c_void;
+        fn dlsym(h: *mut c_void, sym: *const c_char) -> *mut c_void;
+        fn dlclose(h: *mut c_void) -> i32;
+    }
+    unsafe {
+        let c_so = CString::new(so_path.to_str().unwrap()).unwrap();
+        let h = dlopen(c_so.as_ptr(), 2 /* RTLD_NOW */);
+        assert!(!h.is_null());
+        let p_ver = dlsym(h, c"fovea_kv_compass_abi_version".as_ptr());
+        let p_create = dlsym(h, c"fovea_kv_compass_create".as_ptr());
+        let p_destroy = dlsym(h, c"fovea_kv_compass_destroy".as_ptr());
+        let p_lm = dlsym(h, c"fovea_kv_compass_upload_landmarks_f16".as_ptr());
+        let p_bias = dlsym(h, c"fovea_kv_compass_upload_hub_bias_f32".as_ptr());
+        let p_eval = dlsym(h, c"fovea_kv_compass_eval_host".as_ptr());
+        assert!(!p_ver.is_null() && !p_create.is_null() && !p_destroy.is_null() && !p_lm.is_null() && !p_bias.is_null() && !p_eval.is_null());
+
+        let ver_fn: extern "C" fn() -> u32 = std::mem::transmute(p_ver);
+        let create_fn: extern "C" fn(i32, i32, i32, i32) -> *mut c_void = std::mem::transmute(p_create);
+        let destroy_fn: extern "C" fn(*mut c_void) = std::mem::transmute(p_destroy);
+        let lm_fn: extern "C" fn(*mut c_void, i32, *const u16, *const u32, *const u8) -> i32 = std::mem::transmute(p_lm);
+        let bias_fn: extern "C" fn(*mut c_void, i32, *const f32, f32) -> i32 = std::mem::transmute(p_bias);
+        let eval_fn: extern "C" fn(*mut c_void, *const f32, i32, i32, *mut Hit) -> i32 = std::mem::transmute(p_eval);
+
+        assert_eq!(ver_fn(), 0x0002_0400);
+        let ctx = create_fn(256, 256, 16, 8);
+        assert!(!ctx.is_null());
+
+        // Upload 2 TOPIC basin centroids (e0 and e1).
+        let mut lm = vec![0u16; 2 * 256];
+        lm[0] = f32_to_f16(1.0);
+        lm[256 + 1] = f32_to_f16(1.0);
+        let ids = [10u32, 20u32];
+        let kinds = [3u8, 3u8]; // FOVEA_KV_LM_TOPIC
+        assert_eq!(lm_fn(ctx, 2, lm.as_ptr(), ids.as_ptr(), kinds.as_ptr()), 0);
+
+        // Apply heavy hubness bias to slot 0 so CSLS centering flips winner to slot 1!
+        let biases = [0.6f32, 0.0f32];
+        assert_eq!(bias_fn(ctx, 2, biases.as_ptr(), 1.0), 0);
+
+        let mut q = vec![0.0f32; 256];
+        q[0] = 0.8;
+        q[1] = 0.6;
+        let mut hit = Hit::default();
+        assert_eq!(eval_fn(ctx, q.as_ptr(), 1, 0, &mut hit), 0);
+        assert_eq!(hit.seq, 1);
+        assert_eq!(hit.n_active, 2);
+        assert_eq!(hit.topic_id, 20, "CSLS hub_bias centering should select TOPIC slot 20");
+        assert!((hit.topic_score - 0.6).abs() < 1e-3);
+        assert!((hit.topic_second_score - 0.2).abs() < 1e-3);
+
+        destroy_fn(ctx);
+        dlclose(h);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

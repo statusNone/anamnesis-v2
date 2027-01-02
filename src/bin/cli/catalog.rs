@@ -101,6 +101,9 @@ pub struct Library {
     pub pin: Option<PackPointerId>,
     pub pack_roots: BTreeMap<String, PathBuf>,
     pub bank_meta: BTreeMap<String, BankMountMeta>,
+    pub bank_runtime: Option<anamnesis_v2::BankRuntimeIndex>,
+    pub bank_v2_stats: Option<anamnesis_v2::BankV2Stats>,
+    pub bank_strict: bool,
     pub hybrid_lexical: bool,
     pub mounted_pages: BTreeMap<String, ([u8; 32], u32)>,
     pub pack_anchor_rows: BTreeMap<String, BTreeMap<PointerId, Vec<[f32; JEPA_DIM]>>>,
@@ -832,14 +835,22 @@ impl Library {
         node_opt: Option<&str>,
     ) -> Result<Vec<String>> {
         let bank = Bank::open_readonly(bank_path)?;
+        // Wide-net 1-hop relational bank routing by default; `--strict` disables widening.
+        // Hard `exclude` privacy/isolation fences apply strictly FIRST inside `resolve_wide_net`.
         let leaves = match node_opt {
-            Some(node_id) => bank.resolve_dag(node_id)?.leaves,
+            Some(node_id) => bank.resolve_wide_net(&[node_id], self.bank_strict)?.leaves,
             None => bank
                 .list_nodes()?
                 .into_iter()
                 .filter(|n| n.kind.is_leaf())
                 .collect(),
         };
+        if let Ok(rt) = bank.load_runtime_index() {
+            self.bank_runtime = Some(rt);
+        }
+        if let Ok(st) = bank.stats_v2() {
+            self.bank_v2_stats = Some(st);
+        }
 
         let mut used_ids: BTreeSet<String> = self
             .catalog

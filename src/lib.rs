@@ -3,6 +3,7 @@
 
 pub mod autobrane_tap;
 pub mod bank;
+pub mod bank_v2;
 pub mod bm25;
 pub mod coherency;
 mod dense;
@@ -12,6 +13,7 @@ pub mod gc;
 pub mod hash;
 pub mod index;
 pub mod jepa;
+pub mod jepa_v5;
 pub mod packs;
 pub mod paginate;
 pub mod pointer;
@@ -19,9 +21,11 @@ pub mod posix_io;
 pub mod query;
 mod research;
 pub use research::*;
+pub mod rosetta;
 mod saturation;
 pub mod semantic;
 pub mod sqlite_store;
+pub mod telemetry;
 mod temporal;
 pub mod tiers;
 pub mod viewport;
@@ -35,7 +39,26 @@ pub use bank::{
     BankEdge, BankKind, BankNode, BankPointer, EdgeMode, LeafPlacementScore, PlacementFit,
     PlacementReport, PlacementVerdict, ResolvedBankView, SyncReport, BANK_APP_ID,
     BANK_DEFAULT_FILENAME, BANK_MAX_FILE_CAP, BANK_RELOCATE_MAX_ENTRIES, BANK_USER_VERSION,
+    BANK_USER_VERSION_V1,
 };
+pub use bank_v2::{
+    build_basins_online, build_verified_bridges, calibrate_cone, compass_hub_bias_4kib,
+    compute_csls_hub_bias, compute_delta_w, in_degree_gini, key_a2_jaccard,
+    score_wide_net_additive, sub_anchor_maxsim, BankBasin, BankBridge, BankDocInput,
+    BankRuntimeIndex, BankV2Stats, BasinStatus, BridgeGate, BridgeSrcType, ConeStats,
+    PointerBasinEdge, WideNetCandidate, WideNetHit, BANK_V2_WPK_DIM, BANK_V2_WPK_F16_BYTES,
+};
+pub use jepa_v5::{
+    default_models_dir, discover_jepa_v5, to_wpk256_unit, JepaV5Precision, JepaV5Projector,
+    JEPA_V5_F16_BYTES, JEPA_V5_F32_BYTES, JEPA_V5_MAGIC, SEALED_JEPA_V5_F16_SHA256,
+    SEALED_JEPA_V5_F32_SHA256,
+};
+pub use rosetta::{
+    cholesky_solve, discover_passport, jacobi_symmetric_eigen, load_public_anchors,
+    orthogonal_polar_factor, passport_filename, public_anchors_sha256, save_passport_f16,
+    solve_procrustes, solve_ridge, CoralTransform,
+};
+pub use telemetry::{default_state_telemetry_path, StateReadRecord, StateTelemetryLog};
 pub use bm25::{Bm25Config, Bm25Index, Bm25Sidecar, RrfConfig};
 pub use coherency::{check_coherency, summarize_latencies_us, CoherencyStatus, LatencySummary};
 pub use dense::{

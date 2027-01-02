@@ -124,6 +124,31 @@ pub fn execute(e: &mut Engine, c: &Config, cmd: &str, body: &J) -> Result<J> {
             ("python_enabled", J::Bool(e.opts.python)),
             ("loom_enabled", J::Bool(e.opts.loom)),
             ("hybrid_lexical", J::Bool(e.lib.hybrid_lexical)),
+            ("bank_strict", J::Bool(e.lib.bank_strict)),
+            (
+                "bank_v2",
+                e.lib
+                    .bank_v2_stats
+                    .as_ref()
+                    .map(|s| {
+                        obj([
+                            ("schema_version", J::num(s.schema_version as f64)),
+                            ("active_basins", J::uint(s.active_basins as u64)),
+                            ("inbox_basins", J::uint(s.inbox_basins as u64)),
+                            (
+                                "pointer_basin_edges",
+                                J::uint(s.pointer_basin_edges as u64),
+                            ),
+                            ("basin_bridges", J::uint(s.basin_bridges as u64)),
+                            ("pointer_bridges", J::uint(s.pointer_bridges as u64)),
+                        ])
+                    })
+                    .unwrap_or(J::Null),
+            ),
+            ("compass_attached", J::Bool(e.compass.is_some())),
+            ("jepa_v5_loaded", J::Bool(e.jepa_v5.is_some())),
+            ("rosetta_loaded", J::Bool(e.rosetta_passport.is_some())),
+            ("telemetry_enabled", J::Bool(e.telemetry.is_some())),
             ("direct_paging_enabled", J::Bool(e.opts.direct_paging)),
             (
                 "pagination",

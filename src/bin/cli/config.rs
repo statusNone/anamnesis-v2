@@ -25,6 +25,10 @@ pub struct Config {
     pub pagination: DirectPagingConfig,
     pub bank_file: Option<PathBuf>,
     pub bank_default: Option<String>,
+    pub bank_strict: bool,
+    pub log_states: bool,
+    pub telemetry_path: Option<PathBuf>,
+    pub wsig_layer_pinned: bool,
     pub hybrid_lexical: bool,
     pub gates: BTreeMap<String, toml::GateSettings>,
 }
@@ -174,8 +178,8 @@ impl Config {
                 (pag.enabled.unwrap_or(false), true, cfg)
             }
         };
-        let (bank_file, bank_default) = match settings.bank {
-            None => (None, None),
+        let (bank_file, bank_default, bank_strict) = match settings.bank {
+            None => (None, None, false),
             Some(bank) => {
                 let file = bank
                     .file
@@ -190,9 +194,23 @@ impl Config {
                         Ok::<String, String>(id)
                     })
                     .transpose()?;
-                (file, default)
+                (file, default, bank.strict.unwrap_or(false))
             }
         };
+        let (log_states, telemetry_path) = match settings.telemetry {
+            None => (false, None),
+            Some(tel) => {
+                let p = tel
+                    .path
+                    .as_deref()
+                    .map(|s| {
+                        expand(s).map_err(|e| format!("{}: [telemetry].path: {e}", path.display()))
+                    })
+                    .transpose()?;
+                (tel.log_states.unwrap_or(false), p)
+            }
+        };
+        let wsig_layer_pinned = settings.wsig_layer_pinned.unwrap_or(false);
         let hybrid_lexical = settings
             .retrieval
             .and_then(|r| r.hybrid_lexical)
@@ -217,6 +235,10 @@ impl Config {
             pagination,
             bank_file,
             bank_default,
+            bank_strict,
+            log_states,
+            telemetry_path,
+            wsig_layer_pinned,
             hybrid_lexical,
             gates: settings.gates,
         })

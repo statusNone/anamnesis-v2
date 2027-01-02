@@ -172,6 +172,11 @@ impl Bm25Index {
     pub fn document_count(&self) -> usize {
         self.lengths.len()
     }
+
+    /// Returns the set of hashed term IDs present in this index's postings.
+    pub fn term_hash_set(&self) -> std::collections::BTreeSet<u64> {
+        self.postings.keys().copied().collect()
+    }
     pub(crate) fn signature_terms(&self, limit: usize) -> Vec<(u64, f64)> {
         let mut terms: Vec<_> = self.postings.keys().map(|&h| (h, self.idf(h))).collect();
         terms.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
@@ -279,7 +284,7 @@ impl Bm25Index {
         text: &str,
         corpus: Option<&QueryStats>,
         evidence: Option<&str>,
-        allow_singleton_lowercase: bool,
+        _allow_singleton_lowercase: bool,
     ) -> f32 {
         let mut keys = BTreeMap::new();
         let compounds: Vec<_> = evidence
@@ -321,7 +326,7 @@ impl Bm25Index {
                 || qualified_paths.iter().copied().any(overlaps)
                 || quoted_symbols.iter().copied().any(overlaps)
         };
-        let doc_count = corpus.map_or(self.document_count(), |c| c.documents);
+        // Strict structural-identifier-only extraction (zero English-verb stopword list).
         for (offset, word) in terms(text) {
             if in_special_span(offset, word.len()) {
                 continue;
@@ -330,24 +335,25 @@ impl Bm25Index {
                 text[..offset].trim_end().chars().next_back(),
                 None | Some('.' | '?' | '!' | '\n')
             );
-            // Common English question words, verbs, and code-navigation scaffolding
-            // are never mandatory identifiers.
-            if is_query_stopword(&word) {
-                continue;
-            }
             let raw = &text[offset..offset + word.len()];
             let hash = hash_term_64(&word);
             let df = corpus.map_or_else(|| self.df(hash), |c| c.df(hash));
             let digits = word.bytes().filter(u8::is_ascii_digit).count();
-            let has_underscore = word.contains('_');
+            let has_alnum_digit = digits > 0 && digits < word.len();
+            let has_snake_case = is_snake_case(raw);
             let is_camel_or_pascal = has_camel_case(raw);
-            let named = !at_sentence_start && raw.as_bytes()[0].is_ascii_uppercase() && df <= 2;
-            if has_underscore
+            let is_allcaps = is_allcaps_acronym(raw);
+            let is_proper_noun = !at_sentence_start
+                && raw.len() >= 2
+                && raw.as_bytes()[0].is_ascii_uppercase()
+                && !matches!(raw, "The" | "An")
+                && df <= 2;
+            if has_snake_case
                 || is_camel_or_pascal
+                || is_allcaps
                 || digits >= 2
-                || (digits > 0 && digits < word.len())
-                || named
-                || ((allow_singleton_lowercase || doc_count > 1) && word.len() >= 5 && df <= 1)
+                || has_alnum_digit
+                || is_proper_noun
             {
                 keys.insert(word, self.contains(doc, hash));
             }
@@ -715,220 +721,21 @@ impl<B: crate::FoveaBackend> AnamnesisEngine<B> {
     }
 }
 
-fn is_query_stopword(word: &str) -> bool {
-    matches!(
-        word,
-        "defines"
-            | "defined"
-            | "define"
-            | "definition"
-            | "definitions"
-            | "declares"
-            | "declared"
-            | "declare"
-            | "declaration"
-            | "implements"
-            | "implemented"
-            | "implement"
-            | "implementation"
-            | "calls"
-            | "called"
-            | "calling"
-            | "uses"
-            | "used"
-            | "using"
-            | "contains"
-            | "contained"
-            | "contain"
-            | "references"
-            | "referenced"
-            | "reference"
-            | "returns"
-            | "return"
-            | "returning"
-            | "returned"
-            | "takes"
-            | "accepts"
-            | "exports"
-            | "imports"
-            | "exists"
-            | "located"
-            | "belongs"
-            | "stores"
-            | "stored"
-            | "creates"
-            | "created"
-            | "builds"
-            | "built"
-            | "handles"
-            | "handled"
-            | "means"
-            | "file"
-            | "files"
-            | "function"
-            | "functions"
-            | "method"
-            | "methods"
-            | "struct"
-            | "structs"
-            | "enum"
-            | "enums"
-            | "trait"
-            | "traits"
-            | "module"
-            | "modules"
-            | "class"
-            | "classes"
-            | "type"
-            | "types"
-            | "field"
-            | "fields"
-            | "constant"
-            | "constants"
-            | "variable"
-            | "variables"
-            | "value"
-            | "values"
-            | "symbol"
-            | "symbols"
-            | "helper"
-            | "wrapper"
-            | "code"
-            | "codes"
-            | "source"
-            | "sources"
-            | "line"
-            | "lines"
-            | "block"
-            | "blocks"
-            | "path"
-            | "paths"
-            | "name"
-            | "names"
-            | "named"
-            | "entry"
-            | "entries"
-            | "item"
-            | "items"
-            | "record"
-            | "records"
-            | "report"
-            | "reports"
-            | "document"
-            | "documents"
-            | "notes"
-            | "where"
-            | "which"
-            | "whose"
-            | "while"
-            | "after"
-            | "before"
-            | "between"
-            | "inside"
-            | "within"
-            | "across"
-            | "above"
-            | "below"
-            | "without"
-            | "through"
-            | "there"
-            | "thereby"
-            | "current"
-            | "latest"
-            | "previous"
-            | "first"
-            | "second"
-            | "third"
-            | "exact"
-            | "actual"
-            | "default"
-            | "common"
-            | "standard"
-            | "number"
-            | "count"
-            | "total"
-            | "length"
-            | "limit"
-            | "state"
-            | "status"
-            | "error"
-            | "errors"
-            | "warning"
-            | "result"
-            | "results"
-            | "output"
-            | "input"
-            | "query"
-            | "search"
-            | "index"
-            | "match"
-            | "matches"
-            | "found"
-            | "present"
-            | "missing"
-            | "available"
-            | "please"
-            | "find"
-            | "show"
-            | "list"
-            | "explain"
-            | "describe"
-            | "tell"
-            | "check"
-            | "give"
-            | "compare"
-            | "summarize"
-            | "summary"
-            | "identify"
-            | "locate"
-            | "print"
-            | "verify"
-            | "lookup"
-            | "read"
-            | "fetch"
-            | "display"
-            | "open"
-            | "view"
-            | "inspect"
-            | "audit"
-            | "write"
-            | "reply"
-            | "respond"
-            | "repeat"
-            | "answer"
-            | "provide"
-            | "mention"
-            | "quote"
-            | "include"
-            | "briefly"
-            | "concisely"
-            | "simply"
-            | "exactly"
-            | "strictly"
-            | "literally"
-            | "single"
-            | "short"
-            | "plain"
-            | "words"
-            | "sentence"
-            | "sentences"
-            | "format"
-            | "detail"
-            | "details"
-            | "based"
-            | "given"
-            | "whether"
-            | "because"
-            | "since"
-            | "until"
-            | "during"
-            | "regarding"
-            | "concerning"
-            | "according"
-            | "other"
-            | "another"
-            | "different"
-    )
+fn is_snake_case(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 3
+        && bytes.windows(3).any(|w| {
+            (w[0].is_ascii_alphanumeric()) && w[1] == b'_' && (w[2].is_ascii_alphanumeric())
+        })
+}
+
+fn is_allcaps_acronym(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let upper_count = bytes.iter().filter(|b| b.is_ascii_uppercase()).count();
+    upper_count >= 2
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
 }
 
 fn has_camel_case(raw: &str) -> bool {

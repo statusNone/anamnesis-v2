@@ -1081,9 +1081,9 @@ fn void_penalty_counts_each_verified_identifier_once() -> Result<()> {
         ("Explain limestone formation", 0.),
         ("Show SLIP-48219. Explain limestone formation", 0.),
         ("SLIP-99999", 2.),
-        ("Alice Q2-paper v2-other 2024-detail", 1.5),
-        ("Joseph Q2-paper v2-other 2024-detail", 2.),
-        ("ammonite fossils pterodactyl", 2.),
+        ("Report Alice Q2-paper v2-other 2024-detail", 1.5),
+        ("Report Joseph Q2-paper v2-other 2024-detail", 2.),
+        ("ammonite fossils pterodactyl", 0.),
     ] {
         let (_, score) = f
             .index

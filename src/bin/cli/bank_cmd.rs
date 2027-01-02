@@ -115,6 +115,9 @@ const BANK_HELP: &str = "anamnesis bank <command> [options]
   remove <name> [--bank-file <path>]
   sync [name] [--bank-file <path>]
   tree [name] [--bank-file <path>]
+  inspect [--bank-file <path>] [--json]
+  basins [name] [--bank-file <path>] [--json]
+  bridges [src_id] [--bank-file <path>] [--json]
   place (<file> | --text <snippet>) [--bank-file <path>] [--json]
   export [--bank-file <path>]";
 
@@ -254,6 +257,139 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             let bank = Bank::open_readonly(&bank_path)?;
             let tree = bank.format_tree(positional.first().map(String::as_str))?;
             print!("{tree}");
+            if let Ok(stats) = bank.stats_v2() {
+                if stats.schema_version >= 2 {
+                    println!(
+                        "v2 routing: schema={} active_basins={} inbox_basins={} pointer_edges={} basin_bridges={} pointer_bridges={}",
+                        stats.schema_version,
+                        stats.active_basins,
+                        stats.inbox_basins,
+                        stats.pointer_basin_edges,
+                        stats.basin_bridges,
+                        stats.pointer_bridges
+                    );
+                }
+            }
+            Ok(())
+        }
+        "inspect" => {
+            if !positional.is_empty() {
+                return Err("usage: anamnesis bank inspect [--bank-file <path>] [--json]".into());
+            }
+            let bank = Bank::open_readonly(&bank_path)?;
+            let stats = bank.stats_v2()?;
+            let nodes = bank.list_nodes()?;
+            let edges = bank.list_edges()?;
+            if as_json {
+                println!(
+                    "{}",
+                    J::obj(vec![
+                        ("schema_version".into(), J::num(stats.schema_version as f64)),
+                        ("nodes".into(), J::uint(nodes.len() as u64)),
+                        ("edges".into(), J::uint(edges.len() as u64)),
+                        ("active_basins".into(), J::uint(stats.active_basins as u64)),
+                        ("inbox_basins".into(), J::uint(stats.inbox_basins as u64)),
+                        (
+                            "pointer_basin_edges".into(),
+                            J::uint(stats.pointer_basin_edges as u64),
+                        ),
+                        ("basin_bridges".into(), J::uint(stats.basin_bridges as u64)),
+                        (
+                            "pointer_bridges".into(),
+                            J::uint(stats.pointer_bridges as u64),
+                        ),
+                    ])
+                    .to_json_string()
+                );
+            } else {
+                println!(
+                    "bank v{} · {} nodes · {} edges · basins={} active / {} inbox · ptr_edges={} · bridges={} basin / {} ptr",
+                    stats.schema_version,
+                    nodes.len(),
+                    edges.len(),
+                    stats.active_basins,
+                    stats.inbox_basins,
+                    stats.pointer_basin_edges,
+                    stats.basin_bridges,
+                    stats.pointer_bridges
+                );
+            }
+            Ok(())
+        }
+        "basins" => {
+            if positional.len() > 1 {
+                return Err("usage: anamnesis bank basins [name] [--bank-file <path>] [--json]".into());
+            }
+            let bank = Bank::open_readonly(&bank_path)?;
+            let basins = bank.list_basins(positional.first().map(String::as_str))?;
+            if as_json {
+                let rows = basins
+                    .iter()
+                    .map(|b| {
+                        J::obj(vec![
+                            ("basin_id".into(), J::str(&b.basin_id)),
+                            ("bank_id".into(), J::str(&b.bank_id)),
+                            ("status".into(), J::str(b.status.as_str())),
+                            ("doc_count".into(), J::uint(b.doc_count)),
+                            ("mu_cos".into(), J::num(b.mu_cos)),
+                            ("sigma_cos".into(), J::num(b.sigma_cos)),
+                            ("p10_cos".into(), J::num(b.p10_cos)),
+                            ("cone_tau_init".into(), J::num(b.cone_tau_init)),
+                        ])
+                    })
+                    .collect();
+                println!("{}", J::arr(rows).to_json_string());
+            } else {
+                for b in &basins {
+                    println!(
+                        "  {} [{}] bank={} n={} mu={:.3} sigma={:.3} p10={:.3} tau={:.3}",
+                        ui::safe(&b.basin_id),
+                        b.status.as_str(),
+                        ui::safe(&b.bank_id),
+                        b.doc_count,
+                        b.mu_cos,
+                        b.sigma_cos,
+                        b.p10_cos,
+                        b.cone_tau_init
+                    );
+                }
+            }
+            Ok(())
+        }
+        "bridges" => {
+            if positional.len() > 1 {
+                return Err("usage: anamnesis bank bridges [src_id] [--bank-file <path>] [--json]".into());
+            }
+            let bank = Bank::open_readonly(&bank_path)?;
+            let bridges = bank.list_bridges(positional.first().map(String::as_str))?;
+            if as_json {
+                let rows = bridges
+                    .iter()
+                    .map(|br| {
+                        J::obj(vec![
+                            ("src_type".into(), J::str(br.src_type.as_str())),
+                            ("src_id".into(), J::str(&br.src_id)),
+                            ("dst_id".into(), J::str(&br.dst_id)),
+                            ("weight_csls".into(), J::num(br.weight_csls)),
+                            ("gate".into(), J::str(br.gate.as_str())),
+                            ("verified_score".into(), J::num(br.verified_score)),
+                        ])
+                    })
+                    .collect();
+                println!("{}", J::arr(rows).to_json_string());
+            } else {
+                for br in &bridges {
+                    println!(
+                        "  {} {} -> {} [{}] csls={:+.3} score={:+.3}",
+                        br.src_type.as_str(),
+                        ui::safe(&br.src_id),
+                        ui::safe(&br.dst_id),
+                        br.gate.as_str(),
+                        br.weight_csls,
+                        br.verified_score
+                    );
+                }
+            }
             Ok(())
         }
         "place" => {

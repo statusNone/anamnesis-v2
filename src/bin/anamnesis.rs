@@ -325,11 +325,8 @@ fn run() -> Result<()> {
             "--strict" => bank_strict_override = Some(true),
             "--log-states" => log_states_override = Some(true),
             "--no-jepa" => no_jepa = true,
-            "--rosetta" => rosetta_override = Some(true),
-            "--no-rosetta" => {
-                rosetta_override = Some(false);
-                no_rosetta = true;
-            }
+            "--rosetta" => apply_rosetta_flag(true, &mut rosetta_override, &mut no_rosetta),
+            "--no-rosetta" => apply_rosetta_flag(false, &mut rosetta_override, &mut no_rosetta),
             "--force-jepa" => force_jepa = true,
             "--force-rosetta" => force_rosetta = true,
             "--bind" if cmd == "serve" => o.bind = value()?,
@@ -828,6 +825,11 @@ fn repl(e: &mut Engine, config: &mut config::Config) -> Result<()> {
     }
     Ok(())
 }
+fn apply_rosetta_flag(enable: bool, rosetta_override: &mut Option<bool>, no_rosetta: &mut bool) {
+    *rosetta_override = Some(enable);
+    *no_rosetta = !enable;
+}
+
 fn parse_ngl_value(raw: &str) -> Result<i32> {
     let n = raw.parse::<i32>().map_err(|_| format!("invalid --ngl value {raw:?}"))?;
     if n < -1 {
@@ -904,5 +906,13 @@ mod tests {
         assert!(parse_cli(&["--rosetta", "--ngl", "-2"]).is_err());
         assert_eq!(parse_cli(&["--rosetta"])?.ngl, setup::default_ngl());
         Ok(())
+    }
+
+    #[test]
+    fn rosetta_flags_follow_last_flag_wins() {
+        let (mut ov, mut no_r) = (None, false);
+        apply_rosetta_flag(false, &mut ov, &mut no_r);
+        apply_rosetta_flag(true, &mut ov, &mut no_r);
+        assert_eq!((ov, no_r), (Some(true), false));
     }
 }

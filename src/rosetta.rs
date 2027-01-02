@@ -1158,9 +1158,10 @@ pub fn receipt_passes_gate(r: &RosettaGateReceipt) -> bool {
 ///    untouched final held-out test for `N = 1,024`, scaled proportionally for smaller mocks).
 /// 2. Nested λ selection over `ROSETTA_LAMBDA_GRID` using the kernel trick + polar factor
 ///    `W_polar = W (W^T W)^{-1/2}` on `G_inner`.
-/// 3. Final refit on `fit + λ-val`, polar semi-orthogonalization, output-space `256-D` span
-///    energy check, and FP16 quantization applied BEFORE held-out evaluation so the stamped
-///    `RosettaGateReceipt` truthfully certifies the exact bytes written to disk.
+/// 3. Final refit on `fit + λ-val`, polar semi-orthogonalization, non-tautological `256-D`
+///    `val_span_energy = min(E_val / E_fit, cov(span(z_fit) -> y_val))` computed strictly after
+///    `W_polar` is frozen, and FP16 quantization applied BEFORE held-out evaluation so the
+///    stamped `RosettaGateReceipt` truthfully certifies the exact bytes written to disk.
 pub fn fit_rosetta_v2(
     source: &[Vec<f32>],
     target: &[Vec<f32>],
@@ -1326,9 +1327,12 @@ pub fn fit_rosetta_v2(
     }
     let w_polar = polar_semi_orthogonalize(&w_rm, src_dim, dst_dim)?;
 
-    // Compute held-out span energy in the projected `dst_dim` (256-D) Hub output space
-    // so wider spines (2560/4096/5120) are never penalized for ambient nullspace while
-    // low-rank output collapse (e.g. rank-64) is still caught cleanly.
+    // Non-tautological, n_embd-invariant 256-D span gate (computed strictly after W_polar is
+    // frozen, zero held-out leakage):
+    // 1. Projected energy retention ratio E_val / E_fit catches held-out nullspace collapse
+    //    (e.g. disjoint subspaces, pure random noise) without penalizing wide spines.
+    // 2. Hub target manifold coverage cov(span(z_fit) -> y_val) catches low-rank output
+    //    collapse (e.g. rank-64 aligned to Hub[0..64]).
     let project_f64 = |xs: &[Vec<f64>]| -> Vec<Vec<f64>> {
         xs.iter()
             .map(|x| {
@@ -1345,9 +1349,26 @@ pub fn fit_rosetta_v2(
             })
             .collect()
     };
+    let mean_sq_norm = |zs: &[Vec<f64>]| -> f64 {
+        if zs.is_empty() {
+            return 0.0;
+        }
+        zs.iter()
+            .map(|z| z.iter().map(|&v| v * v).sum::<f64>())
+            .sum::<f64>()
+            / zs.len() as f64
+    };
     let z_fit = project_f64(&x_fit);
     let z_val = project_f64(&x_val);
-    let val_span_energy = output_span_energy(&z_fit, &z_val, dst_dim, 1e-4);
+    let e_fit = mean_sq_norm(&z_fit);
+    let e_val = mean_sq_norm(&z_val);
+    let energy_ratio = if e_fit > 1e-12 {
+        (e_val / e_fit).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let target_cov = output_span_energy(&z_fit, &y_val, dst_dim, 1e-4);
+    let val_span_energy = (energy_ratio as f32).min(target_cov);
 
     let mut w_f16_rounded = Vec::with_capacity(dst_dim * src_dim);
     for v in w_polar {
@@ -1574,5 +1595,110 @@ mod tests {
         let rr = r64_map.receipt();
         assert!(!rr.verified, "rank-64 2560-D model MUST fail gate: {rr:?}");
         assert!(rr.effective_rank <= 64, "expected rank <= 64, got {}", rr.effective_rank);
+    }
+
+    #[test]
+    fn non_tautological_span_gate_adversarial_matrix() {
+        let n = 1024usize;
+        let src_dim = 2560usize;
+        let dst_dim = 256usize;
+        let mut seed = 0x51a7_b1b1_2560_2027u64;
+        let hub = load_hub_anchors_f16().unwrap();
+
+        // 1. WIDE_2560_CLEAN: aligned inside dims 0..256 -> span >= 0.85, verified == true.
+        let src_clean: Vec<Vec<f32>> = hub
+            .iter()
+            .map(|row| {
+                let mut x = vec![0.0f32; src_dim];
+                x[..dst_dim].copy_from_slice(row);
+                x
+            })
+            .collect();
+        let clean_r = fit_rosetta_v2(&src_clean, &hub, "m:clean:L12".into(), "hub:l12".into())
+            .unwrap()
+            .receipt();
+        assert!(
+            clean_r.val_span_energy >= 0.85 && clean_r.verified,
+            "WIDE_2560_CLEAN failed: {clean_r:?}"
+        );
+
+        // 2. WIDE_2560_NOISY: aligned + small noise across all 2,304 extra dims -> span >= 0.85, verified == true.
+        let src_noisy: Vec<Vec<f32>> = hub
+            .iter()
+            .map(|row| {
+                let mut x = vec![0.0f32; src_dim];
+                x[..dst_dim].copy_from_slice(row);
+                for v in &mut x[dst_dim..] {
+                    *v = 0.005 * (lcg(&mut seed) as f32);
+                }
+                x
+            })
+            .collect();
+        let noisy_r = fit_rosetta_v2(&src_noisy, &hub, "m:noisy:L12".into(), "hub:l12".into())
+            .unwrap()
+            .receipt();
+        assert!(
+            noisy_r.val_span_energy >= 0.85 && noisy_r.verified,
+            "WIDE_2560_NOISY failed: {noisy_r:?}"
+        );
+
+        // 3. ADV_DISJOINT: X_fit in dims 0..256, X_val in dims 256..512 -> span < 0.10, verified == false.
+        let all_idx: Vec<usize> = (0..n).collect();
+        let (val_idx, _fit_idx) = select_evenly_spaced(&all_idx, 200);
+        let mut is_val = vec![false; n];
+        for i in val_idx {
+            is_val[i] = true;
+        }
+        let src_disjoint: Vec<Vec<f32>> = hub
+            .iter()
+            .enumerate()
+            .map(|(i, row)| {
+                let mut x = vec![0.0f32; src_dim];
+                if is_val[i] {
+                    x[dst_dim..(2 * dst_dim)].copy_from_slice(row);
+                } else {
+                    x[..dst_dim].copy_from_slice(row);
+                }
+                x
+            })
+            .collect();
+        let disjoint_r =
+            fit_rosetta_v2(&src_disjoint, &hub, "m:disjoint:L12".into(), "hub:l12".into())
+                .unwrap()
+                .receipt();
+        assert!(
+            disjoint_r.val_span_energy < 0.10 && !disjoint_r.verified,
+            "ADV_DISJOINT must fail closed with span < 0.10: {disjoint_r:?}"
+        );
+
+        // 4. PURE_RANDOM: uncorrelated 2560-D noise -> span < 0.65, verified == false.
+        let src_random: Vec<Vec<f32>> = (0..n)
+            .map(|_| (0..src_dim).map(|_| lcg(&mut seed) as f32).collect())
+            .collect();
+        let rand_r = fit_rosetta_v2(&src_random, &hub, "m:rand:L12".into(), "hub:l12".into())
+            .unwrap()
+            .receipt();
+        assert!(
+            rand_r.val_span_energy < 0.65 && !rand_r.verified,
+            "PURE_RANDOM must fail closed with span < 0.65: {rand_r:?}"
+        );
+
+        // 5. ADV_R64_ALIGNED: rank-64 aligned to Hub[0..64] (n_fit=824) -> span < 0.75, verified == false.
+        let src_r64_aligned: Vec<Vec<f32>> = hub
+            .iter()
+            .map(|row| {
+                let mut x = vec![0.0f32; src_dim];
+                x[..64].copy_from_slice(&row[..64]);
+                x
+            })
+            .collect();
+        let r64_al_r =
+            fit_rosetta_v2(&src_r64_aligned, &hub, "m:r64al:L12".into(), "hub:l12".into())
+                .unwrap()
+                .receipt();
+        assert!(
+            r64_al_r.val_span_energy < 0.75 && !r64_al_r.verified,
+            "ADV_R64_ALIGNED must fail closed with span < 0.75: {r64_al_r:?}"
+        );
     }
 }

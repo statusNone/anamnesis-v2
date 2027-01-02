@@ -479,7 +479,7 @@ impl Engine {
         cfg.ngl = if option_env!("ANAMNESIS_BACKEND") == Some("cuda")
             && !matches!(
                 std::env::var("CUDA_VISIBLE_DEVICES").as_deref(),
-                Ok("" | "NoDevFiles")
+                Ok("" | "NoDevFiles" | "-1")
             ) {
             -1
         } else {

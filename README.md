@@ -49,7 +49,7 @@ Start with `anamnesis repl --python` to enable the offline Python scratchpad. Ex
 
 ### Opt-in 3-hop direct-answer Band-1 pagination
 
-To enable cross-session direct-answer Band-1 pagination in `repl` or `serve`, add `[pagination]` to `config.toml` (defaults to `enabled = false` for backwards compatibility) or pass `--direct-paging` (override with `--no-direct-paging` or `--max-hops <n>`):
+To enable cross-session direct-answer Band-1 pagination in `repl` or `serve`, add `[pagination]` to `config.toml` (defaults to `enabled = false` for backwards compatibility) or pass `--direct-paging` to enable it (override with `--no-direct-paging`; pass `--max-hops <n>` to override the hop budget):
 
 ```toml
 [pagination]
@@ -59,7 +59,7 @@ header_style = "calm_closeness" # or "plain"
 min_z = 0.0
 ```
 
-Each turn deduplicates ranked candidates by session or document, computes corpus-relative `z-scores` against the active gate-filtered bank (falling back to lexical ranking on projector mismatch or mixed vector spaces), skips candidates at or below `min_z`, and mounts Hop `1` fresh with Hops `2..max_hops` as clean Band-1 swaps framed with calm lowercase spatial headers (`[excerpt k/total | date | lines a-b of n | match: strong|moderate|tentative (+zσ)]`). Band-0 is conditioned once to reply strictly `UNKNOWN` when the mounted excerpt lacks the answer, stopping on the first non-refusal response. Winning hops and `/mount` pins are bookmarked in `ViewportTabSet` for `/tabs`, `/up`, `/down`, `/tab`, and `/back` (also exposed in `/v1/anamnesis/status`). Works in `repl`, `POST /v1/chat/completions`, and single-choice Loom `POST /v1/completions` (`n == 1`). [Pagination details and invariants](docs/architecture.md#pagination-primitives-v110)
+Each turn deduplicates ranked candidates by session or document, computes corpus-relative `z-scores` against the active gate-filtered bank (capped at `65,536` candidates; falling back to lexical ranking on projector mismatch or mixed vector spaces), skips candidates at or below `min_z`, and mounts Hop `1` fresh with Hops `2..max_hops` as clean Band-1 swaps framed with calm lowercase spatial headers (`[excerpt k/total | date | lines a-b of n | match: strong|moderate|tentative (+zσ)]`). Band-0 is conditioned once to reply strictly `UNKNOWN` when the mounted excerpt lacks the answer, stopping on the first non-refusal response. Winning hops and `/mount` pins are bookmarked in `ViewportTabSet` for `/tabs`, `/up`, `/down`, `/tab`, and `/back` (also exposed in `/v1/anamnesis/status`). Works in `repl`, `POST /v1/chat/completions`, and single-choice Loom `POST /v1/completions` (`n == 1`). [Pagination details and invariants](docs/architecture.md#pagination-primitives-v110)
 
 ## Server and control client
 
@@ -161,7 +161,7 @@ anamnesis bank export
 anamnesis repl --bank work --session core-chat
 ```
 
-All bank subcommands accept `--bank-file <path>` (`add`, `add-session`, `group`, `remove`, `sync`, `tree`, `place`, `export`). Configure defaults in `config.toml` under `[bank]` (`file = "..."`, `default = "..."`), or mount any node directly with `--bank <node|file.bank[#node]>` (legacy `--pack <path>` remains supported). When a bank is active, `anamnesis ctl ingest <path> [--bank <name>]` and `ctl index <dir> [--bank <name>]` persist routing pointers and placement metadata into `.bank` without copying user files; pass `--temp` to mount strictly in ephemeral RAM with zero writes to `.bank`. [Atlas schema and invariants](docs/architecture.md#pure-routing-atlas-anamnesisbank)
+All bank subcommands accept `--bank-file <path>` (`add`, `add-session`, `group`, `remove`, `sync`, `tree`, `place`, `export`). Configure `[bank]` in `config.toml` with `file = "..."` (used by bare-node selectors and persistent `ctl` ingest) and optional `default = "..."` (parsed and preserved in config, **not** auto-mounted at startup); mount explicitly with `--bank <node|file.bank[#node]>` (legacy `--pack <path>` remains supported). Persistent `anamnesis ctl ingest <path> [--bank <name>]` and `ctl index <dir> [--bank <name>]` require `--bank-file`, `[bank].file`, or an explicit `<file>.bank[#<node>]` selector — a bare-node `--bank <node>` without a configured bank file ingests into ephemeral RAM only. When persistent, SQLite stores routing pointers and geometry inputs without copying user files, while the per-request placement recommendation is computed and returned in JSON; pass `--temp` to force ephemeral RAM ingest with zero writes to `.bank`. [Atlas schema and invariants](docs/architecture.md#pure-routing-atlas-anamnesisbank)
 
 ## Open physics frontiers
 

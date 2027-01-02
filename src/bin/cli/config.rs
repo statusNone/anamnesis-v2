@@ -214,7 +214,7 @@ impl Config {
         let hybrid_lexical = settings
             .retrieval
             .and_then(|r| r.hybrid_lexical)
-            .unwrap_or(false);
+            .unwrap_or(true);
         for (name, gate) in &settings.gates {
             loom::validate_gate_name(name)
                 .and_then(|()| loom::MemoryGate::from_settings(gate).map(|_| ()).map_err(|e| e.to_string()))

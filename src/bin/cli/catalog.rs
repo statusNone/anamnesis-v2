@@ -109,6 +109,15 @@ pub struct LiveReadTelemetry {
     pub query_wpk256: [f32; anamnesis_v2::BANK_V2_WPK_DIM],
 }
 
+/// Native per-window signature cached for multi-window `SubAnchor` `ANMX` / `JEPA v5` MaxSim.
+#[derive(Debug, Clone)]
+pub struct NativeWindow {
+    pub wsig: Vec<f32>,
+    pub wpk256: [f32; anamnesis_v2::BANK_V2_WPK_DIM],
+    pub byte_start: usize,
+    pub byte_end: usize,
+}
+
 #[derive(Default)]
 pub struct Library {
     pub catalog: PackCatalog,
@@ -118,14 +127,16 @@ pub struct Library {
     pub bank_runtime: Option<anamnesis_v2::BankRuntimeIndex>,
     pub bank_v2_stats: Option<anamnesis_v2::BankV2Stats>,
     pub jepa_v5: Option<std::sync::Arc<anamnesis_v2::JepaV5Projector>>,
-    pub rosetta_passport: Option<std::sync::Arc<anamnesis_v2::ProcrustesMap>>,
+    pub rosetta_passport: Option<std::sync::Arc<anamnesis_v2::RosettaPassport>>,
     pub last_read_telemetry: Option<LiveReadTelemetry>,
+    pub last_winning_spans: BTreeMap<PackPointerId, u64>,
     pub bank_strict: bool,
     pub hybrid_lexical: bool,
     pub mounted_pages: BTreeMap<String, ([u8; 32], u32)>,
     pub pack_anchor_rows: BTreeMap<String, BTreeMap<PointerId, Vec<[f32; JEPA_DIM]>>>,
     pub pack_wpk256:
         BTreeMap<String, BTreeMap<PointerId, [f32; anamnesis_v2::BANK_V2_WPK_DIM]>>,
+    pub pack_window_vecs: BTreeMap<String, BTreeMap<PointerId, Vec<NativeWindow>>>,
 }
 #[derive(Default)]
 pub struct Mounts {
@@ -634,11 +645,11 @@ pub(super) fn extract_anchor_wsig(kv: &mut FoveaKv, text: &str) -> Result<Vec<f3
 
 fn transform_wpk256_through_stack(
     wpk_in: &[f32; anamnesis_v2::BANK_V2_WPK_DIM],
-    rosetta: Option<&anamnesis_v2::ProcrustesMap>,
+    rosetta: Option<&anamnesis_v2::RosettaPassport>,
     jepa: Option<&anamnesis_v2::JepaV5Projector>,
 ) -> [f32; JEPA_DIM] {
     let mut wpk = *wpk_in;
-    if let Some(map) = rosetta {
+    if let Some(anamnesis_v2::RosettaPassport::V1(map)) = rosetta {
         if map.dim() == anamnesis_v2::BANK_V2_WPK_DIM {
             if let Ok(mapped) = map.map_forward(&wpk) {
                 wpk = anamnesis_v2::to_wpk256_unit(&mapped);
@@ -656,6 +667,49 @@ fn transform_wpk256_through_stack(
         out[i] = wpk[i % anamnesis_v2::BANK_V2_WPK_DIM] * inv;
     }
     out
+}
+
+fn transform_raw_through_stack(
+    raw_wsig: &[f32],
+    wpk_fallback: &[f32; anamnesis_v2::BANK_V2_WPK_DIM],
+    rosetta: Option<&anamnesis_v2::RosettaPassport>,
+    jepa: Option<&anamnesis_v2::JepaV5Projector>,
+) -> [f32; JEPA_DIM] {
+    let wpk = if let Some(map) = rosetta {
+        map.map_to_wpk256(raw_wsig).unwrap_or(*wpk_fallback)
+    } else {
+        *wpk_fallback
+    };
+    if let Some(proj) = jepa {
+        if let Ok(out) = proj.forward(&wpk) {
+            return out;
+        }
+    }
+    let mut out = [0.0f32; JEPA_DIM];
+    let inv = std::f32::consts::FRAC_1_SQRT_2;
+    for i in 0..JEPA_DIM {
+        out[i] = wpk[i % anamnesis_v2::BANK_V2_WPK_DIM] * inv;
+    }
+    out
+}
+
+/// Computes MaxSim across every cached `SubAnchor` window of a document under the active
+/// `ANMX` / `JEPA v5` stack, returning `(best_score, best_window_byte_span)`.
+pub(super) fn score_windows_maxsim(
+    q_emb: &[f32; JEPA_DIM],
+    windows: &[NativeWindow],
+    rosetta: Option<&anamnesis_v2::RosettaPassport>,
+    jepa: Option<&anamnesis_v2::JepaV5Projector>,
+) -> Option<(f32, (usize, usize))> {
+    let mut best: Option<(f32, (usize, usize))> = None;
+    for win in windows {
+        let doc_emb = transform_raw_through_stack(&win.wsig, &win.wpk256, rosetta, jepa);
+        let score = dot512(q_emb, &doc_emb);
+        if best.is_none_or(|(b, _)| score > b) {
+            best = Some((score, (win.byte_start, win.byte_end)));
+        }
+    }
+    best
 }
 
 fn unit_l2_norm(v: &[f32]) -> f32 {
@@ -692,9 +746,34 @@ fn signature(kv: &mut FoveaKv, text: &str) -> Result<Option<Vec<f32>>> {
     Ok(Some(mean_wsig_text(kv, &chunk)?))
 }
 
-type AnchorWpkPair = (Vec<[f32; JEPA_DIM]>, [f32; anamnesis_v2::BANK_V2_WPK_DIM]);
+type DocAnchors = (Vec<[f32; JEPA_DIM]>, Vec<NativeWindow>);
 
-fn file_anchors(kv: &mut FoveaKv, text: &str) -> Result<Option<AnchorWpkPair>> {
+fn locate_window_span(text: &str, slice: &str, cursor: usize, approx_start: usize, approx_end: usize) -> (usize, usize) {
+    let total = text.len();
+    if total == 0 {
+        return (0, 0);
+    }
+    let needle = slice.trim();
+    if !needle.is_empty() {
+        if let Some(rel) = text.get(cursor..).and_then(|tail| tail.find(needle)) {
+            let s = cursor + rel;
+            let e = (s + needle.len()).min(total);
+            return (s, e);
+        }
+        if let Some(abs) = text.find(needle) {
+            let e = (abs + needle.len()).min(total);
+            return (abs, e);
+        }
+    }
+    let (s, e) = snap_span_to_utf8_boundaries(text.as_bytes(), approx_start.min(total), approx_end.min(total));
+    if s < e {
+        (s, e)
+    } else {
+        (0, total)
+    }
+}
+
+fn file_anchors(kv: &mut FoveaKv, text: &str) -> Result<Option<DocAnchors>> {
     require_wsig(kv)?;
     let ids = kv.tokenize(text, false)?;
     if ids.is_empty() {
@@ -702,35 +781,58 @@ fn file_anchors(kv: &mut FoveaKv, text: &str) -> Result<Option<AnchorWpkPair>> {
     }
     let ranges = anchor_token_ranges(ids.len(), ANCHOR_WINDOW_TOKENS, MAX_LIVE_SUB_ANCHORS);
     let mut anchors = Vec::with_capacity(ranges.len());
-    let mut primary_wpk: Option<[f32; anamnesis_v2::BANK_V2_WPK_DIM]> = None;
+    let mut windows = Vec::with_capacity(ranges.len());
     if ranges.len() == 1 && ranges[0] == (0, ids.len()) {
         let wsig = mean_wsig_text(kv, text)?;
         let projected = project_wsig_to_jepa512(&wsig);
         anchors.push(f16_to_unit_f32(&projected));
-        let wpk = anamnesis_v2::to_wpk256_unit(&wsig);
-        return Ok(Some((anchors, wpk)));
+        let wpk256 = anamnesis_v2::to_wpk256_unit(&wsig);
+        windows.push(NativeWindow {
+            wsig,
+            wpk256,
+            byte_start: 0,
+            byte_end: text.len(),
+        });
+        return Ok(Some((anchors, windows)));
     }
+    let mut cursor = 0usize;
+    let total_toks = ids.len().max(1);
+    let text_len = text.len();
     for (s, e) in ranges {
         let slice = kv.detokenize(&ids[s..e])?;
         if slice.trim().is_empty() {
             continue;
         }
-        let wsig = mean_wsig_text(kv, &slice)?;
-        if primary_wpk.is_none() {
-            primary_wpk = Some(anamnesis_v2::to_wpk256_unit(&wsig));
+        let approx_s = s.saturating_mul(text_len) / total_toks;
+        let approx_e = e.saturating_mul(text_len) / total_toks;
+        let (byte_start, byte_end) = locate_window_span(text, &slice, cursor, approx_s, approx_e);
+        if byte_end > cursor {
+            cursor = byte_end.min(text_len);
         }
+        let wsig = mean_wsig_text(kv, &slice)?;
+        let wpk256 = anamnesis_v2::to_wpk256_unit(&wsig);
         let projected = project_wsig_to_jepa512(&wsig);
         anchors.push(f16_to_unit_f32(&projected));
+        windows.push(NativeWindow {
+            wsig,
+            wpk256,
+            byte_start,
+            byte_end,
+        });
     }
-    let wpk = if let Some(w) = primary_wpk {
-        w
-    } else {
+    if windows.is_empty() {
         let wsig = mean_wsig_text(kv, text)?;
         let projected = project_wsig_to_jepa512(&wsig);
         anchors.push(f16_to_unit_f32(&projected));
-        anamnesis_v2::to_wpk256_unit(&wsig)
-    };
-    Ok(Some((anchors, wpk)))
+        let wpk256 = anamnesis_v2::to_wpk256_unit(&wsig);
+        windows.push(NativeWindow {
+            wsig,
+            wpk256,
+            byte_start: 0,
+            byte_end: text.len(),
+        });
+    }
+    Ok(Some((anchors, windows)))
 }
 
 fn build_live_anchor_bank(
@@ -826,6 +928,13 @@ fn readable<T>(path: &Path, result: std::io::Result<T>) -> std::io::Result<Optio
         other => other.map(Some),
     }
 }
+type RankOutcome = (
+    Vec<PackHit>,
+    EpistemicVoidSignal,
+    Option<LiveReadTelemetry>,
+    BTreeMap<PackPointerId, u64>,
+);
+
 impl Library {
     fn next(&self) -> String {
         format!("pack{}", self.catalog.mounted_packs().count() + 1)
@@ -1045,6 +1154,7 @@ impl Library {
         let mut index = PointerIndex::new();
         let mut anchor_map = BTreeMap::new();
         let mut wpk_map = BTreeMap::new();
+        let mut win_map = BTreeMap::new();
         while let Some(dir) = dirs.pop() {
             let entries = if dir == root {
                 fs::read_dir(&dir)?
@@ -1107,6 +1217,7 @@ impl Library {
                     &mut index,
                     &mut anchor_map,
                     &mut wpk_map,
+                    &mut win_map,
                     rel,
                     &bytes,
                     hint,
@@ -1121,7 +1232,8 @@ impl Library {
             .mount_live_index(pack_id.clone(), &root, index)?;
         self.pack_roots.insert(pack_id.clone(), root);
         self.pack_anchor_rows.insert(pack_id.clone(), anchor_map);
-        self.pack_wpk256.insert(pack_id, wpk_map);
+        self.pack_wpk256.insert(pack_id.clone(), wpk_map);
+        self.pack_window_vecs.insert(pack_id, win_map);
         Ok(())
     }
     pub fn ingest(&mut self, kv: &mut FoveaKv, path: &Path, dir_only: bool) -> Result<()> {
@@ -1148,11 +1260,13 @@ impl Library {
         let mut index = PointerIndex::new();
         let mut anchor_map = BTreeMap::new();
         let mut wpk_map = BTreeMap::new();
+        let mut win_map = BTreeMap::new();
         if !add_record(
             kv,
             &mut index,
             &mut anchor_map,
             &mut wpk_map,
+            &mut win_map,
             name,
             &bytes,
             hint,
@@ -1167,7 +1281,8 @@ impl Library {
             .mount_live_index(pack_id.clone(), &root, index)?;
         self.pack_roots.insert(pack_id.clone(), root);
         self.pack_anchor_rows.insert(pack_id.clone(), anchor_map);
-        self.pack_wpk256.insert(pack_id, wpk_map);
+        self.pack_wpk256.insert(pack_id.clone(), wpk_map);
+        self.pack_window_vecs.insert(pack_id, win_map);
         Ok(())
     }
     pub fn entries(&self) -> Vec<PageEntry> {
@@ -1358,23 +1473,24 @@ impl Library {
     fn rank_in_with_mode(
         catalog: &PackCatalog,
         pack_wpk256: &BTreeMap<String, BTreeMap<PointerId, [f32; anamnesis_v2::BANK_V2_WPK_DIM]>>,
+        pack_window_vecs: &BTreeMap<String, BTreeMap<PointerId, Vec<NativeWindow>>>,
         kv: &mut FoveaKv,
         q: &str,
         hybrid_lexical: bool,
         bank_runtime: Option<&anamnesis_v2::BankRuntimeIndex>,
-        rosetta: Option<&anamnesis_v2::ProcrustesMap>,
+        rosetta: Option<&anamnesis_v2::RosettaPassport>,
         jepa: Option<&anamnesis_v2::JepaV5Projector>,
-    ) -> Result<(Vec<PackHit>, EpistemicVoidSignal, Option<LiveReadTelemetry>)> {
+    ) -> Result<RankOutcome> {
         let total: usize = catalog.mounted_packs().map(|p| p.index().len()).sum();
         if total == 0 || q.trim().is_empty() {
-            return Ok((Vec::new(), Default::default(), None));
+            return Ok((Vec::new(), Default::default(), None, BTreeMap::new()));
         }
         let Some(v) = signature(kv, q)? else {
-            return Ok((Vec::new(), Default::default(), None));
+            return Ok((Vec::new(), Default::default(), None, BTreeMap::new()));
         };
         let raw_wpk_norm = unit_l2_norm(&v);
         // Keep query representations strictly separated by document source tag:
-        // - `q_wpk256_native`: raw `n_embd`-D `wsig` folded to 256-D (matches `pack_wpk256` & Rosetta).
+        // - `q_wpk256_native`: raw `n_embd`-D `wsig` folded to 256-D (fallback / telemetry).
         // - `q_jl_wpk256`: `JL512(wsig)` folded to 256-D (matches older `WsigProjected512` records & bank JL512).
         // - `q_sketch_wpk256`: `text_to_jepa512_sketch(q)` folded to 256-D (matches offline `TextSketch512` `.bank` leaves).
         let q_wpk256_native = anamnesis_v2::to_wpk256_unit(&v);
@@ -1389,7 +1505,8 @@ impl Library {
             .collect();
         let q_sketch_wpk256 = anamnesis_v2::to_wpk256_unit(&q_sketch_f32);
         let use_stack = jepa.is_some() || rosetta.is_some();
-        let q_hub_native = use_stack.then(|| transform_wpk256_through_stack(&q_wpk256_native, rosetta, jepa));
+        let q_hub_native = use_stack
+            .then(|| transform_raw_through_stack(&v, &q_wpk256_native, rosetta, jepa));
         let q_hub_jl = use_stack.then(|| transform_wpk256_through_stack(&q_jl_wpk256, None, jepa));
         let q_hub_sketch = use_stack.then(|| transform_wpk256_through_stack(&q_sketch_wpk256, None, jepa));
         let shortlist_k = SHORTLIST_K.min(total);
@@ -1437,7 +1554,9 @@ impl Library {
         if hits.len() > shortlist_k && !hybrid_lexical {
             hits.truncate(shortlist_k);
         }
-        // Apply Rosetta passport -> JEPA v5 projection live in a matched 256-D space per `jepa_source_tag`.
+        // Apply Rosetta passport -> JEPA v5 projection live in a matched 256-D space per `jepa_source_tag`,
+        // using multi-window SubAnchor MaxSim across every cached window of each document.
+        let mut winning_spans: BTreeMap<PackPointerId, u64> = BTreeMap::new();
         if use_stack {
             for h in &mut hits {
                 if let Some(rec) = catalog
@@ -1447,23 +1566,38 @@ impl Library {
                     let mut updated_dense = false;
                     match rec.jepa_source_tag {
                         JepaSourceTag::WsigProjected512 => {
-                            if let Some(doc_wpk) = pack_wpk256
-                                .get(&h.id.pack_id)
-                                .and_then(|m| m.get(&h.id.pointer_id))
-                            {
-                                if let Some(q_emb) = q_hub_native.as_ref() {
+                            if let Some(q_emb) = q_hub_native.as_ref() {
+                                if let Some(windows) = pack_window_vecs
+                                    .get(&h.id.pack_id)
+                                    .and_then(|m| m.get(&h.id.pointer_id))
+                                    .filter(|ws| !ws.is_empty())
+                                {
+                                    if let Some((best_score, (bs, be))) =
+                                        score_windows_maxsim(q_emb, windows, rosetta, jepa)
+                                    {
+                                        h.dense_score = best_score;
+                                        winning_spans.insert(
+                                            h.id.clone(),
+                                            ((bs.saturating_add(be)) / 2) as u64,
+                                        );
+                                        updated_dense = true;
+                                    }
+                                } else if let Some(doc_wpk) = pack_wpk256
+                                    .get(&h.id.pack_id)
+                                    .and_then(|m| m.get(&h.id.pointer_id))
+                                {
                                     let doc_emb = transform_wpk256_through_stack(doc_wpk, rosetta, jepa);
                                     h.dense_score = dot512(q_emb, &doc_emb);
                                     updated_dense = true;
+                                } else if let Some(q_emb_jl) = q_hub_jl.as_ref() {
+                                    // Backward compatibility for older packs without cached native windows:
+                                    // fold both query and doc from JL512 without applying model-space Rosetta.
+                                    let doc_f32: Vec<f32> = rec.jepa_512.iter().map(|&b| f16_to_f32(b)).collect();
+                                    let doc_wpk = anamnesis_v2::to_wpk256_unit(&doc_f32);
+                                    let doc_emb = transform_wpk256_through_stack(&doc_wpk, None, jepa);
+                                    h.dense_score = dot512(q_emb_jl, &doc_emb);
+                                    updated_dense = true;
                                 }
-                            } else if let Some(q_emb) = q_hub_jl.as_ref() {
-                                // Backward compatibility for older packs without cached native 256-D W_PK:
-                                // fold both query and doc from JL512 without applying model-space Rosetta.
-                                let doc_f32: Vec<f32> = rec.jepa_512.iter().map(|&b| f16_to_f32(b)).collect();
-                                let doc_wpk = anamnesis_v2::to_wpk256_unit(&doc_f32);
-                                let doc_emb = transform_wpk256_through_stack(&doc_wpk, None, jepa);
-                                h.dense_score = dot512(q_emb, &doc_emb);
-                                updated_dense = true;
                             }
                         }
                         JepaSourceTag::TextSketch512 => {
@@ -1480,7 +1614,7 @@ impl Library {
                     }
                     // Keep displayed `/find` score column consistent with live JEPA/Rosetta dense_score
                     // on non-bank shelves (wide-net scoring overwrites `h.z_score` below when active).
-                    if updated_dense && !hybrid_lexical {
+                    if updated_dense {
                         h.z_score = f64::from(h.dense_score);
                     }
                 }
@@ -1657,10 +1791,11 @@ impl Library {
         let mut candidates = Vec::with_capacity(hits.len());
         let mut first_broken_err: Option<Error> = None;
         for hit in hits {
+            let hint = winning_spans.get(&hit.id).copied();
             let viewport = match catalog.materialize_viewport(
                 &hit.id,
                 q,
-                None,
+                hint,
                 ViewportConfig::default(),
             ) {
                 Ok(vp) => vp,
@@ -1752,6 +1887,7 @@ impl Library {
             candidates.into_iter().map(|(hit, _, _)| hit).collect(),
             best_sig,
             telemetry,
+            winning_spans,
         ))
     }
     pub fn refresh_stale_pointer(
@@ -1845,9 +1981,10 @@ impl Library {
             whole_file: *whole_file,
         };
         let new_pid = PointerId::derive(&new_source, old_rec.birth_role);
-        let Some((anchors, wpk)) = file_anchors(kv, text)? else {
+        let Some((anchors, windows)) = file_anchors(kv, text)? else {
             return Err("refreshed file produced zero tokens".into());
         };
+        let wpk = windows[0].wpk256;
         let new_rec = PointerRecord {
             pointer_id: new_pid,
             source: new_source,
@@ -1880,6 +2017,13 @@ impl Library {
             .unwrap_or_default();
         wpk_map.remove(&id.pointer_id);
         wpk_map.insert(new_pid, wpk);
+        let mut win_map = self
+            .pack_window_vecs
+            .get(&id.pack_id)
+            .cloned()
+            .unwrap_or_default();
+        win_map.remove(&id.pointer_id);
+        win_map.insert(new_pid, windows);
         let mut inserted_new = false;
         for rec in pack.index().records() {
             if rec.pointer_id == id.pointer_id || rec.pointer_id == new_pid {
@@ -1923,6 +2067,7 @@ impl Library {
         )?;
         self.pack_anchor_rows.insert(id.pack_id.clone(), anchor_map);
         self.pack_wpk256.insert(id.pack_id.clone(), wpk_map);
+        self.pack_window_vecs.insert(id.pack_id.clone(), win_map);
         let new_id = PackPointerId {
             pack_id: id.pack_id.clone(),
             pointer_id: new_pid,
@@ -1958,6 +2103,7 @@ impl Library {
             match Self::rank_in_with_mode(
                 &self.catalog,
                 &self.pack_wpk256,
+                &self.pack_window_vecs,
                 kv,
                 q,
                 self.hybrid_lexical,
@@ -1965,8 +2111,9 @@ impl Library {
                 self.rosetta_passport.as_deref(),
                 self.jepa_v5.as_deref(),
             ) {
-                Ok((hits, sig, telem)) => {
+                Ok((hits, sig, telem, spans)) => {
                     self.last_read_telemetry = telem;
+                    self.last_winning_spans = spans;
                     return Ok((hits, sig, refreshed));
                 }
                 Err(err) => {
@@ -1985,9 +2132,10 @@ impl Library {
                 }
             }
         }
-        let (hits, sig, telem) = Self::rank_in_with_mode(
+        let (hits, sig, telem, spans) = Self::rank_in_with_mode(
             &self.catalog,
             &self.pack_wpk256,
+            &self.pack_window_vecs,
             kv,
             q,
             self.hybrid_lexical,
@@ -1996,6 +2144,7 @@ impl Library {
             self.jepa_v5.as_deref(),
         )?;
         self.last_read_telemetry = telem;
+        self.last_winning_spans = spans;
         Ok((hits, sig, refreshed))
     }
     pub fn read_verified_tab_bytes(&self, id: &PackPointerId) -> Result<Vec<u8>> {
@@ -2112,11 +2261,12 @@ impl Library {
         let mut planned = Vec::new();
         let mut wanted_ids = BTreeSet::new();
         for (i, id) in ids.iter().take(2).enumerate() {
+            let hint = self.last_winning_spans.get(id).copied();
             let vp = self.materialize_viewport_bank(
                 &self.catalog,
                 id,
                 q,
-                None,
+                hint,
                 ViewportConfig::default(),
             )?;
             let record = self
@@ -2328,6 +2478,7 @@ impl Library {
                     match Self::rank_in_with_mode(
                         &filtered,
                         &self.pack_wpk256,
+                        &self.pack_window_vecs,
                         kv,
                         q,
                         self.hybrid_lexical,
@@ -2335,8 +2486,9 @@ impl Library {
                         self.rosetta_passport.as_deref(),
                         self.jepa_v5.as_deref(),
                     ) {
-                        Ok((h, s, telem)) => {
+                        Ok((h, s, telem, spans)) => {
                             self.last_read_telemetry = telem;
+                            self.last_winning_spans = spans;
                             result = Some((h, s));
                             break;
                         }
@@ -2374,9 +2526,10 @@ impl Library {
                     Some(v) => v,
                     None => {
                         let filtered = self.build_filtered_catalog(&permitted_ids)?;
-                        let (h, s, telem) = Self::rank_in_with_mode(
+                        let (h, s, telem, spans) = Self::rank_in_with_mode(
                             &filtered,
                             &self.pack_wpk256,
+                            &self.pack_window_vecs,
                             kv,
                             q,
                             self.hybrid_lexical,
@@ -2385,6 +2538,7 @@ impl Library {
                             self.jepa_v5.as_deref(),
                         )?;
                         self.last_read_telemetry = telem;
+                        self.last_winning_spans = spans;
                         (h, s)
                     }
                 }
@@ -2417,11 +2571,12 @@ impl Library {
         let mut planned_pages = Vec::with_capacity(plan.len());
         let mut wanted_ids = BTreeSet::new();
         for (mut id, focus, beta) in plan {
+            let hint = self.last_winning_spans.get(&id).copied();
             let vp = match self.materialize_viewport_bank(
                 &self.catalog,
                 &id,
                 q,
-                None,
+                hint,
                 ViewportConfig::default(),
             ) {
                 Ok(v) => v,
@@ -2856,11 +3011,13 @@ fn should_delegate_single_doc(total: usize, hits_len: usize, use_z_score_field: 
     total == 1 || (!use_z_score_field && hits_len == 1)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn add_record(
     kv: &mut FoveaKv,
     index: &mut PointerIndex,
     anchor_map: &mut BTreeMap<PointerId, Vec<[f32; JEPA_DIM]>>,
     wpk_map: &mut BTreeMap<PointerId, [f32; anamnesis_v2::BANK_V2_WPK_DIM]>,
+    win_map: &mut BTreeMap<PointerId, Vec<NativeWindow>>,
     rel: &str,
     bytes: &[u8],
     hint: StatHint,
@@ -2882,12 +3039,14 @@ fn add_record(
     };
     let birth_role = BirthRole::External;
     let pointer_id = PointerId::derive(&source, birth_role);
-    let Some((anchors, wpk)) = file_anchors(kv, text)? else {
+    let Some((anchors, windows)) = file_anchors(kv, text)? else {
         return Ok(false);
     };
     let primary_f16 = unit_f32_to_f16(&anchors[0]);
+    let wpk = windows[0].wpk256;
     anchor_map.insert(pointer_id, anchors);
     wpk_map.insert(pointer_id, wpk);
+    win_map.insert(pointer_id, windows);
     index.insert(PointerRecord {
         pointer_id,
         source,
@@ -3174,5 +3333,59 @@ mod tests {
         let semantic_only = EpistemicVoidSignal::from_scores(0.0, 0.3, 0.0, 2.0, false).unwrap();
         assert!(should_admit_candidate(1.0, &semantic_only, 2.0, 0.12));
         assert!(!should_admit_candidate(1.0, &semantic_only, 0.8, 0.01));
+    }
+
+    #[test]
+    fn multi_window_maxsim_recovers_12_shared_header_docs_and_body_spans() {
+        // 12 long docs share an IDENTICAL 256-token header window (bytes 0..1024),
+        // while each doc's body window (bytes 1024..2048) encodes a distinct orthogonal direction.
+        let dim = 64usize;
+        let mut header_wsig = vec![0.0f32; dim];
+        header_wsig[0] = 1.0;
+        let header_wpk = anamnesis_v2::to_wpk256_unit(&header_wsig);
+        let jepa = anamnesis_v2::JepaV5Projector::deterministic_for_test(42);
+
+        let docs: Vec<Vec<NativeWindow>> = (0..12)
+            .map(|i| {
+                let mut body_wsig = vec![0.0f32; dim];
+                body_wsig[1 + i] = 1.0;
+                let body_wpk = anamnesis_v2::to_wpk256_unit(&body_wsig);
+                vec![
+                    NativeWindow {
+                        wsig: header_wsig.clone(),
+                        wpk256: header_wpk,
+                        byte_start: 0,
+                        byte_end: 1024,
+                    },
+                    NativeWindow {
+                        wsig: body_wsig,
+                        wpk256: body_wpk,
+                        byte_start: 1024,
+                        byte_end: 2048,
+                    },
+                ]
+            })
+            .collect();
+
+        let mut recovered = 0usize;
+        for (gold, _) in docs.iter().enumerate() {
+            let mut q_wsig = vec![0.0f32; dim];
+            q_wsig[1 + gold] = 1.0;
+            let q_wpk = anamnesis_v2::to_wpk256_unit(&q_wsig);
+            let q_emb = transform_raw_through_stack(&q_wsig, &q_wpk, None, Some(&jepa));
+            let (best_idx, _best_score, best_span) = docs
+                .iter()
+                .enumerate()
+                .map(|(idx, ws)| {
+                    let (s, span) = score_windows_maxsim(&q_emb, ws, None, Some(&jepa)).unwrap();
+                    (idx, s, span)
+                })
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .unwrap();
+            assert_eq!(best_idx, gold, "failed doc recovery for gold={gold}");
+            assert_eq!(best_span, (1024, 2048), "winning window must be body, not shared header");
+            recovered += 1;
+        }
+        assert_eq!(recovered, 12);
     }
 }

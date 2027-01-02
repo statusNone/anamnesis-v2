@@ -41,7 +41,7 @@ use std::{
     path::{Path, PathBuf},
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const HELP: &str = "anamnesis setup [--config <path>] [--rosetta] [--model <path-or-name>] [--models-dir <dir>] [--backend-lib <so>] [--no-color]  Guide configuration or calibrate Rosetta passport
+const HELP: &str = "anamnesis setup [--config <path>] [--rosetta] [--model <path-or-name>] [--models-dir <dir>] [--anchors-max <n>] [--backend-lib <so>] [--no-color]  Guide configuration or calibrate Rosetta passport
 anamnesis ctl [--url http://host:port] [--json] [--no-color] <command> [--] [arguments]
   status | packs | models | find <query> | ingest <path> [--bank <name>] [--temp] | index <dir> [--bank <name>] [--temp]
   mount <target> | unmount | tap on|off [socket] | python on|off | system <prompt> | model <name>
@@ -60,7 +60,9 @@ anamnesis repl|serve [--model <path-or-name>] [options]
   --strict            Disable wide-net 1-hop bank bridge widening (tight isolation)
   --log-states        Append zero-prose numeric state telemetry (0600 JSONL)
   --no-jepa           Disable automatic JEPA v5 projector loading
-  --no-rosetta        Disable automatic ANMX0001 Rosetta passport loading
+  --no-rosetta        Disable automatic Rosetta passport loading
+  --force-jepa        Enable JEPA v5 even without a verified Rosetta passport (ablation/debug)
+  --force-rosetta     Load an unverified Rosetta passport (ablation/debug)
   --session <name>    Append REPL turns to ~/.local/share/anamnesis/sessions/<name>.jsonl & sync bank
   --python            Enable offline bubblewrap Python (caller-supplied tools use passthrough)
   --tap [socket]      Publish Autobrane telemetry
@@ -82,7 +84,7 @@ anamnesis repl|serve [--model <path-or-name>] [options]
   --direct-paging     Enable 3-hop cross-session direct-answer Band-1 pagination (chat/REPL & /v1/completions n=1)
   --no-direct-paging  Disable direct-answer pagination (overrides [pagination].enabled)
   --max-hops <n>      Override [pagination].max_hops (1..=16, default 3)
-  --hybrid-lexical    Opt in to dense+lexical candidate union before shortlisting (default off)
+  --hybrid-lexical    Enable dense+lexical candidate union before shortlisting (default on)
   --no-hybrid-lexical Force pure model-driven candidate selection (overrides [retrieval].hybrid_lexical)
   --wsig-layer <n>    Override signature tap layer depth (default ~33% lower spine without explicit profile)
   --help, --version
@@ -129,6 +131,8 @@ struct Options {
     telemetry_path: Option<PathBuf>,
     no_jepa: bool,
     no_rosetta: bool,
+    force_jepa: bool,
+    force_rosetta: bool,
 }
 pub(crate) fn resolve_model_for_backend(
     config: &config::Config,
@@ -218,8 +222,11 @@ fn run() -> Result<()> {
     let mut log_states_override = None;
     let mut no_jepa = false;
     let mut no_rosetta = false;
+    let mut force_jepa = false;
+    let mut force_rosetta = false;
     let mut setup_rosetta = false;
     let mut setup_models_dir: Option<PathBuf> = None;
+    let mut setup_anchors_max: Option<usize> = None;
     let mut backend_lib_override = None;
     let mut backend_symbol_override = None;
     let mut loops_override = None;
@@ -250,7 +257,7 @@ fn run() -> Result<()> {
         loom: false,
         direct_paging: false,
         direct_paging_cfg: anamnesis_v2::DirectPagingConfig::default(),
-        hybrid_lexical: false,
+        hybrid_lexical: true,
         wsig_layer: None,
         wsig_layer_pinned: false,
         bank_strict: false,
@@ -258,6 +265,8 @@ fn run() -> Result<()> {
         telemetry_path: None,
         no_jepa: false,
         no_rosetta: false,
+        force_jepa: false,
+        force_rosetta: false,
     };
     while let Some(arg) = args.next() {
         let mut value = || {
@@ -273,6 +282,7 @@ fn run() -> Result<()> {
             "--no-color" => o.no_color = true,
             "--rosetta" if cmd == "setup" => setup_rosetta = true,
             "--models-dir" if cmd == "setup" => setup_models_dir = Some(config::expand(&value()?)?),
+            "--anchors-max" if cmd == "setup" => setup_anchors_max = Some(value()?.parse::<usize>()?),
             "--model" | "-m" if cmd == "setup" => model = Some(value()?),
             "--backend-lib" if cmd == "setup" => backend_lib_override = Some(value()?),
             "--backend-symbol" if cmd == "setup" => backend_symbol_override = Some(value()?),
@@ -310,6 +320,8 @@ fn run() -> Result<()> {
             "--log-states" => log_states_override = Some(true),
             "--no-jepa" => no_jepa = true,
             "--no-rosetta" => no_rosetta = true,
+            "--force-jepa" => force_jepa = true,
+            "--force-rosetta" => force_rosetta = true,
             "--bind" if cmd == "serve" => o.bind = value()?,
             "--python" => o.python = true,
             "--nope" => o.nope = true,
@@ -341,7 +353,7 @@ fn run() -> Result<()> {
                 Some(d) => d,
                 None => anamnesis_v2::default_models_dir()?,
             };
-            let (out_path, n_anchors, mean_cos) = setup::calibrate_rosetta(
+            let (out_path, r) = setup::calibrate_rosetta(
                 Path::new(&model_str),
                 blib.as_deref(),
                 bsym.as_deref(),
@@ -350,11 +362,26 @@ fn run() -> Result<()> {
                 wsig_layer_override,
                 cfg.wsig_layer_pinned || wsig_layer_override.is_some(),
                 Some(&cfg.profiles_dir),
+                setup_anchors_max,
             )?;
             println!(
-                "✓ calibrated Rosetta passport {} ({n_anchors} public anchors, mean_cos={mean_cos:.4})",
-                ui::path(&out_path)
+                "✓ calibrated Rosetta passport {} (n_fit={}, n_val={}, lambda={}, eff_rank={}, span={:.3}, top1={:.3}, margin={:.3}, mean_cos={:.4}, verified={})",
+                ui::path(&out_path),
+                r.n_fit,
+                r.n_val,
+                r.lambda,
+                r.effective_rank,
+                r.val_span_energy,
+                r.val_top1,
+                r.val_margin,
+                r.val_mean_cos,
+                r.verified,
             );
+            if !r.verified {
+                eprintln!(
+                    "[rosetta] warning: passport failed held-out verification gate; runtime will auto-disable ANMX and JEPA v5 (use --force-rosetta/--force-jepa only for ablations)"
+                );
+            }
             return Ok(());
         }
         setup::walk(cfg, &mut io::stdin().lock().lines(), o.no_color)?;
@@ -391,6 +418,8 @@ fn run() -> Result<()> {
     o.telemetry_path = config.telemetry_path.clone();
     o.no_jepa = no_jepa;
     o.no_rosetta = no_rosetta;
+    o.force_jepa = force_jepa;
+    o.force_rosetta = force_rosetta;
     if let Some(hops) = max_hops_override {
         o.direct_paging_cfg.max_hops = hops;
     }

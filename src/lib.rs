@@ -56,10 +56,14 @@ pub use jepa_v5::{
     SEALED_JEPA_V5_F16_SHA256, SEALED_JEPA_V5_F32_SHA256,
 };
 pub use rosetta::{
-    cholesky_solve, decode_hub_anchors_f16_bytes, discover_passport, jacobi_symmetric_eigen,
+    cholesky_factor, cholesky_solve, cholesky_solve_from_factor, decode_hub_anchors_f16_bytes,
+    discover_passport, discover_passport_any, fit_rosetta_v2, jacobi_symmetric_eigen,
     load_hub_anchors_f16, load_public_anchors, model_fingerprint_hex, orthogonal_polar_factor,
-    passport_filename, public_anchors_sha256, save_passport_f16, solve_procrustes, solve_ridge,
-    CoralTransform, HUB_ANCHORS_DIM, HUB_ANCHORS_F16_BYTES,
+    passport_filename, pivoted_cholesky_rank_and_span, public_anchors_sha256, receipt_passes_gate,
+    save_passport_f16, save_passport_v2_f16, solve_dual_ridge, solve_procrustes, solve_ridge,
+    CoralTransform, HUB_ANCHORS_DIM, HUB_ANCHORS_F16_BYTES, ROSETTA_GATE_FULL_FIT_MIN,
+    ROSETTA_GATE_MIN_MARGIN, ROSETTA_GATE_MIN_RANK, ROSETTA_GATE_MIN_SPAN_ENERGY,
+    ROSETTA_GATE_MIN_TOP1, ROSETTA_LAMBDA_GRID,
 };
 pub use telemetry::{default_state_telemetry_path, StateReadRecord, StateTelemetryLog};
 pub use bm25::{Bm25Config, Bm25Index, Bm25Sidecar, RrfConfig};
@@ -138,7 +142,8 @@ pub mod wpk;
 pub use packs::{PackSearchOptions, WpkPackCard};
 pub use void::{EpistemicVoidSignal, VoidGatePolicy, DEFAULT_HEURISTIC_VOID_THRESHOLD};
 pub use wpk::{
-    cosine_f16, cosine_i8, ProcrustesMap, WeightFormat, WpkBasis, WpkCentroid, WpkQuantI8,
+    cosine_f16, cosine_i8, ProcrustesMap, RosettaGateReceipt, RosettaMapV2, RosettaPassport,
+    WeightFormat, WpkBasis, WpkCentroid, WpkQuantI8, ANMX_V2_MAGIC,
 };
 
 pub mod mount_policy;

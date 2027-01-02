@@ -208,7 +208,7 @@ pub struct Engine {
     pub compass: Option<super::compass::CompassSession>,
     _backend_lib: Option<backend_lib::LoadedBackendLib>,
     pub jepa_v5: Option<std::sync::Arc<anamnesis_v2::JepaV5Projector>>,
-    pub rosetta_passport: Option<std::sync::Arc<anamnesis_v2::ProcrustesMap>>,
+    pub rosetta_passport: Option<std::sync::Arc<anamnesis_v2::RosettaPassport>>,
     pub telemetry: Option<anamnesis_v2::StateTelemetryLog>,
     pub lib: Library,
     pub opts: Options,
@@ -595,36 +595,121 @@ impl Engine {
                 Tap::new(p, &opts.model, slot.kv().model_info()?, fallback)
             })
             .transpose()?;
-        // Auto-load sealed JEPA v5 (`JPV50001`, fail-closed on SHA-256 tamper) + cached
-        // `ANMX0001` Rosetta passport matched by canonical GGUF fingerprint.
+        // Auto-load Rosetta passport (`ANMX0002` or legacy `ANMX0001`) matched by canonical
+        // GGUF fingerprint, layer, and embedding dimension.
+        // Fail-closed runtime policy: if no verified passport is active (fresh install before
+        // `setup --rosetta`, failed held-out gate, legacy unverified ANMX0001, layer/dim
+        // mismatch, or `--no-rosetta`), auto-disable BOTH `ANMX` and unaligned `JEPA v5`
+        // unless explicitly overridden with `--force-rosetta` / `--force-jepa`.
         // Keep `slot` intact across every fallible step so `kv` always drops before `dlclose`.
         let models_cache = anamnesis_v2::default_models_dir().ok();
-        let jepa_v5 = if opts.no_jepa {
+        let model_info_opt = slot.kv().model_info().ok();
+        let active_wsig_layer = model_info_opt.as_ref().map(|m| m.resolved_wsig_layer);
+        let active_n_embd = model_info_opt.as_ref().map(|m| m.n_embd as usize).filter(|&d| d > 0);
+        let mut rosetta_disable_reason: Option<String> = None;
+        let rosetta_passport = if opts.no_rosetta {
+            rosetta_disable_reason = Some("--no-rosetta".into());
             None
         } else {
+            let loaded = models_cache.as_deref().and_then(|dir| {
+                let hash = anamnesis_v2::model_fingerprint_hex(Path::new(&opts.model)).ok()?;
+                match anamnesis_v2::discover_passport_any(dir, &hash) {
+                    Ok(opt) => opt,
+                    Err(e) => {
+                        rosetta_disable_reason = Some(format!("corrupt passport ({e})"));
+                        None
+                    }
+                }
+            });
+            match loaded {
+                None => {
+                    if rosetta_disable_reason.is_none() {
+                        rosetta_disable_reason =
+                            Some("no cached passport (run `anamnesis setup --rosetta`)".into());
+                    }
+                    None
+                }
+                Some((path, passport)) => {
+                    if let Some(active) = active_wsig_layer {
+                        if !passport_matches_layer(passport.source_spine(), active) {
+                            eprintln!(
+                                "[rosetta] warning: skipping passport {} (spine {} disagrees with active L{active}); re-run `anamnesis setup --rosetta`",
+                                super::ui::path(&path),
+                                super::ui::safe(passport.source_spine())
+                            );
+                            rosetta_disable_reason = Some(format!(
+                                "spine {} disagrees with active L{active}",
+                                passport.source_spine()
+                            ));
+                            None
+                        } else if matches!(passport, anamnesis_v2::RosettaPassport::V2(_))
+                            && active_n_embd.is_some_and(|d| passport.src_dim() != d)
+                        {
+                            let d = active_n_embd.unwrap_or(0);
+                            eprintln!(
+                                "[rosetta] warning: skipping passport {} (src_dim={} disagrees with model n_embd={d}); re-run `anamnesis setup --rosetta`",
+                                super::ui::path(&path),
+                                passport.src_dim()
+                            );
+                            rosetta_disable_reason = Some(format!(
+                                "src_dim={} disagrees with model n_embd={d}",
+                                passport.src_dim()
+                            ));
+                            None
+                        } else if !passport.is_verified() && !opts.force_rosetta {
+                            let detail = match passport.receipt() {
+                                Some(r) => format!(
+                                    "failed held-out gate (top1={:.3}, margin={:.3}, rank={}, span={:.3})",
+                                    r.val_top1, r.val_margin, r.effective_rank, r.val_span_energy
+                                ),
+                                None => format!(
+                                    "legacy {} lacks held-out verification receipt",
+                                    passport.format_label()
+                                ),
+                            };
+                            rosetta_disable_reason = Some(detail);
+                            None
+                        } else {
+                            if !passport.is_verified() && opts.force_rosetta {
+                                eprintln!(
+                                    "[rosetta] notice: --force-rosetta enabled unverified {} passport {}",
+                                    passport.format_label(),
+                                    super::ui::path(&path)
+                                );
+                            }
+                            Some(std::sync::Arc::new(passport))
+                        }
+                    } else if !passport.is_verified() && !opts.force_rosetta {
+                        rosetta_disable_reason = Some(format!(
+                            "{} passport is unverified",
+                            passport.format_label()
+                        ));
+                        None
+                    } else {
+                        Some(std::sync::Arc::new(passport))
+                    }
+                }
+            }
+        };
+        let jepa_v5 = if opts.no_jepa {
+            None
+        } else if rosetta_passport.is_some() || opts.force_jepa {
+            if rosetta_passport.is_none() && opts.force_jepa {
+                eprintln!(
+                    "[rosetta] notice: --force-jepa enabled unaligned JEPA v5 without a verified Rosetta passport"
+                );
+            }
             let (_path, model) =
                 anamnesis_v2::discover_jepa_v5_or_bundled(models_cache.as_deref(), true)?;
             Some(std::sync::Arc::new(model))
-        };
-        let active_wsig_layer = slot.kv().model_info().ok().map(|m| m.resolved_wsig_layer);
-        let rosetta_passport = if opts.no_rosetta {
-            None
         } else {
-            models_cache.as_deref().and_then(|dir| {
-                let hash = anamnesis_v2::model_fingerprint_hex(Path::new(&opts.model)).ok()?;
-                let (path, map) = anamnesis_v2::discover_passport(dir, &hash).ok().flatten()?;
-                if let Some(active) = active_wsig_layer {
-                    if !passport_matches_layer(map.source_spine(), active) {
-                        eprintln!(
-                            "[rosetta] warning: skipping passport {} (spine {} disagrees with active L{active}); re-run `anamnesis setup --rosetta`",
-                            super::ui::path(&path),
-                            super::ui::safe(map.source_spine())
-                        );
-                        return None;
-                    }
-                }
-                Some(std::sync::Arc::new(map))
-            })
+            let reason = rosetta_disable_reason
+                .as_deref()
+                .unwrap_or("unverified passport");
+            eprintln!(
+                "[rosetta] auto-disabled ({reason}); disabling unaligned JEPA v5 -> native multi-window SubAnchor + CSLS"
+            );
+            None
         };
         lib.jepa_v5 = jepa_v5.clone();
         lib.rosetta_passport = rosetta_passport.clone();
@@ -1411,6 +1496,7 @@ impl Engine {
         let mut elapsed = Duration::ZERO;
         let mut rounds = 0;
         let mut finish = "length";
+        let mut close_filter = LeadingCloseThinkFilter::new();
         let final_text = loop {
             let mut text = String::new();
             let mut pending = Vec::new();
@@ -1441,8 +1527,15 @@ impl Engine {
                     pending.push(id);
                     let s = self.kv.detokenize(&pending)?;
                     if !s.ends_with('\u{fffd}') {
-                        emit(&s)?;
-                        text.push_str(&s);
+                        let out_s = if rounds == 0 {
+                            close_filter.push(&s)
+                        } else {
+                            s.clone()
+                        };
+                        if !out_s.is_empty() {
+                            emit(&out_s)?;
+                            text.push_str(&out_s);
+                        }
                         pending.clear();
                     }
                 }
@@ -1455,8 +1548,22 @@ impl Engine {
             }
             if !pending.is_empty() {
                 let s = self.kv.detokenize(&pending)?;
-                emit(&s)?;
-                text.push_str(&s);
+                let out_s = if rounds == 0 {
+                    close_filter.push(&s)
+                } else {
+                    s
+                };
+                if !out_s.is_empty() {
+                    emit(&out_s)?;
+                    text.push_str(&out_s);
+                }
+            }
+            if rounds == 0 {
+                let tail = close_filter.finish();
+                if !tail.is_empty() {
+                    emit(&tail)?;
+                    text.push_str(&tail);
+                }
             }
             if !local_python {
                 break text;
@@ -2195,6 +2302,59 @@ where
 }
 const PLAIN: &str = "<|im_start|>assistant\n";
 
+/// Strips a stray leading `</think>` closing tag (plus any immediate blank newlines)
+/// emitted at the start of a response without touching subsequent text or code blocks.
+struct LeadingCloseThinkFilter {
+    state: u8, // 0 = matching "</think>", 1 = skipping leading whitespace after "</think>", 2 = passthrough
+    buf: String,
+}
+
+impl LeadingCloseThinkFilter {
+    const TAG: &'static str = "</think>";
+
+    fn new() -> Self {
+        Self {
+            state: 0,
+            buf: String::new(),
+        }
+    }
+
+    fn push(&mut self, chunk: &str) -> String {
+        if self.state == 2 || chunk.is_empty() {
+            return chunk.to_owned();
+        }
+        let mut out = String::new();
+        for ch in chunk.chars() {
+            match self.state {
+                0 => {
+                    self.buf.push(ch);
+                    if self.buf == Self::TAG {
+                        self.buf.clear();
+                        self.state = 1;
+                    } else if !Self::TAG.starts_with(self.buf.as_str()) {
+                        out.push_str(&self.buf);
+                        self.buf.clear();
+                        self.state = 2;
+                    }
+                }
+                1 => {
+                    if !matches!(ch, '\n' | '\r' | ' ' | '\t') {
+                        self.state = 2;
+                        out.push(ch);
+                    }
+                }
+                _ => out.push(ch),
+            }
+        }
+        out
+    }
+
+    fn finish(&mut self) -> String {
+        self.state = 2;
+        std::mem::take(&mut self.buf)
+    }
+}
+
 // Recognize literal generation suffixes in the supported ChatML templates.
 // History serialization can contain the same think markers and is irrelevant here.
 fn assistant_prefix_from_template(template: &str) -> &'static str {
@@ -2674,5 +2834,38 @@ mod tests {
         assert!(!super::passport_matches_layer("model:abc123:L23", 12));
         assert!(!super::passport_matches_layer("model:abc123:L18", 9));
         assert!(!super::passport_matches_layer("model:abc123", 12));
+    }
+
+    #[test]
+    fn leading_close_think_filter_strips_prefix_only() {
+        use super::LeadingCloseThinkFilter;
+        // Single-token leading </think>\n\n
+        let mut f1 = LeadingCloseThinkFilter::new();
+        assert_eq!(f1.push("</think>\n\nThe tracking code is T15005."), "The tracking code is T15005.");
+        assert_eq!(f1.finish(), "");
+
+        // Split across multiple streamed tokens
+        let mut f2 = LeadingCloseThinkFilter::new();
+        let mut acc = String::new();
+        for tok in ["</", "think", ">", "\n", "\n", "Answer", ": ", "ok"] {
+            acc.push_str(&f2.push(tok));
+        }
+        acc.push_str(&f2.finish());
+        assert_eq!(acc, "Answer: ok");
+
+        // Normal answer untouched
+        let mut f3 = LeadingCloseThinkFilter::new();
+        assert_eq!(f3.push("The code is T61761."), "The code is T61761.");
+        assert_eq!(f3.finish(), "");
+
+        // Mid-text </think> (e.g. code snippet) untouched
+        let mut f4 = LeadingCloseThinkFilter::new();
+        assert_eq!(f4.push("Tag literal: </think>"), "Tag literal: </think>");
+        assert_eq!(f4.finish(), "");
+
+        // Partial prefix ending at EOF is flushed cleanly
+        let mut f5 = LeadingCloseThinkFilter::new();
+        assert_eq!(f5.push("</th"), "");
+        assert_eq!(f5.finish(), "</th");
     }
 }

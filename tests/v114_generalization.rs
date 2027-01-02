@@ -13,12 +13,15 @@
 
 use anamnesis_v2::{
     build_basins_online, build_verified_bridges, cholesky_solve, compass_hub_bias_4kib,
-    compute_csls_hub_bias, compute_delta_w, f32_to_f16, in_degree_gini, jacobi_symmetric_eigen,
-    load_public_anchors, public_anchors_sha256, save_passport_f16, score_wide_net_additive,
-    solve_procrustes, solve_ridge, to_wpk256_unit, Bank, BasinStatus, Bm25Index, BridgeGate,
-    CoralTransform, EpistemicVoidSignal, JepaV5Precision, JepaV5Projector, ProcrustesMap,
-    StateReadRecord, StateTelemetryLog, TabCursor, ViewportTabSet, WideNetCandidate, BANK_APP_ID,
-    BANK_USER_VERSION, BANK_USER_VERSION_V1, BANK_V2_WPK_DIM, BANK_V2_WPK_F16_BYTES,
+    compute_csls_hub_bias, compute_delta_w, f32_to_f16, fit_rosetta_v2, in_degree_gini,
+    jacobi_symmetric_eigen, load_hub_anchors_f16, load_public_anchors,
+    pivoted_cholesky_rank_and_span, public_anchors_sha256, save_passport_f16, save_passport_v2_f16,
+    score_wide_net_additive, solve_dual_ridge, solve_procrustes, solve_ridge, sub_anchor_maxsim,
+    to_wpk256_unit, Bank, BasinStatus, Bm25Index, BridgeGate, CoralTransform, EpistemicVoidSignal,
+    JepaV5Precision, JepaV5Projector, ProcrustesMap, RosettaGateReceipt, RosettaMapV2,
+    RosettaPassport, StateReadRecord, StateTelemetryLog, TabCursor, ViewportTabSet, WeightFormat,
+    WideNetCandidate, BANK_APP_ID, BANK_USER_VERSION, BANK_USER_VERSION_V1, BANK_V2_WPK_DIM,
+    BANK_V2_WPK_F16_BYTES, HUB_ANCHORS_DIM, HUB_ANCHORS_F16_BYTES,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{c_char, c_void, CString};
@@ -1127,4 +1130,298 @@ fn b4_b5_b7_m1_m2_m3_audit1_regressions() {
     assert!(surviving_axb > 0, "N2 remove_node(a_b) wiped bridges for axb!");
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v1141_hub_pack_1024_full_rank_unit_norm_and_clean() {
+    let anchors = load_public_anchors();
+    let hub = load_hub_anchors_f16().unwrap();
+    assert_eq!(anchors.len(), 1024, "expected 1,024 public anchors");
+    assert_eq!(hub.len(), 1024, "expected 1,024 hub vectors");
+    assert_eq!(HUB_ANCHORS_F16_BYTES.len(), 1024 * HUB_ANCHORS_DIM * 2);
+
+    // Zero duplicate prompts, zero private strings, zero FP16 exp==31.
+    let uniq: BTreeSet<&str> = anchors.iter().map(|s| s.as_str()).collect();
+    assert_eq!(uniq.len(), 1024, "duplicate anchors detected");
+    for s in &anchors {
+        let low = s.to_ascii_lowercase();
+        for forbidden in ["curio", "pack-15", "pack15", "agy", ".gemini", "/home/"] {
+            assert!(!low.contains(forbidden), "forbidden token {forbidden} in anchor: {s}");
+        }
+    }
+    for pair in HUB_ANCHORS_F16_BYTES.as_chunks::<2>().0 {
+        let bits = u16::from_le_bytes(*pair);
+        assert_ne!(bits & 0x7c00, 0x7c00, "non-finite FP16 bits 0x{bits:04x}");
+    }
+    for (i, row) in hub.iter().enumerate() {
+        assert_eq!(row.len(), HUB_ANCHORS_DIM);
+        let nsq: f64 = row.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+        let norm = nsq.sqrt();
+        assert!((norm - 1.0).abs() < 2e-3, "row {i} norm={norm}");
+    }
+    // Verify full rank 256/256 via pivoted Cholesky on the 1,024 x 1,024 Gram matrix.
+    let n = hub.len();
+    let mut g = vec![0.0f64; n * n];
+    for i in 0..n {
+        for j in 0..=i {
+            let dot: f64 = hub[i]
+                .iter()
+                .zip(&hub[j])
+                .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                .sum();
+            g[i * n + j] = dot;
+            g[j * n + i] = dot;
+        }
+    }
+    let (rank, _span) = pivoted_cholesky_rank_and_span(&g, &[], n, 0, 1e-6);
+    assert_eq!(rank, 256, "hub pack must be full rank 256/256, got {rank}");
+}
+
+#[test]
+fn v1141_dual_ridge_solver_parity_rectangular_dimensions() {
+    let mut seed = 0x517cc1b727220a95u64;
+    let mut next_f64 = || -> f64 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((seed >> 40) as f64) / ((1u64 << 24) as f64) * 2.0 - 1.0
+    };
+    let n = 48usize;
+    let dst = 16usize;
+    for src in [1024usize, 2048usize, 2560usize] {
+        // Deliberately ill-conditioned anisotropic scaling across input coordinates.
+        let x: Vec<Vec<f64>> = (0..n)
+            .map(|_| (0..src).map(|i| next_f64() * if i % 7 == 0 { 10.0 } else { 0.2 }).collect())
+            .collect();
+        let y: Vec<Vec<f64>> = (0..n)
+            .map(|_| (0..dst).map(|_| next_f64()).collect())
+            .collect();
+        let lambda = 0.5f64;
+        let w = solve_dual_ridge(&x, &y, src, dst, lambda).unwrap();
+        assert_eq!(w.len(), dst * src);
+
+        let mut g = vec![0.0f64; n * n];
+        for i in 0..n {
+            for j in 0..n {
+                let s: f64 = x[i].iter().zip(&x[j]).map(|(a, b)| a * b).sum();
+                g[i * n + j] = s + if i == j { lambda } else { 0.0 };
+            }
+        }
+        let mut y_flat = Vec::with_capacity(n * dst);
+        for yi in &y {
+            y_flat.extend_from_slice(yi);
+        }
+        let a_ref = cholesky_solve(&g, &y_flat, n, dst).unwrap();
+        let mut max_err = 0.0f64;
+        for j in 0..dst {
+            for k in 0..src {
+                let mut ref_wjk = 0.0f64;
+                for i in 0..n {
+                    ref_wjk += a_ref[i * dst + j] * x[i][k];
+                }
+                let err = (w[j * src + k] - ref_wjk).abs();
+                if err > max_err {
+                    max_err = err;
+                }
+            }
+        }
+        assert!(
+            max_err <= 1e-6,
+            "dual-Ridge parity failed for d={src}: max_err={max_err}"
+        );
+    }
+}
+
+#[test]
+fn v1141_anmx0002_roundtrip_strict_f16_and_anmx0001_compat() {
+    let dir = temp_dir("anmx2");
+    let receipt = RosettaGateReceipt {
+        verified: true,
+        n_fit: 824,
+        n_val: 200,
+        effective_rank: 256,
+        lambda: 5.0,
+        val_top1: 0.91,
+        val_margin: 0.42,
+        val_mean_cos: 0.87,
+        val_span_energy: 0.88,
+    };
+    let src_dim = 64usize;
+    let dst_dim = 256usize;
+    let x_mean: Vec<f32> = (0..src_dim).map(|i| (i as f32) * 0.001).collect();
+    let weights: Vec<f32> = (0..dst_dim * src_dim)
+        .map(|i| ((i % 19) as f32 - 9.0) * 0.01)
+        .collect();
+    let map = RosettaMapV2::new(
+        src_dim,
+        dst_dim,
+        "model:cafebabe01234567:L12".into(),
+        "hub:qwen3_4b_l12".into(),
+        Some(x_mean),
+        None,
+        weights,
+        WeightFormat::F16,
+        receipt,
+    )
+    .unwrap();
+    let p2 = save_passport_v2_f16(&map, &dir, "cafebabe01234567").unwrap();
+    let loaded = RosettaPassport::load(&p2).unwrap();
+    assert_eq!(loaded.format_label(), "ANMX0002");
+    assert_eq!(loaded.src_dim(), src_dim);
+    assert_eq!(loaded.dst_dim(), dst_dim);
+    assert!(loaded.is_verified());
+    assert_eq!(loaded.receipt().unwrap().n_fit, 824);
+    assert_eq!(loaded.receipt().unwrap().n_val, 200);
+
+    let probe: Vec<f32> = (0..src_dim).map(|i| ((i * 7 + 3) as f32).sin()).collect();
+    let y1 = map.project(&probe).unwrap();
+    let y2 = loaded.map_to_wpk256(&probe).unwrap();
+    let cos: f64 = y1.iter().zip(&y2).map(|(&a, &b)| f64::from(a) * f64::from(b)).sum();
+    assert!(cos > 0.999, "ANMX0002 F16 roundtrip cos={cos}");
+
+    // Strict FP16 exp==31 rejection: patch one weight to 0x7e00 (NaN) and re-sign CRC-32.
+    let mut bytes = fs::read(&p2).unwrap();
+    let w_off = bytes.len() - 6;
+    bytes[w_off] = 0x00;
+    bytes[w_off + 1] = 0x7e;
+    let payload_end = bytes.len() - 4;
+    let crc = anamnesis_v2::crc32_ieee(&bytes[..payload_end]);
+    bytes[payload_end..].copy_from_slice(&crc.to_le_bytes());
+    let bad_f16 = dir.join("bad_f16.anmx");
+    fs::write(&bad_f16, &bytes).unwrap();
+    assert!(RosettaPassport::load(&bad_f16).is_err(), "FP16 NaN must be rejected");
+
+    // Corrupt CRC-32 rejection.
+    let mut bad_crc_bytes = fs::read(&p2).unwrap();
+    let last = bad_crc_bytes.len() - 1;
+    bad_crc_bytes[last] ^= 0xff;
+    let bad_crc = dir.join("bad_crc.anmx");
+    fs::write(&bad_crc, &bad_crc_bytes).unwrap();
+    assert!(RosettaPassport::load(&bad_crc).is_err(), "bad CRC must be rejected");
+
+    // Legacy ANMX0001 loads cleanly for backwards compatibility, marked unverified!
+    let mut eye = vec![0.0f32; 256 * 256];
+    for i in 0..256 {
+        eye[i * 256 + i] = 1.0;
+    }
+    let v1 = ProcrustesMap::new(
+        256,
+        "model:0011223344556677:L12".into(),
+        "hub:qwen3_4b_l12".into(),
+        eye,
+    )
+    .unwrap();
+    let p1 = save_passport_f16(&v1, &dir, "0011223344556677").unwrap();
+    let loaded_v1 = RosettaPassport::load(&p1).unwrap();
+    assert_eq!(loaded_v1.format_label(), "ANMX0001");
+    assert!(!loaded_v1.is_verified(), "legacy ANMX0001 must be unverified");
+    assert!(loaded_v1.receipt().is_none());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v1141_held_out_gate_passes_full_rank_and_fails_rank64_random() {
+    let n = 1024usize;
+    let src_dim = 320usize;
+    let dst_dim = 256usize;
+    let mut seed = 0x123456789abcdef0u64;
+    let mut next = || -> f32 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((seed >> 40) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0
+    };
+    let hub = load_hub_anchors_f16().unwrap();
+    let mut src_good = Vec::with_capacity(n);
+    for row in &hub {
+        let mut x = vec![0.0f32; src_dim];
+        x[..dst_dim].copy_from_slice(&row[..dst_dim]);
+        for v in &mut x[..dst_dim] {
+            *v += 0.015 * next();
+        }
+        src_good.push(x);
+    }
+    let good_map = fit_rosetta_v2(
+        &src_good,
+        &hub,
+        "model:good:L12".into(),
+        "hub:qwen3_4b_l12".into(),
+    )
+    .unwrap();
+    let gr = good_map.receipt();
+    assert!(gr.verified, "expected PASS on full-rank aligned data: {gr:?}");
+    assert!(
+        gr.val_top1 >= 0.70
+            && gr.val_margin >= 0.15
+            && gr.effective_rank >= 200
+            && gr.val_span_energy >= 0.75
+    );
+
+    // Random unrelated vectors MUST FAIL the held-out gate!
+    let src_rand: Vec<Vec<f32>> = (0..n)
+        .map(|_| (0..src_dim).map(|_| next()).collect())
+        .collect();
+    let bad_map = fit_rosetta_v2(
+        &src_rand,
+        &hub,
+        "model:rand:L12".into(),
+        "hub:qwen3_4b_l12".into(),
+    )
+    .unwrap();
+    assert!(
+        !bad_map.receipt().verified,
+        "random map MUST fail held-out gate: {:?}",
+        bad_map.receipt()
+    );
+
+    // Rank-64 underdetermined source MUST fail effective_rank >= 200 & verified == false!
+    let basis_64: Vec<Vec<f32>> = (0..64)
+        .map(|_| (0..src_dim).map(|_| next()).collect())
+        .collect();
+    let src_r64: Vec<Vec<f32>> = (0..n)
+        .map(|_| {
+            let mut x = vec![0.0f32; src_dim];
+            for b in &basis_64 {
+                let c = next();
+                for (xi, &bi) in x.iter_mut().zip(b.iter()) {
+                    *xi += c * bi;
+                }
+            }
+            x
+        })
+        .collect();
+    let r64_map = fit_rosetta_v2(
+        &src_r64,
+        &hub,
+        "model:r64:L12".into(),
+        "hub:qwen3_4b_l12".into(),
+    )
+    .unwrap();
+    let rr = r64_map.receipt();
+    assert!(!rr.verified, "rank-64 map MUST fail held-out gate: {rr:?}");
+    assert!(rr.effective_rank <= 64, "expected rank <= 64, got {}", rr.effective_rank);
+}
+
+#[test]
+fn v1141_shared_header_12_docs_sub_anchor_maxsim_with_anmx2() {
+    let header_raw = {
+        let mut v = vec![0.0f32; 256];
+        v[0] = 1.0;
+        v
+    };
+    let docs: Vec<Vec<[f32; 256]>> = (0..12)
+        .map(|i| {
+            let mut body = [0.0f32; 256];
+            body[1 + i] = 1.0;
+            vec![to_wpk256_unit(&header_raw), body]
+        })
+        .collect();
+    for gold in 0..12 {
+        let mut q = [0.0f32; 256];
+        q[1 + gold] = 1.0;
+        let (winner, _score) = docs
+            .iter()
+            .enumerate()
+            .map(|(idx, anchors)| (idx, sub_anchor_maxsim(&[q], anchors)))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap();
+        assert_eq!(winner, gold, "SubAnchor MaxSim missed doc {gold} behind shared header");
+    }
 }

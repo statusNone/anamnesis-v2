@@ -458,13 +458,16 @@ fn setup_rosetta_calibrates_reloads_and_tampered_jepa_fails_closed() -> Result<(
     );
     s.config(&cfg)?;
 
-    // 1. Non-interactive setup --rosetta calibrates <model_fingerprint>.anmx + provisions JEPA v5!
+    // 1. Non-interactive setup --rosetta calibrates ANMX0002 <model_fingerprint>.anmx + provisions JEPA v5!
+    // Use --anchors-max 32 for fast mock test; verifies ANMX0002 receipt is stamped with verified=false.
     let mut cal_cmd = s.command();
     cal_cmd.env("XDG_DATA_HOME", &data_home).args([
         "setup",
         "--config",
         "test.toml",
         "--rosetta",
+        "--anchors-max",
+        "32",
         "--model",
         model_file.to_str().ok_or("utf8")?,
         "--backend-lib",
@@ -479,15 +482,78 @@ fn setup_rosetta_calibrates_reloads_and_tampered_jepa_fails_closed() -> Result<(
     let jepa = models_dir.join("jepa-v5-wpk256.f4.bin");
     assert!(anmx.is_file(), "missing Rosetta passport {}", anmx.display());
     assert!(jepa.is_file(), "missing provisioned JEPA v5 {}", jepa.display());
+    let cal_passport = anamnesis_v2::RosettaPassport::load(&anmx)?;
+    assert_eq!(cal_passport.format_label(), "ANMX0002");
+    assert!(!cal_passport.is_verified(), "32-anchor mock passport must fail held-out gate");
     assert_eq!(fs::metadata(&models_dir)?.permissions().mode() & 0o777, 0o700);
     assert_eq!(fs::metadata(&anmx)?.permissions().mode() & 0o777, 0o600);
     assert_eq!(fs::metadata(&jepa)?.permissions().mode() & 0o777, 0o600);
 
-    // 2. Engine reloads both + writes real non-placeholder numeric telemetry on /find!
     let docs = s.0.join("docs");
     fs::create_dir_all(&docs)?;
     fs::write(docs.join("a.md"), "Distributed consensus raft quorum leader election snapshot.\n")?;
     fs::write(docs.join("b.md"), "Ceramic kiln temperature ramp schedule pottery glaze.\n")?;
+
+    // 2a. Fail-closed: unverified 32-anchor ANMX0002 MUST auto-disable BOTH rosetta and jepa!
+    let mut cmd_fc = s.command();
+    cmd_fc.env("XDG_DATA_HOME", &data_home).args([
+        "repl",
+        "--config",
+        "test.toml",
+        "--model",
+        model_file.to_str().ok_or("utf8")?,
+        "--backend-lib",
+        so_path.to_str().ok_or("utf8")?,
+        "--index",
+        docs.to_str().ok_or("utf8")?,
+        "--temp",
+        "0",
+    ]);
+    let mut child_fc = cmd_fc
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child_fc.stdin.take() {
+        stdin.write_all(b"/status\n/find distributed raft quorum\n/quit\n")?;
+    }
+    let out_fc = child_fc.wait_with_output()?;
+    let text_fc = output(&out_fc);
+    assert!(out_fc.status.success(), "{text_fc}");
+    assert!(text_fc.contains("jepa=off") && text_fc.contains("rosetta=off"), "unverified passport must fail closed:\n{text_fc}");
+    assert!(text_fc.contains("[rosetta] auto-disabled"), "missing 1-line notice:\n{text_fc}");
+
+    // 2b. Replace with a verified ANMX0002 passport (matching layer L1 and n_embd=256) -> auto-enables BOTH!
+    let mock_info_dim = cal_passport.src_dim();
+    let v2_verified = anamnesis_v2::RosettaMapV2::new(
+        mock_info_dim,
+        anamnesis_v2::HUB_ANCHORS_DIM,
+        format!("model:{fp}:L1"),
+        "hub:qwen3_4b_l12".into(),
+        None,
+        None,
+        {
+            let mut w = vec![0.0f32; anamnesis_v2::HUB_ANCHORS_DIM * mock_info_dim];
+            for i in 0..anamnesis_v2::HUB_ANCHORS_DIM.min(mock_info_dim) {
+                w[i * mock_info_dim + i] = 1.0;
+            }
+            w
+        },
+        anamnesis_v2::WeightFormat::F16,
+        anamnesis_v2::RosettaGateReceipt {
+            verified: true,
+            n_fit: 824,
+            n_val: 200,
+            effective_rank: 256,
+            lambda: 1.0,
+            val_top1: 0.90,
+            val_margin: 0.40,
+            val_mean_cos: 0.85,
+            val_span_energy: 0.90,
+        },
+    )?;
+    anamnesis_v2::save_passport_v2_f16(&v2_verified, &models_dir, &fp)?;
+
     let mut cmd_on = s.command();
     cmd_on.env("XDG_DATA_HOME", &data_home).args([
         "repl",
@@ -699,25 +765,38 @@ fn r1_r2_r3_exact_match_ranking_bank_z_and_mismatched_passport() -> Result<()> {
         Ok((text, tel_text))
     };
 
-    // R1 (a): default out-of-the-box `jepa=on` (no passport yet!)
+    // R1 (a): fresh uncalibrated HOME defaults to fail-closed `jepa=off, rosetta=off`!
     let (out_a, tel_a) = run_find(&[], doc_a, &tel_path)?;
-    assert!(out_a.contains("jepa=on") && out_a.contains("rosetta=off"), "{out_a}");
+    assert!(
+        out_a.contains("jepa=off") && out_a.contains("rosetta=off"),
+        "fresh uncalibrated startup must fail closed:\n{out_a}"
+    );
+    assert!(out_a.contains("[rosetta] auto-disabled"), "{out_a}");
     let rows_a: Vec<&str> = out_a.lines().filter(|l| l.contains("pack1:")).collect();
     assert!(!rows_a.is_empty(), "missing /find rows:\n{out_a}");
     assert!(
         rows_a[0].contains("doc_a.md"),
-        "R1 (a) jepa=on failed exact match! rows={rows_a:?}\nfull:\n{out_a}"
+        "R1 (a) native SubAnchor+CSLS failed exact match! rows={rows_a:?}\nfull:\n{out_a}"
     );
     let score_a = parse_jsonl_field_f64(tel_a.trim(), "csls_score").unwrap_or(-99.0);
     assert!(score_a > 0.5, "R1 (a) expected dense_score > 0.5, got {score_a} in {tel_a}");
 
-    // Calibrate Rosetta passport (`jepa=on + rosetta=on`).
+    // R1 (a2): `--force-jepa` opt-in override enables JEPA v5 without a passport.
+    let (out_fj, _) = run_find(&["--force-jepa"], doc_a, &tel_path)?;
+    assert!(
+        out_fj.contains("jepa=on") && out_fj.contains("rosetta=off"),
+        "--force-jepa override failed:\n{out_fj}"
+    );
+
+    // Calibrate Rosetta passport with 32-anchor mock (`verified=false` -> auto-disabled unless --force-rosetta).
     let mut cal_cmd = s.command();
     cal_cmd.env("XDG_DATA_HOME", &data_home).args([
         "setup",
         "--config",
         "test.toml",
         "--rosetta",
+        "--anchors-max",
+        "32",
         "--model",
         model_file.to_str().ok_or("utf8")?,
         "--backend-lib",
@@ -728,8 +807,8 @@ fn r1_r2_r3_exact_match_ranking_bank_z_and_mismatched_passport() -> Result<()> {
     let cal_out = cal_cmd.output()?;
     assert!(cal_out.status.success(), "{}", output(&cal_out));
 
-    // R1 (b): `jepa=on + rosetta=on`
-    let (out_b, tel_b) = run_find(&[], doc_a, &tel_path)?;
+    // R1 (b): `--force-rosetta` enables unverified passport + JEPA v5 for ablation.
+    let (out_b, tel_b) = run_find(&["--force-rosetta"], doc_a, &tel_path)?;
     assert!(out_b.contains("jepa=on") && out_b.contains("rosetta=on"), "{out_b}");
     let rows_b: Vec<&str> = out_b.lines().filter(|l| l.contains("pack1:")).collect();
     assert!(
@@ -761,13 +840,27 @@ fn r1_r2_r3_exact_match_ranking_bank_z_and_mismatched_passport() -> Result<()> {
         d,
         format!("model:{fp}:L99"),
         "hub:qwen3_4b_l12".into(),
-        eye_flat,
+        eye_flat.clone(),
     )?;
     anamnesis_v2::save_passport_f16(&bad_map, &models_dir, &fp)?;
     let (out_mm, _) = run_find(&[], doc_a, &tel_path)?;
     assert!(
-        out_mm.contains("rosetta=off") && out_mm.contains("disagrees with active L1"),
+        out_mm.contains("rosetta=off") && out_mm.contains("jepa=off") && out_mm.contains("disagrees with active L1"),
         "R3 mismatched-layer passport was silently applied!\n{out_mm}"
+    );
+
+    // R3b: legacy ANMX0001 passport matching active layer MUST STILL fail closed without --force-rosetta!
+    let legacy_map = anamnesis_v2::ProcrustesMap::new(
+        d,
+        format!("model:{fp}:L1"),
+        "hub:qwen3_4b_l12".into(),
+        eye_flat,
+    )?;
+    anamnesis_v2::save_passport_f16(&legacy_map, &models_dir, &fp)?;
+    let (out_leg, _) = run_find(&[], doc_a, &tel_path)?;
+    assert!(
+        out_leg.contains("rosetta=off") && out_leg.contains("jepa=off"),
+        "legacy ANMX0001 without held-out gate must fail closed!\n{out_leg}"
     );
 
     // R1 + R2: `.bank` FS (`TextSketch512`) exact match scores positive `z_score > 0`

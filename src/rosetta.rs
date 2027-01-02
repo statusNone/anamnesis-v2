@@ -1,21 +1,31 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
-//! Pure-Rust closed-form `ANMX0001` Rosetta passport solvers (zero `crates.io` deps):
-//! - Orthogonal Procrustes (`R = V U^T` minimizing `||X R^T - Y||_F`) saved as `128 KB` FP16 `ANMX0001`.
+//! Pure-Rust closed-form Rosetta passport solvers (zero `crates.io` deps):
+//! - Full-dim rectangular dual-Ridge `n_embd -> 256` (`W = X^T (X X^T + lambda I_N)^{-1} Y`)
+//!   saved as `ANMX0002` with nested λ-selection and strictly untouched held-out gate receipt.
+//! - Orthogonal Procrustes (`R = V U^T` minimizing `||X R^T - Y||_F`) saved as `ANMX0001`.
 //! - Ridge linear alignment (`(X^T X + lambda I)^{-1} X^T Y`) via Cholesky factorization.
 //! - CORAL covariance alignment (`C_s^{-1/2} C_t^{1/2}`) via symmetric Jacobi eigendecomposition.
 
 use crate::error::{Error, Result};
-use crate::hash::{hex_encode, sha256_bytes};
-use crate::wpk::{ProcrustesMap, WeightFormat};
+use crate::hash::{f16_to_f32, hex_encode, sha256_bytes};
+use crate::wpk::{ProcrustesMap, RosettaGateReceipt, RosettaMapV2, RosettaPassport, WeightFormat};
 use std::path::{Path, PathBuf};
 
-/// Embedded clean public-corpus anchor pack (zero private session/vault text).
+/// Embedded clean public-corpus `1,024`-anchor pack (zero private session/vault text).
 pub const PUBLIC_ANCHORS_TOML: &str = include_str!("../assets/public_anchors.toml");
-/// Embedded exact `256-D` `Qwen3-4B L12` Hub `W_PK` FP16 vectors paired 1:1 with `PUBLIC_ANCHORS_TOML`.
+/// Embedded exact `1,024 x 256` `Qwen3-4B L12` Hub `W_PK` FP16 vectors paired 1:1 with `PUBLIC_ANCHORS_TOML`.
 pub const HUB_ANCHORS_F16_BYTES: &[u8] = include_bytes!("../assets/hub_anchors_f16.bin");
 /// Expected dimension of each Hub anchor vector.
 pub const HUB_ANCHORS_DIM: usize = 256;
+/// Fixed regularization grid selected on the nested inner validation split.
+pub const ROSETTA_LAMBDA_GRID: [f64; 5] = [0.1, 1.0, 5.0, 20.0, 100.0];
+/// Default self-verifying held-out gate thresholds.
+pub const ROSETTA_GATE_MIN_TOP1: f32 = 0.70;
+pub const ROSETTA_GATE_MIN_MARGIN: f32 = 0.15;
+pub const ROSETTA_GATE_MIN_RANK: u32 = 200;
+pub const ROSETTA_GATE_MIN_SPAN_ENERGY: f32 = 0.75;
+pub const ROSETTA_GATE_FULL_FIT_MIN: usize = 256;
 
 /// Strictly decodes raw little-endian `N x 256` FP16 Hub anchor bytes, rejecting
 /// truncated/misaligned buffers and raw FP16 `NaN`/`±Inf` (`exp == 31`) bit patterns.
@@ -92,7 +102,8 @@ pub fn model_fingerprint_hex(model_path: &Path) -> Result<String> {
     Ok(hex_encode(&digest[..8]))
 }
 
-/// Loads the clean public anchor sentences embedded in the binary.
+/// Loads the clean public anchor sentences embedded in the binary, properly unescaping
+/// TOML basic strings so 1:1 pairing with `hub_anchors_f16.bin` is preserved byte-for-byte.
 pub fn load_public_anchors() -> Vec<String> {
     let mut out = Vec::new();
     let mut in_array = false;
@@ -111,8 +122,28 @@ pub fn load_public_anchors() -> Vec<String> {
         if let Some(rest) = line.strip_prefix('"') {
             let trimmed = rest.trim_end_matches(',');
             if let Some(inner) = trimmed.strip_suffix('"') {
-                if !inner.is_empty() {
-                    out.push(inner.to_owned());
+                let mut unescaped = String::with_capacity(inner.len());
+                let mut chars = inner.chars();
+                while let Some(ch) = chars.next() {
+                    if ch == '\\' {
+                        match chars.next() {
+                            Some('"') => unescaped.push('"'),
+                            Some('\\') => unescaped.push('\\'),
+                            Some('n') => unescaped.push('\n'),
+                            Some('t') => unescaped.push('\t'),
+                            Some('r') => unescaped.push('\r'),
+                            Some(other) => {
+                                unescaped.push('\\');
+                                unescaped.push(other);
+                            }
+                            None => unescaped.push('\\'),
+                        }
+                    } else {
+                        unescaped.push(ch);
+                    }
+                }
+                if !unescaped.is_empty() {
+                    out.push(unescaped);
                 }
             }
         }
@@ -135,13 +166,25 @@ pub fn passport_filename(model_hash_hex: &str) -> String {
     format!("{clean}.anmx")
 }
 
-/// Discovers a cached Rosetta passport `<model_hash>.anmx` inside `models_dir`.
+/// Discovers a cached legacy `ANMX0001` Rosetta passport `<model_hash>.anmx` inside `models_dir`.
 pub fn discover_passport(models_dir: &Path, model_hash_hex: &str) -> Result<Option<(PathBuf, ProcrustesMap)>> {
     let p = models_dir.join(passport_filename(model_hash_hex));
     if !p.is_file() {
         return Ok(None);
     }
     Ok(Some((p.clone(), ProcrustesMap::load(&p)?)))
+}
+
+/// Discovers a cached Rosetta passport (`ANMX0002` or legacy `ANMX0001`) inside `models_dir`.
+pub fn discover_passport_any(
+    models_dir: &Path,
+    model_hash_hex: &str,
+) -> Result<Option<(PathBuf, RosettaPassport)>> {
+    let p = models_dir.join(passport_filename(model_hash_hex));
+    if !p.is_file() {
+        return Ok(None);
+    }
+    Ok(Some((p.clone(), RosettaPassport::load(&p)?)))
 }
 
 /// Symmetric Jacobi eigendecomposition for an `n x n` row-major symmetric matrix `A`.
@@ -241,54 +284,71 @@ fn matmul(a: &[f64], m: usize, k: usize, b: &[f64], n: usize) -> Vec<f64> {
     c
 }
 
+/// Computes the lower-triangular Cholesky factor `L` such that `A = L L^T`.
+pub fn cholesky_factor(a: &[f64], d: usize) -> Result<Vec<f64>> {
+    if d == 0 || a.len() != d * d {
+        return Err(Error::InvalidArg("cholesky_factor dimension mismatch".into()));
+    }
+    let mut l = vec![0.0f64; d * d];
+    for i in 0..d {
+        let li_off = i * d;
+        for j in 0..=i {
+            let lj_off = j * d;
+            let mut sum = a[li_off + j];
+            for k in 0..j {
+                sum -= l[li_off + k] * l[lj_off + k];
+            }
+            if i == j {
+                if !sum.is_finite() || sum <= 1e-15 {
+                    return Err(Error::InvalidArg("matrix not positive definite for Cholesky".into()));
+                }
+                l[li_off + j] = sum.sqrt();
+            } else {
+                l[li_off + j] = sum / l[lj_off + j];
+            }
+        }
+    }
+    Ok(l)
+}
+
+/// Solves `L L^T X = B` given a precomputed lower-triangular Cholesky factor `L`.
+pub fn cholesky_solve_from_factor(l: &[f64], b: &[f64], d: usize, m: usize) -> Vec<f64> {
+    let mut z = vec![0.0f64; d * m];
+    for i in 0..d {
+        let diag = l[i * d + i];
+        let li_off = i * d;
+        let zi_off = i * m;
+        for c in 0..m {
+            let mut sum = b[zi_off + c];
+            for k in 0..i {
+                sum -= l[li_off + k] * z[k * m + c];
+            }
+            z[zi_off + c] = sum / diag;
+        }
+    }
+    let mut x = vec![0.0f64; d * m];
+    for i in (0..d).rev() {
+        let diag = l[i * d + i];
+        let xi_off = i * m;
+        for c in 0..m {
+            let mut sum = z[xi_off + c];
+            for k in (i + 1)..d {
+                sum -= l[k * d + i] * x[k * m + c];
+            }
+            x[xi_off + c] = sum / diag;
+        }
+    }
+    x
+}
+
 /// Solves a symmetric positive-definite system `A * X = B` via Cholesky factorization.
 /// `A` is `d x d` row-major, `B` is `d x m` row-major.
 pub fn cholesky_solve(a: &[f64], b: &[f64], d: usize, m: usize) -> Result<Vec<f64>> {
     if a.len() != d * d || b.len() != d * m {
         return Err(Error::InvalidArg("cholesky_solve dimension mismatch".into()));
     }
-    let mut l = vec![0.0f64; d * d];
-    for i in 0..d {
-        for j in 0..=i {
-            let mut sum = a[i * d + j];
-            for k in 0..j {
-                sum -= l[i * d + k] * l[j * d + k];
-            }
-            if i == j {
-                if !sum.is_finite() || sum <= 1e-15 {
-                    return Err(Error::InvalidArg("matrix not positive definite for Cholesky".into()));
-                }
-                l[i * d + j] = sum.sqrt();
-            } else {
-                l[i * d + j] = sum / l[j * d + j];
-            }
-        }
-    }
-    // Forward solve L * Z = B
-    let mut z = vec![0.0f64; d * m];
-    for i in 0..d {
-        let diag = l[i * d + i];
-        for c in 0..m {
-            let mut sum = b[i * m + c];
-            for k in 0..i {
-                sum -= l[i * d + k] * z[k * m + c];
-            }
-            z[i * m + c] = sum / diag;
-        }
-    }
-    // Back solve L^T * X = Z
-    let mut x = vec![0.0f64; d * m];
-    for i in (0..d).rev() {
-        let diag = l[i * d + i];
-        for c in 0..m {
-            let mut sum = z[i * m + c];
-            for k in (i + 1)..d {
-                sum -= l[k * d + i] * x[k * m + c];
-            }
-            x[i * m + c] = sum / diag;
-        }
-    }
-    Ok(x)
+    let l = cholesky_factor(a, d)?;
+    Ok(cholesky_solve_from_factor(&l, b, d, m))
 }
 
 /// Computes the exact polar orthogonal factor `R = argmin_{R^T R = I} ||R - M||_F`
@@ -585,4 +645,513 @@ pub fn save_passport_f16(map: &ProcrustesMap, models_dir: &Path, model_hash_hex:
     let path = models_dir.join(passport_filename(model_hash_hex));
     map.save_with_format(&path, WeightFormat::F16)?;
     Ok(path)
+}
+
+/// Solves and saves an FP16 `ANMX0002` rectangular dual-Ridge Rosetta passport atomically.
+pub fn save_passport_v2_f16(
+    map: &RosettaMapV2,
+    models_dir: &Path,
+    model_hash_hex: &str,
+) -> Result<PathBuf> {
+    crate::jepa_v5::ensure_private_dir(models_dir)?;
+    let path = models_dir.join(passport_filename(model_hash_hex));
+    map.save_with_format(&path, WeightFormat::F16)?;
+    Ok(path)
+}
+
+fn round_f32_through_f16(v: f32) -> Result<f32> {
+    if !v.is_finite() || v.abs() > 65504.0 {
+        return Err(Error::InvalidArg("dual-Ridge weight outside finite binary16 range".into()));
+    }
+    let bits = v.clamp(-65504.0, 65504.0).to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32 - 127;
+    if exp < -25 {
+        return Ok(f16_to_f32(sign));
+    }
+    let mant = bits & 0x7fffff;
+    let (base, sig, shift) = if exp < -14 {
+        (0u32, mant | 0x800000, (-exp - 1) as u32)
+    } else {
+        (((exp + 15) as u32) << 10, mant, 13u32)
+    };
+    let trunc = sig >> shift;
+    let rem = sig & ((1u32 << shift) - 1);
+    let mid = 1u32 << (shift - 1);
+    let inc = u32::from(rem > mid || (rem == mid && (trunc & 1) == 1));
+    let h = sign | (base + trunc + inc) as u16;
+    if h & 0x7c00 == 0x7c00 {
+        return Err(Error::InvalidArg("dual-Ridge weight overflowed binary16".into()));
+    }
+    Ok(f16_to_f32(h))
+}
+
+fn unit_normalize_f64(v: &[f64]) -> Result<Vec<f64>> {
+    let nsq: f64 = v.iter().map(|x| x * x).sum();
+    let n = nsq.sqrt();
+    if !n.is_finite() || n <= 1e-12 {
+        return Err(Error::InvalidArg("near-zero vector during Rosetta normalization".into()));
+    }
+    let inv = 1.0 / n;
+    Ok(v.iter().map(|x| x * inv).collect())
+}
+
+fn compute_gram_symmetric(rows: &[Vec<f64>]) -> Vec<f64> {
+    let n = rows.len();
+    let mut g = vec![0.0f64; n * n];
+    for i in 0..n {
+        let ri = &rows[i];
+        for j in 0..=i {
+            let mut s = 0.0f64;
+            for (&a, &b) in ri.iter().zip(rows[j].iter()) {
+                s += a * b;
+            }
+            g[i * n + j] = s;
+            g[j * n + i] = s;
+        }
+    }
+    g
+}
+
+fn compute_cross_gram(queries: &[Vec<f64>], keys: &[Vec<f64>]) -> Vec<f64> {
+    let nq = queries.len();
+    let nk = keys.len();
+    let mut k = vec![0.0f64; nq * nk];
+    for (qi, q) in queries.iter().enumerate() {
+        let row = &mut k[qi * nk..(qi + 1) * nk];
+        for (kj, key) in keys.iter().enumerate() {
+            let mut s = 0.0f64;
+            for (&a, &b) in q.iter().zip(key.iter()) {
+                s += a * b;
+            }
+            row[kj] = s;
+        }
+    }
+    k
+}
+
+/// Computes exact numerical rank of `X_fit` and mean held-out span energy
+/// `mean_v ||P_{span(X_fit)} x_val_v||_2^2` via pivoted Cholesky on `G_fit = X_fit X_fit^T`.
+/// Directly catches low-rank / underdetermined maps without forming an `N x N` eigendecomposition.
+pub fn pivoted_cholesky_rank_and_span(
+    g_fit: &[f64],
+    k_val: &[f64],
+    n_fit: usize,
+    n_val: usize,
+    rel_tol: f64,
+) -> (u32, f32) {
+    if n_fit == 0 || g_fit.len() != n_fit * n_fit {
+        return (0, 0.0);
+    }
+    let mut diag: Vec<f64> = (0..n_fit).map(|i| g_fit[i * n_fit + i].max(0.0)).collect();
+    let max_diag = diag.iter().copied().fold(0.0f64, f64::max);
+    if !max_diag.is_finite() || max_diag <= 1e-15 {
+        return (0, 0.0);
+    }
+    let cutoff = max_diag * rel_tol;
+    let mut piv: Vec<usize> = (0..n_fit).collect();
+    // Store L as rows of length `n_fit`, allocated up to discovered rank `r`.
+    let mut l_rows: Vec<Vec<f64>> = Vec::with_capacity(n_fit.min(512));
+    for step in 0..n_fit {
+        let mut best_pos = step;
+        let mut best_val = diag[piv[step]];
+        for pos in (step + 1)..n_fit {
+            let v = diag[piv[pos]];
+            if v > best_val {
+                best_val = v;
+                best_pos = pos;
+            }
+        }
+        if !best_val.is_finite() || best_val <= cutoff {
+            break;
+        }
+        piv.swap(step, best_pos);
+        for l_prev in &mut l_rows {
+            l_prev.swap(step, best_pos);
+        }
+        let p_idx = piv[step];
+        let pivot_sqrt = best_val.sqrt();
+        let mut row = vec![0.0f64; n_fit];
+        row[step] = pivot_sqrt;
+        for pos in (step + 1)..n_fit {
+            let j_idx = piv[pos];
+            let mut sum = g_fit[p_idx * n_fit + j_idx];
+            for l_prev in &l_rows {
+                sum -= l_prev[step] * l_prev[pos];
+            }
+            let val = sum / pivot_sqrt;
+            row[pos] = val;
+            diag[j_idx] = (diag[j_idx] - val * val).max(0.0);
+        }
+        l_rows.push(row);
+    }
+    let rank = l_rows.len();
+    if rank == 0 || n_val == 0 || k_val.len() != n_val * n_fit {
+        return (rank as u32, 0.0);
+    }
+    let mut total_energy = 0.0f64;
+    let mut z = vec![0.0f64; rank];
+    for v in 0..n_val {
+        let kv = &k_val[v * n_fit..(v + 1) * n_fit];
+        let mut energy = 0.0f64;
+        for r in 0..rank {
+            let l_r = &l_rows[r];
+            let mut sum = kv[piv[r]];
+            for (k, &zk) in z.iter().enumerate().take(r) {
+                sum -= l_rows[k][r] * zk;
+            }
+            let zr = sum / l_r[r];
+            z[r] = zr;
+            energy += zr * zr;
+        }
+        total_energy += energy.clamp(0.0, 1.0);
+    }
+    (rank as u32, (total_energy / n_val as f64) as f32)
+}
+
+/// Solves closed-form rectangular **dual Ridge** in pure Rust `f64`:
+/// given `X (N x src_dim)` and `Y (N x dst_dim)`, computes
+/// `W^T = X^T (X X^T + lambda I_N)^{-1} Y` and returns row-major
+/// `W (dst_dim x src_dim)` such that `y_hat[j] = sum_i W[j * src_dim + i] * x[i]`.
+pub fn solve_dual_ridge(
+    x: &[Vec<f64>],
+    y: &[Vec<f64>],
+    src_dim: usize,
+    dst_dim: usize,
+    lambda: f64,
+) -> Result<Vec<f64>> {
+    let n = x.len();
+    if n == 0 || y.len() != n || src_dim == 0 || dst_dim == 0 || !lambda.is_finite() || lambda <= 0.0
+    {
+        return Err(Error::InvalidArg("invalid dual-Ridge solver inputs".into()));
+    }
+    for (xi, yi) in x.iter().zip(y.iter()) {
+        if xi.len() != src_dim || yi.len() != dst_dim {
+            return Err(Error::InvalidArg("dual-Ridge vector dimension mismatch".into()));
+        }
+        if xi.iter().any(|v| !v.is_finite()) || yi.iter().any(|v| !v.is_finite()) {
+            return Err(Error::InvalidArg("non-finite dual-Ridge input".into()));
+        }
+    }
+    let mut g = compute_gram_symmetric(x);
+    for i in 0..n {
+        g[i * n + i] += lambda;
+    }
+    let mut y_flat = Vec::with_capacity(n * dst_dim);
+    for yi in y {
+        y_flat.extend_from_slice(yi);
+    }
+    let a = cholesky_solve(&g, &y_flat, n, dst_dim)?;
+    // W[j * src_dim + i] = sum_k A[k * dst_dim + j] * X[k][i]
+    let mut w = vec![0.0f64; dst_dim * src_dim];
+    for j in 0..dst_dim {
+        let w_row = &mut w[j * src_dim..(j + 1) * src_dim];
+        for (k, xk) in x.iter().enumerate() {
+            let akj = a[k * dst_dim + j];
+            if akj == 0.0 {
+                continue;
+            }
+            for (dst, &xki) in w_row.iter_mut().zip(xk.iter()) {
+                *dst += akj * xki;
+            }
+        }
+    }
+    Ok(w)
+}
+
+fn eval_twin_metrics(preds: &[Vec<f32>], targets: &[Vec<f64>]) -> (f32, f32, f32) {
+    let n = preds.len();
+    if n == 0 || targets.len() != n {
+        return (0.0, 0.0, 0.0);
+    }
+    let mut top1_hits = 0usize;
+    let mut diag_sum = 0.0f64;
+    let mut off_sum = 0.0f64;
+    let mut off_count = 0usize;
+    for (i, p) in preds.iter().enumerate() {
+        let mut best_j = 0usize;
+        let mut best_s = f64::NEG_INFINITY;
+        for (j, t) in targets.iter().enumerate() {
+            let s: f64 = p.iter().zip(t.iter()).map(|(&a, &b)| f64::from(a) * b).sum();
+            if s > best_s {
+                best_s = s;
+                best_j = j;
+            }
+            if i == j {
+                diag_sum += s;
+            } else {
+                off_sum += s;
+                off_count += 1;
+            }
+        }
+        if best_j == i {
+            top1_hits += 1;
+        }
+    }
+    let mean_cos = diag_sum / n as f64;
+    let margin = if off_count > 0 {
+        mean_cos - (off_sum / off_count as f64)
+    } else {
+        0.0
+    };
+    ((top1_hits as f64 / n as f64) as f32, margin as f32, mean_cos as f32)
+}
+
+fn select_evenly_spaced(indices: &[usize], count: usize) -> (Vec<usize>, Vec<usize>) {
+    if count == 0 || indices.is_empty() {
+        return (Vec::new(), indices.to_vec());
+    }
+    if count >= indices.len() {
+        return (indices.to_vec(), Vec::new());
+    }
+    let mut picked_mask = vec![false; indices.len()];
+    let mut picked = Vec::with_capacity(count);
+    for k in 0..count {
+        let pos = (k * (indices.len() - 1) + (count - 1) / 2) / (count - 1).max(1);
+        let mut p = pos.min(indices.len() - 1);
+        while picked_mask[p] && p + 1 < indices.len() {
+            p += 1;
+        }
+        while picked_mask[p] && p > 0 {
+            p -= 1;
+        }
+        if !picked_mask[p] {
+            picked_mask[p] = true;
+            picked.push(indices[p]);
+        }
+    }
+    let mut rest = Vec::with_capacity(indices.len() - picked.len());
+    for (pos, &idx) in indices.iter().enumerate() {
+        if !picked_mask[pos] {
+            rest.push(idx);
+        }
+    }
+    (picked, rest)
+}
+
+/// Evaluates whether a held-out Rosetta gate receipt satisfies all fail-closed thresholds.
+pub fn receipt_passes_gate(r: &RosettaGateReceipt) -> bool {
+    r.n_fit as usize >= ROSETTA_GATE_FULL_FIT_MIN
+        && r.effective_rank >= ROSETTA_GATE_MIN_RANK
+        && r.val_top1 >= ROSETTA_GATE_MIN_TOP1
+        && r.val_margin >= ROSETTA_GATE_MIN_MARGIN
+        && r.val_span_energy >= ROSETTA_GATE_MIN_SPAN_ENERGY
+}
+
+/// Fits a full-dim rectangular dual-Ridge `ANMX0002` Rosetta passport uniformly across any
+/// model width `src_dim = n_embd` using:
+/// 1. Deterministic domain-stratified nested split (`700` fit / `124` λ-val / `200` strictly
+///    untouched final held-out test for `N = 1,024`, scaled proportionally for smaller mocks).
+/// 2. Nested λ selection over `ROSETTA_LAMBDA_GRID` using the kernel trick on `G_inner`.
+/// 3. Final refit on `fit + λ-val` with FP16 quantization applied BEFORE held-out evaluation
+///    so the stamped `RosettaGateReceipt` truthfully certifies the exact bytes written to disk.
+pub fn fit_rosetta_v2(
+    source: &[Vec<f32>],
+    target: &[Vec<f32>],
+    source_spine: String,
+    target_spine: String,
+) -> Result<RosettaMapV2> {
+    let n = source.len();
+    if n < 5 || target.len() != n {
+        return Err(Error::InvalidArg(
+            "Rosetta v2 calibration requires >= 5 paired source/target anchors".into(),
+        ));
+    }
+    let src_dim = source[0].len();
+    let dst_dim = target[0].len();
+    if src_dim == 0 || dst_dim == 0 {
+        return Err(Error::InvalidArg("Rosetta v2 anchor dimensions must be > 0".into()));
+    }
+    // 1. Unit-normalize every raw source & target vector in f64.
+    let mut u_src = Vec::with_capacity(n);
+    let mut y_all = Vec::with_capacity(n);
+    for (s, t) in source.iter().zip(target.iter()) {
+        if s.len() != src_dim || t.len() != dst_dim {
+            return Err(Error::InvalidArg("Rosetta v2 anchor dimension mismatch".into()));
+        }
+        if s.iter().any(|v| !v.is_finite()) || t.iter().any(|v| !v.is_finite()) {
+            return Err(Error::InvalidArg("non-finite Rosetta v2 anchor vector".into()));
+        }
+        let s64: Vec<f64> = s.iter().map(|&v| f64::from(v)).collect();
+        let t64: Vec<f64> = t.iter().map(|&v| f64::from(v)).collect();
+        u_src.push(unit_normalize_f64(&s64)?);
+        y_all.push(unit_normalize_f64(&t64)?);
+    }
+
+    // 2. Stratified interleaved split: held-out final test is strictly untouched during λ selection.
+    let all_idx: Vec<usize> = (0..n).collect();
+    let n_val = if n >= 1000 { 200 } else { (n / 5).max(1) };
+    let (val_idx, fit_total_idx) = select_evenly_spaced(&all_idx, n_val);
+    let n_fit_total = fit_total_idx.len();
+    let n_inner_val = if n >= 1000 {
+        124.min(n_fit_total - 1)
+    } else {
+        ((n_fit_total * 15) / 100).max(1).min(n_fit_total - 1)
+    };
+    let (inner_val_idx, inner_fit_idx) = select_evenly_spaced(&fit_total_idx, n_inner_val);
+
+    let compute_mean = |idxs: &[usize]| -> Vec<f64> {
+        let mut mu = vec![0.0f64; src_dim];
+        for &i in idxs {
+            for (m, &v) in mu.iter_mut().zip(u_src[i].iter()) {
+                *m += v;
+            }
+        }
+        let inv = 1.0 / idxs.len() as f64;
+        for m in &mut mu {
+            *m *= inv;
+        }
+        mu
+    };
+    let center_norm = |idxs: &[usize], mu: &[f64]| -> Result<Vec<Vec<f64>>> {
+        let mut out = Vec::with_capacity(idxs.len());
+        for &i in idxs {
+            let c: Vec<f64> = u_src[i].iter().zip(mu.iter()).map(|(&v, &m)| v - m).collect();
+            out.push(unit_normalize_f64(&c)?);
+        }
+        Ok(out)
+    };
+
+    // 3. Nested λ selection via kernel trick on inner_fit / inner_val.
+    let mu_inner = compute_mean(&inner_fit_idx);
+    let x_inner_fit = center_norm(&inner_fit_idx, &mu_inner)?;
+    let x_inner_val = center_norm(&inner_val_idx, &mu_inner)?;
+    let g_inner = compute_gram_symmetric(&x_inner_fit);
+    let k_inner_val = compute_cross_gram(&x_inner_val, &x_inner_fit);
+    let ni = inner_fit_idx.len();
+    let nv_in = inner_val_idx.len();
+    let mut y_inner_flat = Vec::with_capacity(ni * dst_dim);
+    for &i in &inner_fit_idx {
+        y_inner_flat.extend_from_slice(&y_all[i]);
+    }
+    let y_inner_val: Vec<Vec<f64>> = inner_val_idx.iter().map(|&i| y_all[i].clone()).collect();
+
+    let mut best_lambda = ROSETTA_LAMBDA_GRID[1];
+    let mut best_score = f64::NEG_INFINITY;
+    let mut best_top1 = -1.0f32;
+    for &lam in &ROSETTA_LAMBDA_GRID {
+        let mut g_reg = g_inner.clone();
+        for i in 0..ni {
+            g_reg[i * ni + i] += lam;
+        }
+        let Ok(a) = cholesky_solve(&g_reg, &y_inner_flat, ni, dst_dim) else {
+            continue;
+        };
+        let mut preds = Vec::with_capacity(nv_in);
+        for vi in 0..nv_in {
+            let k_row = &k_inner_val[vi * ni..(vi + 1) * ni];
+            let mut yhat = vec![0.0f64; dst_dim];
+            for (k, &kv) in k_row.iter().enumerate() {
+                let a_row = &a[k * dst_dim..(k + 1) * dst_dim];
+                for (dst, &av) in yhat.iter_mut().zip(a_row.iter()) {
+                    *dst += kv * av;
+                }
+            }
+            if let Ok(u) = unit_normalize_f64(&yhat) {
+                preds.push(u.into_iter().map(|x| x as f32).collect());
+            } else {
+                preds.push(vec![0.0f32; dst_dim]);
+            }
+        }
+        let (t1, _m, mc) = eval_twin_metrics(&preds, &y_inner_val);
+        let mc64 = f64::from(mc);
+        if mc64 > best_score + 1e-6 || ((mc64 - best_score).abs() <= 1e-6 && t1 > best_top1) {
+            best_score = mc64;
+            best_top1 = t1;
+            best_lambda = lam;
+        }
+    }
+
+    // 4. Final refit on fit_total (fit + inner λ-val) with FP32 x_mean & FP16-rounded weights.
+    let mu_fit_64 = compute_mean(&fit_total_idx);
+    let x_mean_f32: Vec<f32> = mu_fit_64.iter().map(|&v| v as f32).collect();
+    let mu_fit_eff: Vec<f64> = x_mean_f32.iter().map(|&v| f64::from(v)).collect();
+    let x_fit = center_norm(&fit_total_idx, &mu_fit_eff)?;
+    let x_val = center_norm(&val_idx, &mu_fit_eff)?;
+    let y_fit: Vec<Vec<f64>> = fit_total_idx.iter().map(|&i| y_all[i].clone()).collect();
+    let y_val: Vec<Vec<f64>> = val_idx.iter().map(|&i| y_all[i].clone()).collect();
+
+    let g_fit = compute_gram_symmetric(&x_fit);
+    let k_val = compute_cross_gram(&x_val, &x_fit);
+    let (effective_rank, val_span_energy) =
+        pivoted_cholesky_rank_and_span(&g_fit, &k_val, n_fit_total, n_val, 1e-4);
+
+    let mut g_reg = g_fit;
+    for i in 0..n_fit_total {
+        g_reg[i * n_fit_total + i] += best_lambda;
+    }
+    let mut y_fit_flat = Vec::with_capacity(n_fit_total * dst_dim);
+    for yi in &y_fit {
+        y_fit_flat.extend_from_slice(yi);
+    }
+    let a = cholesky_solve(&g_reg, &y_fit_flat, n_fit_total, dst_dim)?;
+    let mut w_f16_rounded = Vec::with_capacity(dst_dim * src_dim);
+    for j in 0..dst_dim {
+        let mut row = vec![0.0f64; src_dim];
+        for (k, xk) in x_fit.iter().enumerate() {
+            let akj = a[k * dst_dim + j];
+            if akj == 0.0 {
+                continue;
+            }
+            for (dst, &xki) in row.iter_mut().zip(xk.iter()) {
+                *dst += akj * xki;
+            }
+        }
+        for v in row {
+            w_f16_rounded.push(round_f32_through_f16(v as f32)?);
+        }
+    }
+
+    // 5. Evaluate exact serialized FP16 map on the strictly untouched held-out test split.
+    let provisional = RosettaMapV2::new(
+        src_dim,
+        dst_dim,
+        source_spine.clone(),
+        target_spine.clone(),
+        Some(x_mean_f32.clone()),
+        None,
+        w_f16_rounded.clone(),
+        WeightFormat::F16,
+        RosettaGateReceipt {
+            verified: false,
+            n_fit: n_fit_total as u32,
+            n_val: n_val as u32,
+            effective_rank,
+            lambda: best_lambda as f32,
+            val_top1: 0.0,
+            val_margin: 0.0,
+            val_mean_cos: 0.0,
+            val_span_energy,
+        },
+    )?;
+    let mut val_preds = Vec::with_capacity(n_val);
+    for &i in &val_idx {
+        let raw_f32: Vec<f32> = u_src[i].iter().map(|&v| v as f32).collect();
+        val_preds.push(provisional.project(&raw_f32)?);
+    }
+    let (val_top1, val_margin, val_mean_cos) = eval_twin_metrics(&val_preds, &y_val);
+    let mut receipt = RosettaGateReceipt {
+        verified: false,
+        n_fit: n_fit_total as u32,
+        n_val: n_val as u32,
+        effective_rank,
+        lambda: best_lambda as f32,
+        val_top1,
+        val_margin,
+        val_mean_cos,
+        val_span_energy,
+    };
+    receipt.verified = receipt_passes_gate(&receipt);
+
+    RosettaMapV2::new(
+        src_dim,
+        dst_dim,
+        source_spine,
+        target_spine,
+        Some(x_mean_f32),
+        None,
+        w_f16_rounded,
+        WeightFormat::F16,
+        receipt,
+    )
 }

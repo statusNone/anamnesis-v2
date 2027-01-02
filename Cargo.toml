@@ -1,6 +1,6 @@
 [package]
 name = "anamnesis-v2"
-version = "1.14.0"
+version = "1.14.1"
 edition = "2021"
 license = "MIT"
 description = "Content-addressed KV pointer index and three-tier cache manager on standalone fovea-kv"

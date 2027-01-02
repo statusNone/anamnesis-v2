@@ -317,9 +317,9 @@ default_index_dirs = {indexes}
 }
 
 fn format_retrieval_section(extra: &mut String, hybrid_lexical: bool) {
-    if hybrid_lexical {
+    if !hybrid_lexical {
         extra.push_str(
-            "\n# Candidate retrieval mode (default: pure model-driven)\n[retrieval]\nhybrid_lexical = true\n",
+            "\n# Candidate retrieval mode (default: dense+lexical candidate union)\n[retrieval]\nhybrid_lexical = false\n",
         );
     }
 }
@@ -353,10 +353,12 @@ pub(super) fn resolve_rosetta_wsig_layer(
 }
 
 /// Non-interactive Rosetta calibration (`setup --rosetta`):
-/// extracts the active backend's lower-spine `W_PK` representation over the embedded
-/// 64 clean public anchor sentences, solves closed-form Orthogonal Procrustes against
-/// `assets/hub_anchors_f16.bin`, provisions the sealed `1.006 MiB` `JEPA v5` checkpoint,
-/// and saves `<model_fingerprint>.anmx` (`0700` dir, `0600` file).
+/// extracts the active backend's full-dim lower-spine `wsig` representation over the embedded
+/// 1,024 clean public anchor sentences, solves uniform full-rank dual Ridge (`n_embd -> 256`)
+/// against `assets/hub_anchors_f16.bin` with nested λ selection (`700/124/200`), evaluates on
+/// the strictly untouched held-out test split, stamps the verification receipt into `ANMX0002`,
+/// provisions the sealed `1.006 MiB` `JEPA v5` checkpoint, and saves `<model_fingerprint>.anmx`
+/// (`0700` dir, `0600` file).
 #[allow(clippy::too_many_arguments)]
 pub fn calibrate_rosetta(
     model_path: &Path,
@@ -367,22 +369,39 @@ pub fn calibrate_rosetta(
     cli_wsig_layer: Option<u32>,
     wsig_layer_pinned: bool,
     profiles_dir: Option<&Path>,
-) -> Result<(PathBuf, usize, f64)> {
+    anchors_max: Option<usize>,
+) -> Result<(PathBuf, anamnesis_v2::RosettaGateReceipt)> {
     use anamnesis_v2::{
-        load_hub_anchors_f16, load_public_anchors, model_fingerprint_hex,
-        provision_bundled_jepa_v5, save_passport_f16, solve_procrustes, to_wpk256_unit,
-        HUB_ANCHORS_DIM,
+        fit_rosetta_v2, load_hub_anchors_f16, load_public_anchors, model_fingerprint_hex,
+        provision_bundled_jepa_v5, save_passport_v2_f16,
     };
-    let anchors = load_public_anchors();
-    let hub_targets = load_hub_anchors_f16()?;
-    if anchors.is_empty() || anchors.len() != hub_targets.len() {
+    let all_anchors = load_public_anchors();
+    let all_hub_targets = load_hub_anchors_f16()?;
+    if all_anchors.is_empty() || all_anchors.len() != all_hub_targets.len() {
         return Err(format!(
             "public anchor mismatch: {} sentences vs {} hub vectors",
-            anchors.len(),
-            hub_targets.len()
+            all_anchors.len(),
+            all_hub_targets.len()
         )
         .into());
     }
+    let (anchors, hub_targets) = match anchors_max {
+        Some(cap) if cap < all_anchors.len() => {
+            if cap < 5 {
+                return Err("--anchors-max must be >= 5".into());
+            }
+            let total = all_anchors.len();
+            let mut a_sub = Vec::with_capacity(cap);
+            let mut h_sub = Vec::with_capacity(cap);
+            for k in 0..cap {
+                let idx = (k * (total - 1) + (cap - 1) / 2) / (cap - 1).max(1);
+                a_sub.push(all_anchors[idx].clone());
+                h_sub.push(all_hub_targets[idx].clone());
+            }
+            (a_sub, h_sub)
+        }
+        _ => (all_anchors, all_hub_targets),
+    };
     let model_hash = model_fingerprint_hex(model_path)?;
     let model_str = path_str(model_path)?;
     let mut cfg = fovea_kv::Config::new(model_str);
@@ -444,32 +463,20 @@ pub fn calibrate_rosetta(
     let source_spine = format!("model:{model_hash}:L{wsig_layer}");
     let mut src_vecs = Vec::with_capacity(anchors.len());
     for sentence in &anchors {
-        let wsig = super::catalog::extract_anchor_wsig(backend.kv_mut(), sentence)?;
-        src_vecs.push(to_wpk256_unit(&wsig).to_vec());
+        src_vecs.push(super::catalog::extract_anchor_wsig(backend.kv_mut(), sentence)?);
     }
     drop(backend);
 
-    let passport = solve_procrustes(
+    let passport = fit_rosetta_v2(
         &src_vecs,
         &hub_targets,
-        HUB_ANCHORS_DIM,
         source_spine,
         "hub:qwen3_4b_l12".into(),
     )?;
-    let mut mean_cos = 0.0f64;
-    for (s, t) in src_vecs.iter().zip(&hub_targets) {
-        let mapped = passport.map_forward(s)?;
-        let dot: f64 = mapped
-            .iter()
-            .zip(t)
-            .map(|(&a, &b)| f64::from(a) * f64::from(b))
-            .sum();
-        mean_cos += dot;
-    }
-    mean_cos /= src_vecs.len() as f64;
+    let receipt = passport.receipt();
     let _jepa_path = provision_bundled_jepa_v5(models_dir)?;
-    let out_path = save_passport_f16(&passport, models_dir, &model_hash)?;
-    Ok((out_path, anchors.len(), mean_cos))
+    let out_path = save_passport_v2_f16(&passport, models_dir, &model_hash)?;
+    Ok((out_path, receipt))
 }
 
 #[cfg(test)]
@@ -489,15 +496,15 @@ mod tests {
     #[test]
     fn format_retrieval_section_preserves_hybrid_lexical() -> Result<()> {
         let mut extra = String::new();
-        format_retrieval_section(&mut extra, true);
+        format_retrieval_section(&mut extra, false);
         let parsed = super::super::toml::parse(&extra)?;
         assert_eq!(
             parsed.retrieval.and_then(|r| r.hybrid_lexical),
-            Some(true)
+            Some(false)
         );
-        let mut off = String::new();
-        format_retrieval_section(&mut off, false);
-        assert!(off.is_empty());
+        let mut on = String::new();
+        format_retrieval_section(&mut on, true);
+        assert!(on.is_empty());
         Ok(())
     }
 

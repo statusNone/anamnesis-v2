@@ -111,6 +111,11 @@ pub struct LoadedBackend {
 }
 
 impl LoadedBackend {
+    /// Returns the raw `dlopen` handle for optional ABI probes while keeping `_lib` alive inside `self`.
+    pub(super) fn raw_lib_handle(&self) -> *mut c_void {
+        self._lib.raw_handle()
+    }
+
     /// Deconstruct immediately inside `Engine::open`'s final `Ok(Self { ... })`
     /// literal with no fallible operations in between.
     pub fn into_parts(self) -> (FoveaKv, LoadedBackendLib, PathBuf) {

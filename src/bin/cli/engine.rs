@@ -101,6 +101,12 @@ impl BackendSlot {
             Self::Plugin(b) => Some(&b.path),
         }
     }
+    fn raw_lib_handle(&self) -> Option<*mut std::ffi::c_void> {
+        match self {
+            Self::Stock(_) => None,
+            Self::Plugin(b) => Some(b.raw_lib_handle()),
+        }
+    }
     /// Deconstruct immediately inside `Engine::open`'s final `Ok(Self { ... })`
     /// literal with no fallible operations in between.
     fn into_parts(self) -> (FoveaKv, Option<backend_lib::LoadedBackendLib>) {
@@ -589,9 +595,9 @@ impl Engine {
                 Tap::new(p, &opts.model, slot.kv().model_info()?, fallback)
             })
             .transpose()?;
-        let (kv, _backend_lib) = slot.into_parts();
         // Auto-load sealed JEPA v5 (`JPV50001`, fail-closed on SHA-256 tamper) + cached
         // `ANMX0001` Rosetta passport matched by canonical GGUF fingerprint.
+        // Keep `slot` intact across every fallible step so `kv` always drops before `dlclose`.
         let models_cache = anamnesis_v2::default_models_dir().ok();
         let jepa_v5 = if opts.no_jepa {
             None
@@ -600,7 +606,7 @@ impl Engine {
                 anamnesis_v2::discover_jepa_v5_or_bundled(models_cache.as_deref(), true)?;
             Some(std::sync::Arc::new(model))
         };
-        let active_wsig_layer = kv.model_info().ok().map(|m| m.resolved_wsig_layer);
+        let active_wsig_layer = slot.kv().model_info().ok().map(|m| m.resolved_wsig_layer);
         let rosetta_passport = if opts.no_rosetta {
             None
         } else {
@@ -630,9 +636,9 @@ impl Engine {
             .map(|r| r.active_centroids.len().clamp(16, 65536))
             .unwrap_or(64) as i32;
         let proj_dim = anamnesis_v2::BANK_V2_WPK_DIM as i32;
-        let mut compass = match _backend_lib.as_ref() {
-            Some(bl) => {
-                super::compass::CompassSession::try_create(bl.raw_handle(), proj_dim, proj_dim, max_lm)
+        let mut compass = match slot.raw_lib_handle() {
+            Some(handle) => {
+                super::compass::CompassSession::try_create(handle, proj_dim, proj_dim, max_lm)
             }
             None => super::compass::CompassSession::try_create_native(proj_dim, proj_dim, max_lm),
         };
@@ -663,6 +669,9 @@ impl Engine {
         } else {
             None
         };
+        // Deconstruct `slot` strictly as the final step before `Ok(Self { ... })`
+        // with zero fallible operations in between.
+        let (kv, _backend_lib) = slot.into_parts();
         Ok(Self {
             turns: 0,
             saved: 0,

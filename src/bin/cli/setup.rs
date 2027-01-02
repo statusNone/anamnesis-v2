@@ -416,26 +416,38 @@ pub fn calibrate_rosetta(
         explicit_profile,
         n_layer_hint,
     )?;
-    let (mut kv, _lib_guard) = if let Some(lib_path) = backend_lib {
+    // Keep `LoadedBackend` intact so `kv` always drops before `dlclose` on every `?` return.
+    enum CalibBackend {
+        Stock(fovea_kv::FoveaKv),
+        Plugin(super::backend_lib::LoadedBackend),
+    }
+    impl CalibBackend {
+        fn kv_mut(&mut self) -> &mut fovea_kv::FoveaKv {
+            match self {
+                Self::Stock(kv) => kv,
+                Self::Plugin(b) => &mut b.kv,
+            }
+        }
+    }
+    let mut backend = if let Some(lib_path) = backend_lib {
         let sym = backend_symbol.unwrap_or(super::backend_lib::DEFAULT_BACKEND_SYMBOL);
-        let loaded = super::backend_lib::open_backend(lib_path, sym, &cfg)?;
-        let (kv, lib, _) = loaded.into_parts();
-        (kv, Some(lib))
+        CalibBackend::Plugin(super::backend_lib::open_backend(lib_path, sym, &cfg)?)
     } else {
-        (fovea_kv::FoveaKv::open(&cfg)?, None)
+        CalibBackend::Stock(fovea_kv::FoveaKv::open(&cfg)?)
     };
     if using_backend_lib && (cfg.gaze_layer >= 0 || cfg.wsig_layer >= 0) {
-        kv.set_backend_layers(cfg.gaze_layer, cfg.wsig_layer)?;
+        backend
+            .kv_mut()
+            .set_backend_layers(cfg.gaze_layer, cfg.wsig_layer)?;
     }
-    let wsig_layer = kv.model_info()?.resolved_wsig_layer;
+    let wsig_layer = backend.kv_mut().model_info()?.resolved_wsig_layer;
     let source_spine = format!("model:{model_hash}:L{wsig_layer}");
     let mut src_vecs = Vec::with_capacity(anchors.len());
     for sentence in &anchors {
-        let wsig = super::catalog::extract_anchor_wsig(&mut kv, sentence)?;
+        let wsig = super::catalog::extract_anchor_wsig(backend.kv_mut(), sentence)?;
         src_vecs.push(to_wpk256_unit(&wsig).to_vec());
     }
-    drop(kv);
-    drop(_lib_guard);
+    drop(backend);
 
     let passport = solve_procrustes(
         &src_vecs,

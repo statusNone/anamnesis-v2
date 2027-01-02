@@ -592,7 +592,17 @@ fn setup_rosetta_calibrates_reloads_and_tampered_jepa_fails_closed() -> Result<(
         stdin.write_all(b"/quit\n")?;
     }
     let out_bad = child_bad.wait_with_output()?;
-    assert!(!out_bad.status.success(), "tampered JEPA v5 MUST fail closed!\n{}", output(&out_bad));
+    let text_bad = output(&out_bad);
+    assert_eq!(
+        out_bad.status.code(),
+        Some(1),
+        "tampered JEPA v5 must exit cleanly with code 1 (not SIGSEGV): {:?}\n{text_bad}",
+        out_bad.status
+    );
+    assert!(
+        text_bad.contains("SHA-256") && text_bad.contains("JPV50001"),
+        "expected JPV50001 SHA-256 error message:\n{text_bad}"
+    );
     Ok(())
 }
 
@@ -926,5 +936,57 @@ fn n3_live_utf8_eof_append_pan_down_up() -> Result<()> {
     stdin.flush()?;
     let out = child.wait_with_output()?;
     assert!(out.status.success(), "{}", output(&out));
+    Ok(())
+}
+
+#[test]
+fn s1_setup_rosetta_early_wsig_error_exits_cleanly_without_sigsegv() -> Result<()> {
+    let s = Sandbox::new()?;
+    let Some(so_path) = compile_mock_backend(&s)? else {
+        return Ok(());
+    };
+    let model_file = s.0.join("mock_model.gguf");
+    fs::write(&model_file, b"GGUF-mock-model-s1-fail-wsig-v114")?;
+    let data_home = s.0.join("data");
+    let models_dir = data_home.join("anamnesis/models");
+    let marker = s.0.join("destroy_order.log");
+    s.config("model_dirs = []\n")?;
+
+    let mut cmd = s.command();
+    cmd.env("XDG_DATA_HOME", &data_home)
+        .env("MOCK_BACKEND_DESTROY_MARKER", &marker)
+        .args([
+            "setup",
+            "--config",
+            "test.toml",
+            "--rosetta",
+            "--model",
+            model_file.to_str().ok_or("utf8")?,
+            "--backend-lib",
+            so_path.to_str().ok_or("utf8")?,
+            "--backend-symbol",
+            "mock_open_fail_wsig",
+            "--models-dir",
+            models_dir.to_str().ok_or("utf8")?,
+        ]);
+    let out = cmd.output()?;
+    let text = output(&out);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "setup --rosetta early wsig error must exit cleanly with code 1 (not SIGSEGV): {:?}\n{text}",
+        out.status
+    );
+    assert!(
+        !text.trim().is_empty(),
+        "expected error message on stderr/stdout for failing wsig"
+    );
+    let trace = fs::read_to_string(&marker)?;
+    let lines: Vec<&str> = trace.lines().collect();
+    assert_eq!(
+        lines,
+        vec!["destroy", "dtor"],
+        "vtable.destroy MUST execute before dlclose destructor on early `?` error: {lines:?}"
+    );
     Ok(())
 }

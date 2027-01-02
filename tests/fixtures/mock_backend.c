@@ -561,6 +561,38 @@ int32_t mock_open_fail_status(const char *model_path,
     return FOVEA_KV_ERR_IO;
 }
 
+static fovea_kv_status_t mock_wsig_fail(void *raw,
+                                        const int32_t *ids,
+                                        size_t n,
+                                        uint32_t layer,
+                                        bool early_abort,
+                                        uint32_t k,
+                                        float *out,
+                                        size_t width) {
+    (void)raw;
+    (void)ids;
+    (void)n;
+    (void)layer;
+    (void)early_abort;
+    (void)k;
+    (void)out;
+    (void)width;
+    return FOVEA_KV_ERR_IO;
+}
+
+int32_t mock_open_fail_wsig(const char *model_path,
+                            const fovea_kv_config_t *cfg,
+                            fovea_kv_backend_v1_t *out_vtable,
+                            void **out_ctx,
+                            char *err_buf,
+                            size_t err_cap) {
+    int32_t rc = anamnesis_backend_open_v1(model_path, cfg, out_vtable, out_ctx, err_buf, err_cap);
+    if (rc == FOVEA_KV_OK) {
+        out_vtable->wsig = mock_wsig_fail;
+    }
+    return rc;
+}
+
 int32_t mock_open_null_ctx(const char *model_path,
                            const fovea_kv_config_t *cfg,
                            fovea_kv_backend_v1_t *out_vtable,

@@ -204,6 +204,7 @@ pub struct Engine {
     pub opts: Options,
     pub tap: Option<Tap>,
     assistant_prefix: &'static str,
+    last_sink_text: Option<String>,
     delta: i32,
     nope: bool,
 }
@@ -288,11 +289,25 @@ impl Engine {
         cfg.band0_sink_cap = opts.ctx;
         cfg.threads = opts.threads;
         cfg.band1_max_slots = if opts.loom { 16 } else { 3 };
+        let explicit_profile = std::env::var_os("FOVEA_KV_PROFILE").is_some_and(|s| !s.is_empty());
         let delta = if using_backend_lib {
             0
         } else {
             profile::apply(&mut cfg, &opts.profiles_dir)?
         };
+        if let Some(layer) = opts.wsig_layer {
+            cfg.wsig_layer = i32::try_from(layer).map_err(|_| "wsig_layer out of range")?;
+        } else if !using_backend_lib && !explicit_profile {
+            // Prefer lower-spine semantic depth (~33%) when no explicit profile or layer override is set.
+            if let Ok(Some(arch)) = super::tap::metadata_string(&opts.model, "general.architecture") {
+                let key = format!("{arch}.block_count");
+                if let Ok(Some(n_layer)) = super::tap::metadata_u32(&opts.model, &key) {
+                    if n_layer >= 3 {
+                        cfg.wsig_layer = lower_spine_wsig_layer(n_layer);
+                    }
+                }
+            }
+        }
         let mut slot = if let Some(lib_path) = opts.backend_lib.as_deref() {
             let sym = opts
                 .backend_symbol
@@ -330,19 +345,25 @@ impl Engine {
         }
         if let Some(lib_path) = slot.plugin_path() {
             eprintln!(
-                "[model] {} backend={} backend_lib={} open_nvidia_fds={fds}",
+                "[model] {} backend={} backend_lib={} wsig=L{} open_nvidia_fds={fds}",
                 super::ui::safe(&opts.model),
                 super::ui::safe(&backend_name),
-                super::ui::path(lib_path)
+                super::ui::path(lib_path),
+                slot.kv().model_info()?.resolved_wsig_layer
             );
         } else {
             eprintln!(
-                "[model] {} open_nvidia_fds={fds}",
-                super::ui::safe(&opts.model)
+                "[model] {} wsig=L{} open_nvidia_fds={fds}",
+                super::ui::safe(&opts.model),
+                slot.kv().model_info()?.resolved_wsig_layer
             );
         }
-        slot.kv_mut().set_sinks_text(&sink(&opts.system, opts.python))?;
-        let mut lib = Library::default();
+        let initial_sink = sink(&opts.system, opts.python);
+        slot.kv_mut().set_sinks_text(&initial_sink)?;
+        let mut lib = Library {
+            hybrid_lexical: opts.hybrid_lexical,
+            ..Default::default()
+        };
         for dir in &opts.index {
             lib.index(slot.kv_mut(), Path::new(dir))?;
         }
@@ -388,6 +409,7 @@ impl Engine {
             tab_pointers: BTreeMap::new(),
             sources: Vec::new(),
             assistant_prefix,
+            last_sink_text: Some(initial_sink),
             kv,
             _backend_lib,
             lib,
@@ -396,6 +418,11 @@ impl Engine {
             delta,
             nope,
         })
+    }
+    pub fn clear_pool(&mut self) -> Result<()> {
+        self.lib.mounted_pages.clear();
+        self.kv.pool_clear()?;
+        Ok(())
     }
     pub fn turn(
         &mut self,
@@ -431,7 +458,7 @@ impl Engine {
     ) -> Result<(Answer, GateReport)> {
         let res = self.generate(messages, tools, budget, Some(gate), emit);
         let reset = self.kv.stream_reset();
-        let clear = self.kv.pool_clear();
+        let clear = self.clear_pool();
         let (answer, report) = match res {
             Ok(v) => v,
             Err(err) => {
@@ -457,7 +484,7 @@ impl Engine {
     ) -> Result<RawCompletion> {
         let res = self.complete_raw_inner(req, gate, &mut emit);
         let reset = self.kv.stream_reset();
-        let clear = self.kv.pool_clear();
+        let clear = self.clear_pool();
         let out = match res {
             Ok(v) => v,
             Err(err) => {
@@ -481,7 +508,7 @@ impl Engine {
         emit: &mut impl FnMut(usize, &str, &[StepLogprob], Option<&'static str>) -> Result<()>,
     ) -> Result<RawCompletion> {
         self.kv.stream_reset()?;
-        self.kv.pool_clear()?;
+        self.clear_pool()?;
         let arch = self.kv.arch_info()?;
         let swa_window = self.kv.swa_info().unwrap_or(0);
         let sink_sensitive = is_sink_sensitive(
@@ -510,14 +537,18 @@ impl Engine {
         // share a minimal neutral sink between Band-1 encoding and Band-2 so
         // prefix_len=0 never promotes `[` to a colliding position-0 attention sink.
         let mut sink_len = if sink_sensitive && may_mount {
-            self.kv.set_sinks_text(NEUTRAL_RAW_SINK)?
+            let txt = NEUTRAL_RAW_SINK.to_owned();
+            self.last_sink_text = Some(txt.clone());
+            self.kv.set_sinks_text(&txt)?
         } else {
+            self.last_sink_text = Some(String::new());
             self.kv.set_sinks_text("")?
         };
         let gated = self
             .lib
             .mount_gated(&mut self.kv, &req.prompt, self.delta, self.nope, gate)?;
         if sink_len > 0 && gated.mount.skipped {
+            self.last_sink_text = Some(String::new());
             sink_len = self.kv.set_sinks_text("")?;
         }
         let prompt_tokens =
@@ -696,6 +727,7 @@ impl Engine {
             .ok_or("missing gate report for direct-paged completion")?;
         if plan.hops.is_empty() {
             // 0-mount silence guard: keep raw completion unwrapped and run 1 closed-book pass.
+            self.last_sink_text = Some(String::new());
             let sink_len = self.kv.set_sinks_text("")?;
             let prompt_tokens =
                 u64::from(sink_len) + self.kv.tokenize(&req.prompt, false)?.len() as u64;
@@ -723,6 +755,7 @@ impl Engine {
             });
         }
         let sink_text = raw_direct_paging_sink(sink_sensitive);
+        self.last_sink_text = Some(sink_text.clone());
         let sink_len = self.kv.set_sinks_text(&sink_text)?;
         let hop_prompt_tokens =
             u64::from(sink_len) + self.kv.tokenize(&req.prompt, false)?.len() as u64;
@@ -736,7 +769,7 @@ impl Engine {
                 }
                 self.kv.stream_reset()?;
                 let swap_start = Instant::now();
-                self.kv.pool_clear()?;
+                self.clear_pool()?;
                 let meta = self.kv.pool_encode_page(&hop_plan.page_id, framed)?;
                 self.kv
                     .pool_set_state(&hop_plan.page_id, PageMode::Sharp, 0)?;
@@ -762,14 +795,14 @@ impl Engine {
         let (outcome, hop_plans) = match res {
             Ok(v) => v,
             Err(err) => {
-                let _ = self.kv.pool_clear();
+                let _ = self.clear_pool();
                 self.last_pages.clear();
                 self.last_paging = None;
                 return Err(err);
             }
         };
         if !outcome.answered {
-            let _ = self.kv.pool_clear();
+            let _ = self.clear_pool();
         }
         let chosen_idx = outcome
             .winning_hop
@@ -830,6 +863,7 @@ impl Engine {
             us: total_op_us.round().max(0.0) as u128,
             void: plan.void_score,
             skipped: false,
+            ..Default::default()
         };
         Ok(RawCompletion {
             choices: vec![win_choice],
@@ -897,24 +931,99 @@ impl Engine {
         // A1-B1: When an active tab bookmark matches the pinned pointer (from /up, /down,
         // /tab, /back, or /mount), serve that exact verified viewport slice instead of
         // re-anchoring via self.lib.mount(..., hint = None) and overwriting Band-1.
+        let desired_sink = sink(&system, local_python);
         if gate.is_none() {
             if let Some(pin_id) = self.lib.pin.clone() {
                 if let Some(active) = self.tabs.active().cloned() {
                     if self.tab_pointers.get(&active.session_id) == Some(&pin_id) {
                         let mount_start = Instant::now();
-                        let (framed, page_id, label, updated, _) =
+                        let mut refreshed_pages = Vec::new();
+                        let (framed, page_id, label, updated, effective_pin) =
                             match self.prepare_verified_tab_slice(&active.session_id) {
                                 Ok(v) => v,
+                                Err(err)
+                                    if matches!(
+                                        err.downcast_ref::<anamnesis_v2::Error>(),
+                                        Some(anamnesis_v2::Error::PointerStale { .. })
+                                    ) =>
+                                {
+                                    let refreshed =
+                                        match self.lib.refresh_stale_pointer(&mut self.kv, &pin_id) {
+                                            Ok(Some(r)) => r,
+                                            Ok(None) => {
+                                                let _ = self.clear_pool();
+                                                return Err(err);
+                                            }
+                                            Err(re) => {
+                                                let _ = self.clear_pool();
+                                                return Err(re);
+                                            }
+                                        };
+                                    let super::catalog::RefreshedPointer(new_id, rel, _, _) =
+                                        refreshed;
+                                    refreshed_pages.push(format!("{}:{rel}", new_id.pack_id));
+                                    self.tab_pointers
+                                        .insert(active.session_id.clone(), new_id.clone());
+                                    self.lib.pin = Some(new_id);
+                                    match self.prepare_verified_tab_slice(&active.session_id) {
+                                        Ok(v) => v,
+                                        Err(e2) => {
+                                            let _ = self.clear_pool();
+                                            return Err(e2);
+                                        }
+                                    }
+                                }
                                 Err(err) => {
-                                    // A2-L2: evict any pre-tamper Band-1 page on mid-turn error.
-                                    let _ = self.kv.pool_clear();
+                                    let _ = self.clear_pool();
                                     return Err(err);
                                 }
                             };
                         self.kv.stream_reset()?;
-                        self.kv.pool_clear()?;
-                        let sink_len = self.kv.set_sinks_text(&sink(&system, local_python))?;
-                        let meta = self.kv.pool_encode_page(&page_id, &framed)?;
+                        let sink_len = if self.last_sink_text.as_deref()
+                            == Some(desired_sink.as_str())
+                        {
+                            self.kv.tokenize(&desired_sink, false)?.len() as u32
+                        } else {
+                            self.clear_pool()?;
+                            let n = self.kv.set_sinks_text(&desired_sink)?;
+                            self.last_sink_text = Some(desired_sink.clone());
+                            n
+                        };
+                        let to_evict: Vec<String> = self
+                            .lib
+                            .mounted_pages
+                            .keys()
+                            .filter(|pid| *pid != &page_id)
+                            .cloned()
+                            .collect();
+                        for old_pid in to_evict {
+                            let _ = self.kv.pool_evict(&old_pid);
+                            self.lib.mounted_pages.remove(&old_pid);
+                        }
+                        let digest = anamnesis_v2::sha256_bytes(framed.as_bytes());
+                        let (n_tokens, reused) = if let Some(&(_, cached_tokens)) = self
+                            .lib
+                            .mounted_pages
+                            .get(&page_id)
+                            .filter(|(h, _)| *h == digest)
+                        {
+                            if self.kv.pool_get_page_meta(&page_id).is_ok() {
+                                (cached_tokens, 1usize)
+                            } else {
+                                let meta = self.kv.pool_encode_page(&page_id, &framed)?;
+                                self.lib
+                                    .mounted_pages
+                                    .insert(page_id.clone(), (digest, meta.n_tokens));
+                                (meta.n_tokens, 0usize)
+                            }
+                        } else {
+                            let _ = self.kv.pool_evict(&page_id);
+                            let meta = self.kv.pool_encode_page(&page_id, &framed)?;
+                            self.lib
+                                .mounted_pages
+                                .insert(page_id.clone(), (digest, meta.n_tokens));
+                            (meta.n_tokens, 0usize)
+                        };
                         self.kv.pool_set_state(&page_id, PageMode::Sharp, 0)?;
                         let mount_us = mount_start.elapsed().as_micros();
                         let _ = self.tabs.update_active_span(
@@ -923,9 +1032,11 @@ impl Engine {
                             updated.line_span,
                         );
                         let mount = Mounts {
-                            pages: vec![format!("{}:{label}@SHARP", pin_id.pack_id)],
+                            pages: vec![format!("{}:{label}@SHARP", effective_pin.pack_id)],
                             ids: vec![page_id],
-                            saved: meta.n_tokens,
+                            saved: n_tokens,
+                            reused,
+                            refreshed: refreshed_pages,
                             us: mount_us,
                             void: 0.0,
                             skipped: false,
@@ -949,8 +1060,16 @@ impl Engine {
             }
         }
         self.kv.stream_reset()?;
-        self.kv.pool_clear()?;
-        let sink_len = self.kv.set_sinks_text(&sink(&system, local_python))?;
+        let sink_len = if gate.is_none()
+            && self.last_sink_text.as_deref() == Some(desired_sink.as_str())
+        {
+            self.kv.tokenize(&desired_sink, false)?.len() as u32
+        } else {
+            self.clear_pool()?;
+            let n = self.kv.set_sinks_text(&desired_sink)?;
+            self.last_sink_text = Some(desired_sink);
+            n
+        };
         let (mount, gate_report) = match gate {
             Some(g) => {
                 let gated = self.lib.mount_gated(&mut self.kv, &q.1, self.delta, self.nope, g)?;
@@ -1084,7 +1203,8 @@ impl Engine {
         if plan.hops.is_empty() {
             // Natural z > min_z silence guard abstained with 0 mounts: run one clean closed-book pass.
             self.kv.stream_reset()?;
-            self.kv.pool_clear()?;
+            self.clear_pool()?;
+            self.last_sink_text = Some(base_sink_text.clone());
             let sink_len = self.kv.set_sinks_text(&base_sink_text)?;
             let (final_text, prompt_tokens, tokens, elapsed, finish) =
                 self.decode_loop(prompt, budget, local_python, sink_len, emit)?;
@@ -1118,8 +1238,9 @@ impl Engine {
         // Condition Band-0 ONCE with the calm refusal contract BEFORE the timed per-hop loop.
         // Callback backends reject set_sinks_text while Band-1 is populated or logits are live (A3-B1).
         self.kv.stream_reset()?;
-        self.kv.pool_clear()?;
+        self.clear_pool()?;
         let paged_sink_text = sink(&direct_paging_system(system), local_python);
+        self.last_sink_text = Some(paged_sink_text.clone());
         let sink_len = self.kv.set_sinks_text(&paged_sink_text)?;
         let mut hop_meta: Vec<(u32, u64, u64, Duration, &'static str, String)> = Vec::new();
         let res = execute_direct_paging_hops(
@@ -1131,8 +1252,8 @@ impl Engine {
                 }
                 self.kv.stream_reset()?;
                 let swap_start = Instant::now();
-                self.kv.pool_clear()?;
-                // Mount #368's calm lowercase framed viewport directly (no ALL-CAPS ANAMNESIS_PAGE).
+                self.clear_pool()?;
+                // Mount calm lowercase framed viewport directly without wrapper header.
                 let meta = self.kv.pool_encode_page(&hop_plan.page_id, framed)?;
                 self.kv
                     .pool_set_state(&hop_plan.page_id, PageMode::Sharp, 0)?;
@@ -1154,14 +1275,14 @@ impl Engine {
         let (outcome, hop_plans) = match res {
             Ok(v) => v,
             Err(err) => {
-                let _ = self.kv.pool_clear();
+                let _ = self.clear_pool();
                 self.last_pages.clear();
                 self.last_paging = None;
                 return Err(err);
             }
         };
         if !outcome.answered {
-            let _ = self.kv.pool_clear();
+            let _ = self.clear_pool();
         }
         if !outcome.answer.is_empty() {
             emit(&outcome.answer)?;
@@ -1223,6 +1344,7 @@ impl Engine {
             us: total_op_us.round().max(0.0) as u128,
             void: plan.void_score,
             skipped: false,
+            ..Default::default()
         };
         Ok((
             Answer {
@@ -1373,7 +1495,7 @@ impl Engine {
         let (framed, page_id, label, updated, ptr_id) =
             self.prepare_verified_tab_slice(session_id)?;
         self.kv.stream_reset()?;
-        self.kv.pool_clear()?;
+        self.clear_pool()?;
         let _ = self.kv.pool_encode_page(&page_id, &framed)?;
         self.kv.pool_set_state(&page_id, PageMode::Sharp, 0)?;
         self.last_pages = vec![format!("{}:{label}@SHARP", ptr_id.pack_id)];
@@ -1649,6 +1771,10 @@ fn assistant_prefix_from_template(template: &str) -> &'static str {
     }
     PLAIN
 }
+fn lower_spine_wsig_layer(n_layer: u32) -> i32 {
+    (n_layer / 3) as i32
+}
+
 fn sink(system: &str, python: bool) -> String {
     format!(
         "<|im_start|>system\n{system}{}<|im_end|>\n",

@@ -27,6 +27,7 @@ fn request(addr: &str, bytes: &[u8]) -> std::io::Result<String> {
 #[test]
 fn real_http() -> Result<()> {
     let Ok(model) = env::var("ANAMNESIS_TEST_MODEL_06B") else {
+        eprintln!("[SKIPPED: missing model fixture] ANAMNESIS_TEST_MODEL_06B not set");
         return Ok(());
     };
     let docs = env::temp_dir().join(format!("anamnesis-cli-http-{}", std::process::id()));
@@ -368,6 +369,7 @@ fn exercise_controls(addr: &str, dir: &std::path::Path, model: &str) -> Result<(
 #[test]
 fn real_local_python_and_caller_tools() -> Result<()> {
     let Ok(model) = env::var("ANAMNESIS_TEST_MODEL_06B") else {
+        eprintln!("[SKIPPED: missing model fixture] ANAMNESIS_TEST_MODEL_06B not set");
         return Ok(());
     };
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_anamnesis"));
@@ -431,6 +433,7 @@ fn real_local_python_and_caller_tools() -> Result<()> {
 #[test]
 fn real_instruct_repl_calls_python_once_for_arithmetic() -> Result<()> {
     let Ok(model) = env::var("ANAMNESIS_TEST_MODEL_4B") else {
+        eprintln!("[SKIPPED: missing model fixture] ANAMNESIS_TEST_MODEL_4B not set");
         return Ok(());
     };
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_anamnesis"));

@@ -664,15 +664,17 @@ fn run_proof2_for_model(
     };
     let band2_prompt_leaks_answer = prompt.contains("KESTREL-9417");
 
-    let mut gcfg = GenConfig::default();
-    gcfg.max_tokens = 24;
-    gcfg.temperature = 0.0;
-    gcfg.top_p = 1.0;
-    gcfg.seed = 1337;
-    gcfg.stop_seqs = vec!["<|im_end|>".to_string(), "\n".to_string()];
-    gcfg.capture_gaze = true;
-    gcfg.capture_wsig = false;
-    gcfg.capture_eplh = false;
+    let gcfg = GenConfig {
+        max_tokens: 24,
+        temperature: 0.0,
+        top_p: 1.0,
+        seed: 1337,
+        stop_seqs: vec!["<|im_end|>".to_string(), "\n".to_string()],
+        capture_gaze: true,
+        capture_wsig: false,
+        capture_eplh: false,
+        ..Default::default()
+    };
 
     let (placebo_res, _) = eng
         .generate_and_reinforce(&prompt, &gcfg)
@@ -947,14 +949,16 @@ fn run_proof3(artifacts_dir: &Path, model_4b: &Path) -> std::result::Result<(), 
     }
 
     let prompt = "<|im_end|>\n<|im_start|>user\nWhat is the current value of STATION_MERIDIAN_THERMAL_LIMIT_MV? Reply with only the integer.<|im_end|>\n<|im_start|>assistant\n";
-    let mut gcfg = GenConfig::default();
-    gcfg.max_tokens = 16;
-    gcfg.temperature = 0.0;
-    gcfg.seed = 1337;
-    gcfg.stop_seqs = vec!["<|im_end|>".to_string(), "\n".to_string()];
-    gcfg.capture_gaze = true;
-    gcfg.capture_wsig = false;
-    gcfg.capture_eplh = false;
+    let gcfg = GenConfig {
+        max_tokens: 16,
+        temperature: 0.0,
+        seed: 1337,
+        stop_seqs: vec!["<|im_end|>".to_string(), "\n".to_string()],
+        capture_gaze: true,
+        capture_wsig: false,
+        capture_eplh: false,
+        ..Default::default()
+    };
 
     let (before_res, _) = eng
         .generate_and_reinforce(prompt, &gcfg)
@@ -1305,12 +1309,14 @@ fn run_proof4(artifacts_dir: &Path, model_06b: &Path) -> std::result::Result<(),
     let _ = eng
         .recall_and_mount(p_high, MountMode::Sharp, 0)
         .map_err(|e| e.to_string())?;
-    let mut gcfg = GenConfig::default();
-    gcfg.max_tokens = 8;
-    gcfg.temperature = 0.0;
-    gcfg.capture_gaze = true;
-    gcfg.capture_wsig = false;
-    gcfg.capture_eplh = false;
+    let gcfg = GenConfig {
+        max_tokens: 8,
+        temperature: 0.0,
+        capture_gaze: true,
+        capture_wsig: false,
+        capture_eplh: false,
+        ..Default::default()
+    };
     let (_, _) = eng
         .generate_and_reinforce(
             "<|im_start|>user\nWhat is the beacon frequency?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n",

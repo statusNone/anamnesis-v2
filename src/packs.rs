@@ -161,6 +161,9 @@ impl MountedPack {
     pub fn policy(&self) -> &RootPolicy {
         &self.policy
     }
+    pub fn has_lexical(&self) -> bool {
+        self.contributes_terms
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -550,6 +553,7 @@ impl PackCatalog {
             None,
         )
     }
+    #[allow(clippy::too_many_arguments)]
     fn search_selected(
         &self,
         text: &str,

@@ -76,20 +76,15 @@ pub fn is_abstention_response(text: &str) -> bool {
 /// Engine-level pagination policy configured on `EngineConfig`.
 /// Defaults to `PaginatePolicy::Off` so external orchestrators (such as `fovea-os`) own
 /// pagination exclusively without hidden background hops.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum PaginatePolicy {
+    #[default]
     Off,
     Auto {
         max_hops: usize,
         cold_gaze_threshold: f32,
         prefer_adjacent_on_seam: bool,
     },
-}
-
-impl Default for PaginatePolicy {
-    fn default() -> Self {
-        Self::Off
-    }
 }
 
 impl PaginatePolicy {
@@ -1105,9 +1100,12 @@ pub fn format_framed_viewport_with_lines(
 /// Strict refusal detector for direct-answer Band-1 pagination.
 ///
 /// Strips any completed `<think>...</think>` prefix, trims Unicode whitespace and trailing
-/// `.`/`!`, collapses internal Unicode whitespace, lowercases, and matches strictly `"unknown"`
-/// or `"not present"` as the full normalized answer. Sentences such as
-/// `"The unknown port is 8080"` return `false`.
+/// `.`/`!`, collapses internal Unicode whitespace, lowercases, and matches strictly against
+/// known standalone abstention phrasings (such as `"unknown"`, `"not present"`,
+/// `"not mentioned"`, `"not provided"`, `"cannot determine"`, `"no information"`,
+/// `"doesn't mention"`, `"does not contain"`, and close short variants) as the full
+/// normalized answer. Sentences that supply concrete answers or extra clauses such as
+/// `"The unknown port is 8080"` or `"The value is not present in the excerpt."` return `false`.
 pub fn is_refusal_answer(text: &str) -> bool {
     let answer = text
         .rsplit_once("</think>")
@@ -1135,7 +1133,64 @@ pub fn is_refusal_answer(text: &str) -> bool {
             prev_space = false;
         }
     }
-    matches!(normalized.as_str(), "unknown" | "not present")
+    let normalized = normalized
+        .strip_prefix("sorry, ")
+        .or_else(|| normalized.strip_prefix("unfortunately, "))
+        .unwrap_or(normalized.as_str());
+    let normalized = normalized.replace('\u{2019}', "'");
+    matches!(
+        normalized.as_str(),
+        "unknown"
+            | "not present"
+            | "not mentioned"
+            | "not provided"
+            | "not found"
+            | "not stated"
+            | "not specified"
+            | "not available"
+            | "none"
+            | "n/a"
+            | "no information"
+            | "no information available"
+            | "no information provided"
+            | "no information found"
+            | "no mention"
+            | "cannot determine"
+            | "can't determine"
+            | "cannot be determined"
+            | "unable to determine"
+            | "cannot determine from the excerpt"
+            | "can't determine from the excerpt"
+            | "cannot determine from the provided text"
+            | "cannot determine from the context"
+            | "doesn't mention"
+            | "does not mention"
+            | "doesn't mention it"
+            | "does not mention it"
+            | "doesn't contain"
+            | "does not contain"
+            | "doesn't contain it"
+            | "does not contain it"
+            | "doesn't contain the answer"
+            | "does not contain the answer"
+            | "the excerpt doesn't mention it"
+            | "the excerpt does not mention it"
+            | "the excerpt doesn't contain it"
+            | "the excerpt does not contain it"
+            | "the excerpt doesn't contain the answer"
+            | "the excerpt does not contain the answer"
+            | "the provided text does not mention it"
+            | "the provided text doesn't mention it"
+            | "the provided text does not contain it"
+            | "the provided text doesn't contain it"
+            | "not in the excerpt"
+            | "not in excerpt"
+            | "not in the context"
+            | "not in the provided text"
+            | "not in the record"
+            | "i don't know"
+            | "i do not know"
+    )
 }
 
 /// Executes 3-hop cross-session (`S1 -> S2 -> S3`) direct-answer Band-1 pagination.

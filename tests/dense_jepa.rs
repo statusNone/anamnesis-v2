@@ -34,8 +34,10 @@ fn reference_shape(npz: &[u8], name: &str, shape: &[usize]) -> Vec<f32> {
             assert!(header.contains(&format!("'shape': ({dims}{suffix})")));
             assert_eq!(data.len() - offset, shape.iter().product::<usize>() * 4);
             return data[offset..]
-                .chunks_exact(4)
-                .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&b| f32::from_le_bytes(b))
                 .collect();
         }
         pos = name_end + u16_at(pos + 30) + u16_at(pos + 32);
@@ -49,7 +51,7 @@ fn live_dense_parity() {
         env::var_os("ANAMNESIS_TEST_DENSE_JEPA_V2_PATH"),
         env::var_os("ANAMNESIS_TEST_PARITY_NPZ"),
     ) else {
-        eprintln!("Skipping optional dense parity without weights and vectors");
+        eprintln!("[SKIPPED: missing model fixture] ANAMNESIS_TEST_DENSE_JEPA_V2_PATH or ANAMNESIS_TEST_PARITY_NPZ not set");
         return;
     };
     assert_eq!(count_open_nvidia_fds(), 0);
@@ -64,7 +66,12 @@ fn live_dense_parity() {
     let mut max_err = 0.0f32;
     let mut min_cos = 1.0f64;
     let mut times = Vec::new();
-    for (input, expected) in x.chunks_exact(2560).zip(y.chunks_exact(JEPA_DIM)) {
+    for (input, expected) in x
+        .as_chunks::<2560>()
+        .0
+        .iter()
+        .zip(y.as_chunks::<JEPA_DIM>().0.iter())
+    {
         let start = Instant::now();
         let out = proj.project_f32(input).unwrap();
         times.push(start.elapsed());
@@ -224,6 +231,7 @@ fn dense_file_rejects_symlink_fifo_and_device_without_blocking() {
 #[test]
 fn live_maxsim_parity_and_cpu_scan() {
     let Some(root) = env::var_os("ANAMNESIS_TEST_MAXSIM_DIR") else {
+        eprintln!("[SKIPPED: missing model fixture] ANAMNESIS_TEST_MAXSIM_DIR not set");
         return;
     };
     let root = Path::new(&root);
@@ -237,8 +245,10 @@ fn live_maxsim_parity_and_cpu_scan() {
         let inputs = reference_shape(&npz, x, &shape(2560));
         let expected = reference_shape(&npz, y, &shape(512));
         inputs
-            .chunks_exact(2560)
-            .zip(expected.chunks_exact(512))
+            .as_chunks::<2560>()
+            .0
+            .iter()
+            .zip(expected.as_chunks::<512>().0.iter())
             .map(|(input, row)| {
                 let actual = proj.project_f32(input).unwrap();
                 let (mut dot, mut aa, mut bb) = (0., 0., 0.);
@@ -259,7 +269,7 @@ fn live_maxsim_parity_and_cpu_scan() {
     let subs = project("x_sub4.npy", "v31_maxsim_std_ysub4.npy", true);
     let diag = reference_shape(&npz, "v31_maxsim_std_maxsim_diag.npy", &[100]);
     let mut maxsim_err = 0f32;
-    for ((q, anchors), gold) in queries.iter().zip(subs.chunks_exact(4)).zip(diag) {
+    for ((q, anchors), gold) in queries.iter().zip(subs.as_chunks::<4>().0.iter()).zip(diag) {
         let score = anamnesis_v2::maxsim_scores(q, anchors, &[0.; 4], &[4]).unwrap()[0];
         maxsim_err = maxsim_err.max((score - gold).abs());
     }
@@ -268,15 +278,20 @@ fn live_maxsim_parity_and_cpu_scan() {
     let bank = fs::read(root.join("v31_winner_maxsim_30book_bank_f32.npz")).unwrap();
     let queries = reference_shape(&bank, "q_l30_f32.npy", &[40, 2560]);
     let anchors: Vec<[f32; 512]> = reference_shape(&bank, "u_cent.npy", &[21776, 512])
-        .chunks_exact(512)
-        .map(|a| a.try_into().unwrap())
-        .collect();
+        .as_chunks::<512>()
+        .0
+        .to_vec();
     let penalties = reference_shape(&bank, "pen.npy", &[21776]);
     let gold = reference_shape(&bank, "scores_ref.npy", &[40, 5444]);
     let mut times = vec![];
     let mut score_err = 0f32;
     let mut exact = 0;
-    for (x, y) in queries.chunks_exact(2560).zip(gold.chunks_exact(5444)) {
+    for (x, y) in queries
+        .as_chunks::<2560>()
+        .0
+        .iter()
+        .zip(gold.as_chunks::<5444>().0.iter())
+    {
         let q = proj.project_f32(x).unwrap();
         let start = Instant::now();
         let scores = anamnesis_v2::maxsim_scores(&q, &anchors, &penalties, &[4; 5444]).unwrap();

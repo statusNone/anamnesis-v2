@@ -115,6 +115,14 @@ pub fn display(cmd: &str, v: &J, color: bool) {
             }
         }
         "find" => {
+            if let Some(refreshed) = v
+                .get("refreshed")
+                .and_then(J::as_array)
+                .filter(|a| !a.is_empty())
+            {
+                let names = refreshed.iter().map(show).collect::<Vec<_>>().join(", ");
+                println!("  ↻ refreshed {names}");
+            }
             println!(
                 "  void {} · {}",
                 format_args!(

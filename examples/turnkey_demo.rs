@@ -104,26 +104,20 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("expected stale revision".into());
     }
     let refresh = engine
-        .refresh_if_stale(id, true)?
+        .refresh_if_stale(id, false)?
         .ok_or("missing revision")?;
-    let old = engine.fovea().pool_get_page_meta(
-        refresh
-            .old_bokeh_page_id
-            .as_ref()
-            .ok_or("missing history")?,
-    )?;
-    let new = engine.fovea().pool_get_page_meta(&refresh.new_page_id)?;
-    if old.mode != PageMode::Bokeh
-        || old.rope_delta != engine.bokeh_delta()
-        || new.mode != PageMode::Sharp
-        || new.rope_delta != 0
+    if refresh.old_bokeh_page_id.is_some()
+        || engine.fovea().pool_get_page_meta(&id.to_page_id()).is_ok()
     {
+        return Err("superseded page was not evicted".into());
+    }
+    let new = engine.fovea().pool_get_page_meta(&refresh.new_page_id)?;
+    if new.mode != PageMode::Sharp || new.rope_delta != 0 {
         return Err("unexpected page placement".into());
     }
     println!(
-        "  Stale ({:.2} µs), old BOKEH +{}, current SHARP +0",
+        "  Stale ({:.2} µs), superseded page evicted, current SHARP +0",
         stale.elapsed_us(),
-        old.rope_delta
     );
     ask(&mut engine, &generation, NEW)?;
     println!("5. SatGate evidence (BM25 and deterministic text sketches)");

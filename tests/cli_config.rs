@@ -91,6 +91,7 @@ fn discovery_and_resolution() -> Result<()> {
 #[test]
 fn cpu_profile_lifecycle() -> Result<()> {
     let Ok(model) = std::env::var("ANAMNESIS_TEST_MODEL_06B") else {
+        eprintln!("[SKIPPED: missing model fixture] ANAMNESIS_TEST_MODEL_06B not set");
         return Ok(());
     };
     let s = Sandbox::new()?;

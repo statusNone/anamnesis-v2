@@ -944,6 +944,11 @@ fn handle(
         ("void_score".into(), J::num(a.mount.void.into())),
         ("skipped".into(), J::Bool(a.mount.skipped)),
         ("band2_tokens_saved".into(), J::uint(a.mount.saved.into())),
+        ("reused_pages".into(), J::uint(a.mount.reused as u64)),
+        (
+            "refreshed_pages".into(),
+            J::arr(a.mount.refreshed.iter().map(J::str).collect()),
+        ),
         ("tok_per_sec".into(), J::num(a.speed)),
     ];
     if let Some(p) = &a.paging {

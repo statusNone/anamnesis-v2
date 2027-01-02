@@ -76,6 +76,9 @@ anamnesis repl|serve [--model <path-or-name>] [options]
   --direct-paging     Enable 3-hop cross-session direct-answer Band-1 pagination (chat/REPL & /v1/completions n=1)
   --no-direct-paging  Disable direct-answer pagination (overrides [pagination].enabled)
   --max-hops <n>      Override [pagination].max_hops (1..=16, default 3)
+  --hybrid-lexical    Opt in to dense+lexical candidate union before shortlisting (default off)
+  --no-hybrid-lexical Force pure model-driven candidate selection (overrides [retrieval].hybrid_lexical)
+  --wsig-layer <n>    Override signature tap layer depth (default ~33% lower spine without explicit profile)
   --help, --version
 CPU calibration profiles are cached. Set FOVEA_KV_PROFILE to select an explicit profile.";
 const COMMANDS: &str = "◈ anamnesis · commands
@@ -112,6 +115,8 @@ struct Options {
     loom: bool,
     direct_paging: bool,
     direct_paging_cfg: anamnesis_v2::DirectPagingConfig,
+    hybrid_lexical: bool,
+    wsig_layer: Option<u32>,
 }
 pub(crate) fn resolve_model_for_backend(
     config: &config::Config,
@@ -195,6 +200,8 @@ fn run() -> Result<()> {
     let mut loom_override = None;
     let mut direct_paging_override = None;
     let mut max_hops_override = None;
+    let mut hybrid_lexical_override = None;
+    let mut wsig_layer_override = None;
     let mut backend_lib_override = None;
     let mut backend_symbol_override = None;
     let mut loops_override = None;
@@ -225,6 +232,8 @@ fn run() -> Result<()> {
         loom: false,
         direct_paging: false,
         direct_paging_cfg: anamnesis_v2::DirectPagingConfig::default(),
+        hybrid_lexical: false,
+        wsig_layer: None,
     };
     while let Some(arg) = args.next() {
         let mut value = || {
@@ -263,6 +272,9 @@ fn run() -> Result<()> {
             "--direct-paging" => direct_paging_override = Some(true),
             "--no-direct-paging" => direct_paging_override = Some(false),
             "--max-hops" => max_hops_override = Some(value()?.parse::<usize>()?),
+            "--hybrid-lexical" => hybrid_lexical_override = Some(true),
+            "--no-hybrid-lexical" => hybrid_lexical_override = Some(false),
+            "--wsig-layer" => wsig_layer_override = Some(value()?.parse::<u32>()?),
             "--bind" if cmd == "serve" => o.bind = value()?,
             "--python" => o.python = true,
             "--nope" => o.nope = true,
@@ -309,6 +321,8 @@ fn run() -> Result<()> {
     o.loom = cmd == "serve" && loom_override.unwrap_or(config.loom);
     o.direct_paging = direct_paging_override.unwrap_or(config.pagination_enabled);
     o.direct_paging_cfg = config.pagination;
+    o.hybrid_lexical = hybrid_lexical_override.unwrap_or(config.hybrid_lexical);
+    o.wsig_layer = wsig_layer_override;
     if let Some(hops) = max_hops_override {
         o.direct_paging_cfg.max_hops = hops;
     }
@@ -438,7 +452,7 @@ fn repl(e: &mut Engine, config: &mut config::Config) -> Result<()> {
                 }
                 "/clear" => {
                     e.kv.stream_reset()?;
-                    e.kv.pool_clear()?;
+                    e.clear_pool()?;
                     e.lib.pin = None;
                     e.clear_tabs();
                     history.clear();
@@ -650,8 +664,26 @@ fn repl(e: &mut Engine, config: &mut config::Config) -> Result<()> {
                         .as_ref()
                         .map(|p| format!("  ·  hops {}/{}", p.hops.len(), p.max_hops))
                         .unwrap_or_default();
+                    let warm_note = if a.mount.reused > 0 {
+                        format!("  ·  warm={}", a.mount.reused)
+                    } else {
+                        String::new()
+                    };
+                    let refresh_note = if !a.mount.refreshed.is_empty() {
+                        format!(
+                            "  ·  refreshed={}",
+                            a.mount
+                                .refreshed
+                                .iter()
+                                .map(|s| ui::safe(s))
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        )
+                    } else {
+                        String::new()
+                    };
                     let bar = format!(
-                        "[band1] {focus}{hop_note}  ·  {} µs  ·  void {:.3}  ·  {:.1} tok/s  ·  saved={}t",
+                        "[band1] {focus}{hop_note}{warm_note}{refresh_note}  ·  {} µs  ·  void {:.3}  ·  {:.1} tok/s  ·  saved={}t",
                         a.mount.us, a.mount.void, a.speed, a.mount.saved
                     );
                     if stderr_color {

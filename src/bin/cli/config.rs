@@ -25,6 +25,7 @@ pub struct Config {
     pub pagination: DirectPagingConfig,
     pub bank_file: Option<PathBuf>,
     pub bank_default: Option<String>,
+    pub hybrid_lexical: bool,
     pub gates: BTreeMap<String, toml::GateSettings>,
 }
 
@@ -192,6 +193,10 @@ impl Config {
                 (file, default)
             }
         };
+        let hybrid_lexical = settings
+            .retrieval
+            .and_then(|r| r.hybrid_lexical)
+            .unwrap_or(false);
         for (name, gate) in &settings.gates {
             loom::validate_gate_name(name)
                 .and_then(|()| loom::MemoryGate::from_settings(gate).map(|_| ()).map_err(|e| e.to_string()))
@@ -212,6 +217,7 @@ impl Config {
             pagination,
             bank_file,
             bank_default,
+            hybrid_lexical,
             gates: settings.gates,
         })
     }

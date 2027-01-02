@@ -137,6 +137,7 @@ fn independent_channels_and_portable_packs() -> Result<()> {
 #[test]
 fn live_ingest_and_capture_into_realized_sidecar() -> Result<()> {
     let Ok(model) = std::env::var("ANAMNESIS_TEST_MODEL_06B") else {
+        eprintln!("[SKIPPED: missing model fixture] ANAMNESIS_TEST_MODEL_06B not set");
         return Ok(());
     };
     for (i, ingest) in [

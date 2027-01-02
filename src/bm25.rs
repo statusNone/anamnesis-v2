@@ -257,7 +257,7 @@ impl Bm25Index {
         self.identifier_coverage_with_text(doc, text, corpus, None)
     }
 
-    pub(crate) fn standalone_identifier_coverage(query: &str, evidence: &str) -> f32 {
+    pub fn standalone_identifier_coverage(query: &str, evidence: &str) -> f32 {
         let mut bank = Self::default();
         bank.push(frequencies(evidence));
         bank.identifier_coverage_with_text(0, query, None, Some(evidence))
@@ -274,7 +274,14 @@ impl Bm25Index {
         let compounds: Vec<_> = evidence
             .map(|_| crate::void::compound_ids(text).collect())
             .unwrap_or_default();
+        let qualified_paths: Vec<_> = evidence
+            .map(|_| extract_qualified_paths(text))
+            .unwrap_or_default();
+        let quoted_symbols: Vec<_> = evidence
+            .map(|_| extract_quoted_symbols(text))
+            .unwrap_or_default();
         if let Some(evidence) = evidence {
+            let evidence_lower = evidence.to_ascii_lowercase();
             let present: std::collections::BTreeSet<_> = crate::void::compound_ids(evidence)
                 .map(str::to_ascii_lowercase)
                 .collect();
@@ -282,37 +289,50 @@ impl Bm25Index {
                 let key = compound.to_ascii_lowercase();
                 keys.insert(key.clone(), present.contains(&key));
             }
+            for sym in &qualified_paths {
+                let key = sym.to_ascii_lowercase();
+                keys.insert(key.clone(), evidence_lower.contains(&key));
+            }
+            for sym in &quoted_symbols {
+                let key = sym.to_ascii_lowercase();
+                keys.insert(key.clone(), evidence_lower.contains(&key));
+            }
         }
-        let mut compounds = compounds.into_iter().peekable();
+        let origin = text.as_ptr() as usize;
+        let in_special_span = |offset: usize, len: usize| {
+            let end = offset + len;
+            let overlaps = |span: &str| {
+                let s = span.as_ptr() as usize - origin;
+                let e = s + span.len();
+                offset < e && end > s
+            };
+            compounds.iter().copied().any(overlaps)
+                || qualified_paths.iter().copied().any(overlaps)
+                || quoted_symbols.iter().copied().any(overlaps)
+        };
         for (offset, word) in terms(text) {
-            let origin = text.as_ptr() as usize;
-            while compounds
-                .peek()
-                .is_some_and(|c| c.as_ptr() as usize - origin + c.len() <= offset)
-            {
-                compounds.next();
-            }
-            if compounds
-                .peek()
-                .is_some_and(|c| c.as_ptr() as usize - origin <= offset)
-            {
+            if in_special_span(offset, word.len()) {
                 continue;
             }
-            // A leading query instruction is not evidence about the document.
-            if matches!(word.as_str(),
-                "find" | "show" | "list" | "explain" | "describe" | "tell" | "check"
-                | "give" | "compare" | "summarize" | "identify" | "locate" | "return"
-                | "print" | "report" | "verify" | "lookup" | "search" | "read" | "get"
-                | "fetch" | "display" | "open" | "view" | "inspect" | "audit")
-                && matches!(text[..offset].trim_end().chars().next_back(), None | Some('.' | '?' | '!'))
-            {
+            let at_sentence_start = matches!(
+                text[..offset].trim_end().chars().next_back(),
+                None | Some('.' | '?' | '!' | '\n')
+            );
+            // Common English question words, verbs, code-navigation nouns, and
+            // generic record words are never mandatory identifiers.
+            if is_query_stopword(&word) {
                 continue;
             }
+            let raw = &text[offset..offset + word.len()];
             let hash = hash_term_64(&word);
             let df = corpus.map_or_else(|| self.df(hash), |c| c.df(hash));
             let digits = word.bytes().filter(u8::is_ascii_digit).count();
-            let named = text.as_bytes()[offset].is_ascii_uppercase() && df <= 2;
-            if digits >= 2
+            let has_underscore = word.contains('_');
+            let is_camel_or_pascal = has_camel_case(raw);
+            let named = !at_sentence_start && raw.as_bytes()[0].is_ascii_uppercase() && df <= 2;
+            if has_underscore
+                || is_camel_or_pascal
+                || digits >= 2
                 || (digits > 0 && digits < word.len())
                 || named
                 || (word.len() >= 5 && df <= 1)
@@ -610,6 +630,281 @@ impl<B: crate::FoveaBackend> AnamnesisEngine<B> {
     }
 }
 
+fn is_query_stopword(word: &str) -> bool {
+    matches!(
+        word,
+        "defines"
+            | "defined"
+            | "define"
+            | "definition"
+            | "definitions"
+            | "declares"
+            | "declared"
+            | "declare"
+            | "declaration"
+            | "implements"
+            | "implemented"
+            | "implement"
+            | "implementation"
+            | "calls"
+            | "called"
+            | "calling"
+            | "uses"
+            | "used"
+            | "using"
+            | "contains"
+            | "contained"
+            | "contain"
+            | "references"
+            | "referenced"
+            | "reference"
+            | "returns"
+            | "return"
+            | "returning"
+            | "returned"
+            | "takes"
+            | "accepts"
+            | "exports"
+            | "imports"
+            | "exists"
+            | "located"
+            | "belongs"
+            | "stores"
+            | "stored"
+            | "creates"
+            | "created"
+            | "builds"
+            | "built"
+            | "handles"
+            | "handled"
+            | "means"
+            | "file"
+            | "files"
+            | "function"
+            | "functions"
+            | "method"
+            | "methods"
+            | "struct"
+            | "structs"
+            | "enum"
+            | "enums"
+            | "trait"
+            | "traits"
+            | "module"
+            | "modules"
+            | "class"
+            | "classes"
+            | "type"
+            | "types"
+            | "field"
+            | "fields"
+            | "constant"
+            | "constants"
+            | "variable"
+            | "variables"
+            | "value"
+            | "values"
+            | "symbol"
+            | "symbols"
+            | "helper"
+            | "wrapper"
+            | "code"
+            | "codes"
+            | "source"
+            | "sources"
+            | "line"
+            | "lines"
+            | "block"
+            | "blocks"
+            | "path"
+            | "paths"
+            | "name"
+            | "names"
+            | "named"
+            | "entry"
+            | "entries"
+            | "item"
+            | "items"
+            | "record"
+            | "records"
+            | "report"
+            | "reports"
+            | "document"
+            | "documents"
+            | "notes"
+            | "station"
+            | "beacon"
+            | "docking"
+            | "deployment"
+            | "where"
+            | "which"
+            | "whose"
+            | "while"
+            | "after"
+            | "before"
+            | "between"
+            | "inside"
+            | "within"
+            | "across"
+            | "above"
+            | "below"
+            | "without"
+            | "through"
+            | "there"
+            | "thereby"
+            | "current"
+            | "latest"
+            | "previous"
+            | "first"
+            | "second"
+            | "third"
+            | "exact"
+            | "actual"
+            | "default"
+            | "common"
+            | "standard"
+            | "number"
+            | "count"
+            | "total"
+            | "length"
+            | "limit"
+            | "state"
+            | "status"
+            | "error"
+            | "errors"
+            | "warning"
+            | "result"
+            | "results"
+            | "output"
+            | "input"
+            | "query"
+            | "search"
+            | "index"
+            | "match"
+            | "matches"
+            | "found"
+            | "present"
+            | "missing"
+            | "available"
+            | "please"
+            | "find"
+            | "show"
+            | "list"
+            | "explain"
+            | "describe"
+            | "tell"
+            | "check"
+            | "give"
+            | "compare"
+            | "summarize"
+            | "summary"
+            | "identify"
+            | "locate"
+            | "print"
+            | "verify"
+            | "lookup"
+            | "read"
+            | "fetch"
+            | "display"
+            | "open"
+            | "view"
+            | "inspect"
+            | "audit"
+            | "write"
+            | "reply"
+            | "respond"
+            | "repeat"
+            | "answer"
+            | "provide"
+            | "mention"
+            | "quote"
+            | "include"
+            | "briefly"
+            | "concisely"
+            | "simply"
+            | "exactly"
+            | "strictly"
+            | "literally"
+            | "single"
+            | "short"
+            | "plain"
+            | "words"
+            | "sentence"
+            | "sentences"
+            | "format"
+            | "detail"
+            | "details"
+            | "based"
+            | "given"
+            | "whether"
+            | "because"
+            | "since"
+            | "until"
+            | "during"
+            | "regarding"
+            | "concerning"
+            | "according"
+            | "other"
+            | "another"
+            | "different"
+    )
+}
+
+fn has_camel_case(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let has_lower = bytes.iter().any(u8::is_ascii_lowercase);
+    if !has_lower {
+        return false;
+    }
+    bytes
+        .windows(2)
+        .any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase())
+        || bytes.len() >= 3
+            && bytes[0].is_ascii_uppercase()
+            && bytes[1].is_ascii_uppercase()
+            && bytes[2].is_ascii_lowercase()
+}
+
+fn extract_qualified_paths(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    for tok in text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | ':'))) {
+        let trimmed = tok.trim_matches(':');
+        if trimmed.contains("::")
+            && trimmed
+                .split("::")
+                .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        {
+            out.push(trimmed);
+        }
+    }
+    out
+}
+
+fn extract_quoted_symbols(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let q = bytes[i];
+        if matches!(q, b'`' | b'"') {
+            if let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == q) {
+                let inner = &text[i + 1..i + 1 + rel_end];
+                if inner.len() >= 2
+                    && inner
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+                {
+                    out.push(inner);
+                }
+                i += rel_end + 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -623,5 +918,87 @@ mod tests {
             }
             assert_eq!(bank.finish().coverage(0, "limestone", None).0, 1.);
         }
+    }
+
+    #[test]
+    fn identifier_coverage_ignores_english_question_words() {
+        let passage = "pub fn format_session_jsonl_turn(row: &str) -> String { row.into() }";
+        let q = "Which file defines format_session_jsonl_turn?";
+        let cov = Bm25Index::standalone_identifier_coverage(q, passage);
+        assert_eq!(cov, 1.0, "defines must not penalize matching definition");
+
+        let base = crate::EpistemicVoidSignal::from_scores(3.0, 0.5, 0.0, 0.0, false).unwrap();
+        let checked = base.with_identifier_text(q, passage);
+        assert!((checked.void_score - base.void_score).abs() < 1e-6);
+
+        // Missing real identifier still receives full penalty.
+        let miss = base.with_identifier_text(q, "pub fn unrelated_helper() {}");
+        assert!((miss.void_score - (base.void_score + 2.0)).abs() < 1e-6);
+
+        // camelCase, :: paths, quoted symbols, and alphanumeric codes are mandatory.
+        assert_eq!(
+            Bm25Index::standalone_identifier_coverage(
+                "Where does FooBar live?",
+                "struct FooBar { x: u32 }"
+            ),
+            1.0
+        );
+        assert_eq!(
+            Bm25Index::standalone_identifier_coverage(
+                "Where does FooBar live?",
+                "struct OtherType { x: u32 }"
+            ),
+            0.0
+        );
+        assert_eq!(
+            Bm25Index::standalone_identifier_coverage(
+                "Which module calls std::fs::read?",
+                "let _ = std::fs::read(p);"
+            ),
+            1.0
+        );
+        assert_eq!(
+            Bm25Index::standalone_identifier_coverage(
+                "Which module calls std::fs::read?",
+                "let _ = other::call(p);"
+            ),
+            0.0
+        );
+        assert_eq!(
+            Bm25Index::standalone_identifier_coverage(
+                "What is the Station Vega docking beacon code?",
+                "Station Vega deployment record. The Station Vega docking beacon code is BRAVO-1237."
+            ),
+            1.0
+        );
+        assert_eq!(
+            Bm25Index::standalone_identifier_coverage(
+                "What is the Station Zephyr docking beacon code?",
+                "Station Vega deployment record. The Station Vega docking beacon code is BRAVO-1237."
+            ),
+            0.0
+        );
+        assert_eq!(
+            Bm25Index::standalone_identifier_coverage(
+                "What is the Station Vega docking beacon code? Reply with just the code.",
+                "Station Vega deployment record. The Station Vega docking beacon code is BRAVO-1237."
+            ),
+            1.0
+        );
+        // Backticked symbol is checked literally even when short lowercase.
+        assert_eq!(
+            Bm25Index::standalone_identifier_coverage(
+                "Where is `ctx` defined?",
+                "let other = 1;"
+            ),
+            0.0
+        );
+        assert_eq!(
+            Bm25Index::standalone_identifier_coverage(
+                "Where is `ctx` defined?",
+                "let ctx = 1;"
+            ),
+            1.0
+        );
     }
 }

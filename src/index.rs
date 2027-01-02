@@ -102,8 +102,8 @@ pub(crate) fn build_space_entries(
             }
         }
         let inv_m = 1.0 / (m as f64);
-        for d in 0..JEPA_DIM {
-            mu[d] *= inv_m;
+        for m in &mut mu {
+            *m *= inv_m;
         }
         for v in &raw {
             let mut c = [0.0f32; JEPA_DIM];
@@ -210,6 +210,7 @@ pub struct SearchHit {
 #[derive(Debug, Default)]
 pub struct PointerIndex {
     pub(crate) anchors: Option<std::sync::Arc<crate::SubAnchorSidecar>>,
+    pub(crate) live_anchors: Option<std::sync::Arc<crate::LiveAnchorBank>>,
     pub realized: crate::RealizedConceptSidecar,
     pub lineage: crate::TemporalLineage,
     records: Vec<PointerRecord>,
@@ -224,6 +225,7 @@ impl Clone for PointerIndex {
         Self {
             records: self.records.clone(),
             anchors: self.anchors.clone(),
+            live_anchors: self.live_anchors.clone(),
             realized: self.realized.clone(),
             lineage: self.lineage.clone(),
             by_id: self.by_id.clone(),
@@ -381,10 +383,10 @@ impl PointerIndex {
         }
         if s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
             let mut raw = [0u8; 16];
-            for i in 0..16 {
+            for (i, slot) in raw.iter_mut().enumerate() {
                 let hi = hex_nibble(s.as_bytes()[2 * i])?;
                 let lo = hex_nibble(s.as_bytes()[2 * i + 1])?;
-                raw[i] = (hi << 4) | lo;
+                *slot = (hi << 4) | lo;
             }
             let pid = PointerId(raw);
             if self.by_id.contains_key(&pid) {

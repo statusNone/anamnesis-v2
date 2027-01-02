@@ -123,6 +123,7 @@ pub fn execute(e: &mut Engine, c: &Config, cmd: &str, body: &J) -> Result<J> {
             ("turns", J::uint(e.turns)),
             ("python_enabled", J::Bool(e.opts.python)),
             ("loom_enabled", J::Bool(e.opts.loom)),
+            ("hybrid_lexical", J::Bool(e.lib.hybrid_lexical)),
             ("direct_paging_enabled", J::Bool(e.opts.direct_paging)),
             (
                 "pagination",
@@ -205,7 +206,7 @@ pub fn execute(e: &mut Engine, c: &Config, cmd: &str, body: &J) -> Result<J> {
         }
         "find" => {
             let q = string("query")?;
-            let (hits, sig) = e.lib.rank(&mut e.kv, q)?;
+            let (hits, sig, refreshed) = e.lib.rank_with_refresh(&mut e.kv, q)?;
             let skipped = e.lib.pin.is_none()
                 && (hits.is_empty() || sig.is_void(-0.15) || sig.bm25_peak <= 0.);
             let mut rows = Vec::new();
@@ -229,6 +230,10 @@ pub fn execute(e: &mut Engine, c: &Config, cmd: &str, body: &J) -> Result<J> {
                 ("candidates", J::arr(rows)),
                 ("void_score", J::num(sig.void_score.into())),
                 ("skipped", J::Bool(skipped)),
+                (
+                    "refreshed",
+                    J::arr(refreshed.into_iter().map(J::str).collect()),
+                ),
             ])
         }
         "mount" => {
@@ -242,7 +247,7 @@ pub fn execute(e: &mut Engine, c: &Config, cmd: &str, body: &J) -> Result<J> {
         }
         "unmount" => {
             e.kv.stream_reset()?;
-            e.kv.pool_clear()?;
+            e.clear_pool()?;
             e.lib.pin = None;
             obj([("pinned", J::Null)])
         }
@@ -366,7 +371,7 @@ pub fn execute(e: &mut Engine, c: &Config, cmd: &str, body: &J) -> Result<J> {
         "system" => {
             let prompt = string("prompt")?;
             e.kv.stream_reset()?;
-            e.kv.pool_clear()?;
+            e.clear_pool()?;
             e.opts.system = prompt.into();
             obj([("system_prompt", J::str(prompt))])
         }

@@ -426,8 +426,10 @@ fn gate_blocks_generation_and_unmounts_previous_evidence(
     let mut engine = AnamnesisV2Engine::with_backend(cfg, Mock::default())?;
     fs::write(base.join("manual"), "Registry TR-103 hull plating Copper.")?;
     engine.ingest_local_file_rel(ROOT_WORKSPACE, "manual", None, BirthRole::External, false)?;
-    let mut opts = RecallMountOptions::default();
-    opts.void_gate = VoidGatePolicy::Advisory { threshold: 0. };
+    let mut opts = RecallMountOptions {
+        void_gate: VoidGatePolicy::Advisory { threshold: 0. },
+        ..Default::default()
+    };
     let advice = engine.plan_and_mount_with_void("TR-999", 1, &opts)?;
     assert!(advice.void_signal.unwrap().is_likely_void(0.));
     assert!(!advice.void_gated);
@@ -565,9 +567,11 @@ fn invalidation<B: FoveaBackend>(ws: &DiffWorkspace, e: &mut AnamnesisEngine<B>)
             "{op}"
         );
     }
-    let mut gen = GenConfig::default();
-    gen.max_tokens = 1;
-    gen.capture_gaze = true;
+    let gen = GenConfig {
+        max_tokens: 1,
+        capture_gaze: true,
+        ..Default::default()
+    };
     let (result, _) = e.generate_and_reinforce("What is the material?", &gen)?;
     assert!(result.page_gaze.is_empty());
     Ok(())
@@ -600,6 +604,7 @@ fn mock_diff_invalidation() -> TestResult {
 #[test]
 fn live_diff_pressure() -> TestResult {
     let Ok(model) = std::env::var("ANAMNESIS_TEST_MODEL_06B") else {
+        eprintln!("[SKIPPED: missing model fixture] ANAMNESIS_TEST_MODEL_06B not set");
         return Ok(());
     };
     let ws = DiffWorkspace::new("live-pressure");
@@ -612,6 +617,7 @@ fn live_diff_pressure() -> TestResult {
 #[test]
 fn live_diff_invalidation() -> TestResult {
     let Ok(model) = std::env::var("ANAMNESIS_TEST_MODEL_06B") else {
+        eprintln!("[SKIPPED: missing model fixture] ANAMNESIS_TEST_MODEL_06B not set");
         return Ok(());
     };
     let ws = DiffWorkspace::new("live-invalidation");

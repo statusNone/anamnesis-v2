@@ -374,6 +374,7 @@ impl<B: crate::FoveaBackend> AnamnesisV2Engine<B> {
 
     /// Call for each generated step with a fresh latch per answer. Returns true
     /// if this sample inserted an alias. A duplicate still consumes the trigger.
+    #[allow(clippy::too_many_arguments)]
     pub fn capture_recall_step(
         &mut self,
         decision: &mut CaptureDecision,

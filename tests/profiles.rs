@@ -54,6 +54,7 @@ fn profile_symlink_and_fifo() {
 }
 fn live(name: &str, model_var: &str, profile_var: &str, legacy: bool, rope: bool) -> Result<()> {
     let (Ok(model), Some(path)) = (env::var(model_var), env::var_os(profile_var)) else {
+        eprintln!("[SKIPPED: missing model fixture] {model_var} or {profile_var} not set");
         return Ok(());
     };
     let tmp = Scratch::new(name);
@@ -199,6 +200,9 @@ fn live_calibrated_maxsim_alias_rescue() -> std::result::Result<(), Box<dyn std:
         env::var_os("ANAMNESIS_TEST_PROFILE_4B"),
         env::var_os("ANAMNESIS_TEST_MAXSIM_DIR"),
     ) else {
+        eprintln!(
+            "[SKIPPED: missing model fixture] ANAMNESIS_TEST_MODEL_4B / PROFILE_4B / MAXSIM_DIR not set"
+        );
         return Ok(());
     };
     let tmp = Scratch::new("alias");

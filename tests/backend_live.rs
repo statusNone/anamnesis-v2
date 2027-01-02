@@ -39,15 +39,17 @@ fn answer(
     closed: bool,
 ) -> Result<String, Box<dyn std::error::Error>> {
     let driver = engine.fovea_mut();
-    let mut gen = fovea_kv::GenConfig::default();
-    gen.max_tokens = [" Wave.", " Steel."]
-        .iter()
-        .map(|s| driver.tokenize(s, false).map(|v| v.len()))
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .max()
-        .unwrap() as u32
-        + 16;
+    let gen = fovea_kv::GenConfig {
+        max_tokens: [" Wave.", " Steel."]
+            .iter()
+            .map(|s| driver.tokenize(s, false).map(|v| v.len()))
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .max()
+            .unwrap() as u32
+            + 16,
+        ..Default::default()
+    };
     let (res, reinforced) = engine.generate_and_reinforce(QUERY, &gen)?;
     for row in &reinforced {
         let gaze = res

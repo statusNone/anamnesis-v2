@@ -13,6 +13,12 @@ use std::{
     time::Instant,
 };
 const FILE_CAP: u64 = 1 << 20;
+const ANCHOR_WINDOW_TOKENS: usize = 256;
+const SHORTLIST_K: usize = 8;
+const DISPLAY_TOP_K: usize = 4;
+const ADMIT_VOID_THRESHOLD: f32 = -0.15;
+const TEMP_WSIG_PAGE_ID: &str = "__anamnesis_wsig_tmp";
+const MAX_REFRESH_PER_CALL: usize = 8;
 const NOPE_BETA_ERR: &str = "NoPE -beta dimming requires a dimmer-capable backend such as dory2; the loaded backend lacks FOVEA_KV_CAP_NOPE_DIMMER";
 const BOKEH_CAP_ERR: &str =
     "BOKEH focus requires FOVEA_KV_CAP_ROPE_BOKEH or FOVEA_KV_CAP_NOPE_DIMMER";
@@ -83,12 +89,17 @@ pub struct Library {
     pub pin: Option<PackPointerId>,
     pub pack_roots: BTreeMap<String, PathBuf>,
     pub bank_meta: BTreeMap<String, BankMountMeta>,
+    pub hybrid_lexical: bool,
+    pub mounted_pages: BTreeMap<String, ([u8; 32], u32)>,
+    pub pack_anchor_rows: BTreeMap<String, BTreeMap<PointerId, Vec<[f32; JEPA_DIM]>>>,
 }
 #[derive(Default)]
 pub struct Mounts {
     pub pages: Vec<String>,
     pub ids: Vec<String>,
     pub saved: u32,
+    pub reused: usize,
+    pub refreshed: Vec<String>,
     pub us: u128,
     pub void: f32,
     pub skipped: bool,
@@ -108,6 +119,9 @@ pub struct GatedMounts {
     pub mount: Mounts,
     pub report: GateReport,
 }
+
+#[derive(Debug, Clone)]
+pub struct RefreshedPointer(pub PackPointerId, pub String, pub [u8; 32], pub [u8; 32]);
 
 #[derive(Debug, Clone)]
 pub struct DirectPagingHopPlan {
@@ -451,13 +465,225 @@ pub(super) fn record_date(rec: &PointerRecord) -> Option<String> {
     }
 }
 
+fn anchor_token_ranges(total: usize, window: usize, max_anchors: usize) -> Vec<(usize, usize)> {
+    if total == 0 || window == 0 || max_anchors == 0 {
+        return Vec::new();
+    }
+    if total <= window || max_anchors == 1 {
+        return vec![(0, total.min(window))];
+    }
+    if total <= window.saturating_mul(max_anchors) {
+        let mut ranges = Vec::new();
+        let mut start = 0usize;
+        while start < total && ranges.len() < max_anchors {
+            let end = (start + window).min(total);
+            if end - start < 24 && !ranges.is_empty() {
+                if ranges.len() >= 2 {
+                    ranges.pop();
+                }
+                ranges.push((total.saturating_sub(window), total));
+                break;
+            }
+            ranges.push((start, end));
+            start = end;
+        }
+        return ranges;
+    }
+    let span = total - window;
+    (0..max_anchors)
+        .map(|i| {
+            let s = (i * span) / (max_anchors - 1);
+            (s, s + window)
+        })
+        .collect()
+}
+
+fn f16_to_unit_f32(v16: &[u16; JEPA_DIM]) -> [f32; JEPA_DIM] {
+    let mut out = [0.0f32; JEPA_DIM];
+    let mut norm_sq = 0.0f64;
+    for i in 0..JEPA_DIM {
+        let v = f16_to_f32(v16[i]);
+        out[i] = v;
+        norm_sq += f64::from(v) * f64::from(v);
+    }
+    if norm_sq > 1e-12 {
+        let inv = (1.0 / norm_sq.sqrt()) as f32;
+        for x in &mut out {
+            *x *= inv;
+        }
+    }
+    out
+}
+
+fn unit_f32_to_f16(v: &[f32; JEPA_DIM]) -> [u16; JEPA_DIM] {
+    let mut out = [0u16; JEPA_DIM];
+    for i in 0..JEPA_DIM {
+        out[i] = f32_to_f16(v[i]);
+    }
+    out
+}
+
+fn mean_wsig_text(kv: &mut FoveaKv, text: &str) -> Result<Vec<f32>> {
+    let clean = if text.contains('\0') {
+        std::borrow::Cow::Owned(text.replace('\0', " "))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
+    let encoded = kv.pool_encode_page(TEMP_WSIG_PAGE_ID, &clean);
+    match encoded {
+        Ok(_) => {
+            let sig = kv.pool_get_wsig(TEMP_WSIG_PAGE_ID);
+            let _ = kv.pool_evict(TEMP_WSIG_PAGE_ID);
+            Ok(sig?)
+        }
+        Err(err) => {
+            let _ = kv.pool_evict(TEMP_WSIG_PAGE_ID);
+            let ids = kv.tokenize(&clean, false)?;
+            if ids.is_empty() {
+                return Err(err.into());
+            }
+            if err.message.to_ascii_lowercase().contains("unsupport") {
+                Ok(kv.query_wsig(&ids[..ids.len().min(ANCHOR_WINDOW_TOKENS)])?)
+            } else {
+                Err(err.into())
+            }
+        }
+    }
+}
+
 fn signature(kv: &mut FoveaKv, text: &str) -> Result<Option<Vec<f32>>> {
+    require_wsig(kv)?;
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    let ids = kv.tokenize(text, false)?;
+    if ids.is_empty() {
+        return Ok(None);
+    }
+    if ids.len() <= ANCHOR_WINDOW_TOKENS {
+        return Ok(Some(mean_wsig_text(kv, text)?));
+    }
+    let chunk = kv.detokenize(&ids[..ANCHOR_WINDOW_TOKENS])?;
+    if chunk.trim().is_empty() {
+        return Ok(Some(mean_wsig_text(kv, text)?));
+    }
+    Ok(Some(mean_wsig_text(kv, &chunk)?))
+}
+
+fn file_anchors(kv: &mut FoveaKv, text: &str) -> Result<Option<Vec<[f32; JEPA_DIM]>>> {
     require_wsig(kv)?;
     let ids = kv.tokenize(text, false)?;
     if ids.is_empty() {
         return Ok(None);
     }
-    Ok(Some(kv.query_wsig(&ids[..ids.len().min(256)])?))
+    let ranges = anchor_token_ranges(ids.len(), ANCHOR_WINDOW_TOKENS, MAX_LIVE_SUB_ANCHORS);
+    let mut anchors = Vec::with_capacity(ranges.len());
+    if ranges.len() == 1 && ranges[0] == (0, ids.len()) {
+        let wsig = mean_wsig_text(kv, text)?;
+        let projected = project_wsig_to_jepa512(&wsig);
+        anchors.push(f16_to_unit_f32(&projected));
+        return Ok(Some(anchors));
+    }
+    for (s, e) in ranges {
+        let slice = kv.detokenize(&ids[s..e])?;
+        if slice.trim().is_empty() {
+            continue;
+        }
+        let wsig = mean_wsig_text(kv, &slice)?;
+        let projected = project_wsig_to_jepa512(&wsig);
+        anchors.push(f16_to_unit_f32(&projected));
+    }
+    if anchors.is_empty() {
+        let wsig = mean_wsig_text(kv, text)?;
+        let projected = project_wsig_to_jepa512(&wsig);
+        anchors.push(f16_to_unit_f32(&projected));
+    }
+    Ok(Some(anchors))
+}
+
+fn build_live_anchor_bank(
+    index: &PointerIndex,
+    anchor_map: &BTreeMap<PointerId, Vec<[f32; JEPA_DIM]>>,
+) -> Result<Option<LiveAnchorBank>> {
+    let mut rows = Vec::new();
+    for rec in index.records() {
+        if matches!(
+            rec.state,
+            PointerState::Stale { .. } | PointerState::Tombstoned
+        ) {
+            continue;
+        }
+        let Some(row) = anchor_map.get(&rec.pointer_id) else {
+            return Ok(None);
+        };
+        rows.push(row.clone());
+    }
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(LiveAnchorBank::build(
+        index,
+        DETERMINISTIC_PROJECTOR_FP,
+        &rows,
+    )?))
+}
+
+#[derive(Debug)]
+struct StaleHitError {
+    id: PackPointerId,
+    source: Error,
+}
+
+impl std::fmt::Display for StaleHitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.source)
+    }
+}
+
+impl std::error::Error for StaleHitError {}
+
+fn dense_distribution_stats(scores: &[f32]) -> (f32, f32) {
+    if scores.len() < 2 {
+        return (0.0, 0.0);
+    }
+    let mut sorted: Vec<f32> = scores.iter().copied().filter(|x| x.is_finite()).collect();
+    if sorted.len() < 2 {
+        return (0.0, 0.0);
+    }
+    sorted.sort_by(|a, b| b.total_cmp(a));
+    let n = sorted.len() as f64;
+    let mean = sorted.iter().map(|&x| f64::from(x)).sum::<f64>() / n;
+    let var = sorted
+        .iter()
+        .map(|&x| {
+            let d = f64::from(x) - mean;
+            d * d
+        })
+        .sum::<f64>()
+        / n;
+    let std = var.sqrt();
+    let z = if std > 1e-6 {
+        ((f64::from(sorted[0]) - mean) / std) as f32
+    } else {
+        0.0
+    };
+    let margin = sorted[0] - sorted[1];
+    (z, margin)
+}
+
+fn should_admit_candidate(
+    best_cov: f32,
+    signal: &EpistemicVoidSignal,
+    dense_z: f32,
+    dense_margin: f32,
+) -> bool {
+    if best_cov < 0.999 {
+        return false;
+    }
+    if signal.bm25_peak > 0.0 {
+        return !signal.is_void(ADMIT_VOID_THRESHOLD);
+    }
+    dense_z >= 1.5 && dense_margin >= 0.05 && !signal.is_void(ADMIT_VOID_THRESHOLD)
 }
 fn readable<T>(path: &Path, result: std::io::Result<T>) -> std::io::Result<Option<T>> {
     match result {
@@ -671,6 +897,7 @@ impl Library {
         let root = policy.register_root(ROOT_WORKSPACE, root)?;
         let mut dirs = vec![root.clone()];
         let mut index = PointerIndex::new();
+        let mut anchor_map = BTreeMap::new();
         while let Some(dir) = dirs.pop() {
             let entries = if dir == root {
                 fs::read_dir(&dir)?
@@ -728,13 +955,17 @@ impl Library {
                         }
                         Err(e) => return Err(e.into()),
                     };
-                add_record(kv, &mut index, rel, &bytes, hint)?;
+                add_record(kv, &mut index, &mut anchor_map, rel, &bytes, hint)?;
             }
+        }
+        if let Some(bank) = build_live_anchor_bank(&index, &anchor_map)? {
+            index.set_live_anchors(Some(bank));
         }
         let pack_id = self.next();
         self.catalog
             .mount_live_index(pack_id.clone(), &root, index)?;
-        self.pack_roots.insert(pack_id, root);
+        self.pack_roots.insert(pack_id.clone(), root);
+        self.pack_anchor_rows.insert(pack_id, anchor_map);
         Ok(())
     }
     pub fn ingest(&mut self, kv: &mut FoveaKv, path: &Path, dir_only: bool) -> Result<()> {
@@ -759,13 +990,18 @@ impl Library {
         let root = policy.register_root(ROOT_WORKSPACE, root)?;
         let (bytes, hint) = policy.read_all_under_root_bounded(ROOT_WORKSPACE, name, FILE_CAP)?;
         let mut index = PointerIndex::new();
-        if !add_record(kv, &mut index, name, &bytes, hint)? {
+        let mut anchor_map = BTreeMap::new();
+        if !add_record(kv, &mut index, &mut anchor_map, name, &bytes, hint)? {
             return Err("expected non-empty UTF-8 text".into());
+        }
+        if let Some(bank) = build_live_anchor_bank(&index, &anchor_map)? {
+            index.set_live_anchors(Some(bank));
         }
         let pack_id = self.next();
         self.catalog
             .mount_live_index(pack_id.clone(), &root, index)?;
-        self.pack_roots.insert(pack_id, root);
+        self.pack_roots.insert(pack_id.clone(), root);
+        self.pack_anchor_rows.insert(pack_id, anchor_map);
         Ok(())
     }
     pub fn entries(&self) -> Vec<PageEntry> {
@@ -952,10 +1188,11 @@ impl Library {
             blocked_mounts,
         }
     }
-    fn rank_in(
+    fn rank_in_with_mode(
         catalog: &PackCatalog,
         kv: &mut FoveaKv,
         q: &str,
+        hybrid_lexical: bool,
     ) -> Result<(Vec<PackHit>, EpistemicVoidSignal)> {
         let total: usize = catalog.mounted_packs().map(|p| p.index().len()).sum();
         if total == 0 || q.trim().is_empty() {
@@ -964,15 +1201,37 @@ impl Library {
         let Some(v) = signature(kv, q)? else {
             return Ok((Vec::new(), Default::default()));
         };
+        let shortlist_k = SHORTLIST_K.min(total);
         let dense_hits = catalog.search_packs_with_mode(
             q,
             None,
             Some(&v),
             None,
             RetrievalMode::DenseOnly,
-            4,
+            shortlist_k,
         )?;
-        let hits = if !dense_hits.is_empty() {
+        let (dense_z, dense_margin) = {
+            let dense_scores: Vec<f32> = dense_hits.iter().map(|h| h.dense_score).collect();
+            dense_distribution_stats(&dense_scores)
+        };
+        let mut hits = if hybrid_lexical {
+            let mut merged = dense_hits;
+            let mut seen: BTreeSet<PackPointerId> = merged.iter().map(|h| h.id.clone()).collect();
+            let lex_hits = catalog.search_packs_with_mode(
+                q,
+                None,
+                None,
+                None,
+                RetrievalMode::Bm25Only,
+                shortlist_k,
+            )?;
+            for lh in lex_hits {
+                if seen.insert(lh.id.clone()) {
+                    merged.push(lh);
+                }
+            }
+            merged
+        } else if !dense_hits.is_empty() {
             dense_hits
         } else {
             catalog.search_packs_with_mode(
@@ -981,26 +1240,307 @@ impl Library {
                 Some(&v),
                 None,
                 RetrievalMode::Bm25Hybrid,
-                4,
+                shortlist_k,
             )?
         };
-        // SatGate measures query evidence separately from model-driven ranking.
-        let (_, signal) = catalog.search_packs_with_void(q, Some(&v), None, None, 1)?;
-        // Verify local identifiers within the model's bounded shortlist. A
-        // terminal signature alone can favor an unrelated short document.
-        let mut candidates = Vec::new();
-        for hit in hits {
-            let viewport =
-                catalog.materialize_viewport(&hit.id, q, None, ViewportConfig::default())?;
-            let evidence = signal.with_identifier_text(q, &viewport.center_text);
-            candidates.push((hit, evidence));
+        if hits.len() > shortlist_k && !hybrid_lexical {
+            hits.truncate(shortlist_k);
         }
-        candidates.sort_by(|(_, a), (_, b)| a.void_score.total_cmp(&b.void_score));
-        let best = candidates.first().map_or(signal, |(_, score)| *score);
-        Ok((candidates.into_iter().map(|(hit, _)| hit).collect(), best))
+        // SatGate measures query evidence separately from model-driven ranking.
+        let (_, signal) = match catalog.search_packs_with_void(q, Some(&v), None, None, 1) {
+            Ok(v) => v,
+            Err(Error::PointerStale {
+                pointer_id,
+                old_sha256,
+                observed_sha256,
+            }) => {
+                let stale_pack_id = catalog.mounted_packs().find_map(|p| {
+                    p.index()
+                        .records()
+                        .iter()
+                        .find(|r| r.pointer_id.to_hex() == pointer_id)
+                        .map(|r| PackPointerId {
+                            pack_id: p.id().to_owned(),
+                            pointer_id: r.pointer_id,
+                        })
+                });
+                if let Some(id) = stale_pack_id {
+                    return Err(Box::new(StaleHitError {
+                        id,
+                        source: Error::PointerStale {
+                            pointer_id,
+                            old_sha256,
+                            observed_sha256,
+                        },
+                    }));
+                }
+                return Err(Error::PointerStale {
+                    pointer_id,
+                    old_sha256,
+                    observed_sha256,
+                }
+                .into());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        // Verify local identifiers within the bounded shortlist.
+        let mut candidates = Vec::with_capacity(hits.len());
+        for hit in hits {
+            let viewport = match catalog.materialize_viewport(
+                &hit.id,
+                q,
+                None,
+                ViewportConfig::default(),
+            ) {
+                Ok(vp) => vp,
+                Err(source @ Error::PointerStale { .. }) => {
+                    return Err(Box::new(StaleHitError {
+                        id: hit.id,
+                        source,
+                    }));
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let cov = Bm25Index::standalone_identifier_coverage(q, &viewport.center_text);
+            let evidence = signal.with_identifier_text(q, &viewport.center_text);
+            candidates.push((hit, cov, evidence));
+        }
+        candidates.sort_by(|(ha, ca, ea), (hb, cb, eb)| {
+            cb.total_cmp(ca)
+                .then_with(|| ea.void_score.total_cmp(&eb.void_score))
+                .then_with(|| hb.dense_score.total_cmp(&ha.dense_score))
+                .then_with(|| ha.id.cmp(&hb.id))
+        });
+        let (best_cov, mut best_sig) = candidates
+            .first()
+            .map_or((0.0, signal), |(_, cov, sig)| (*cov, *sig));
+        if best_cov >= 0.999 && best_sig.bm25_peak > 0.0 && best_sig.channels_disagree {
+            // Verified identifier match on the winning viewport removes channel-disagreement penalty.
+            if let Ok(recomputed) = EpistemicVoidSignal::from_scores(
+                best_sig.bm25_peak,
+                best_sig.dense_peak,
+                best_sig.z_bm25,
+                best_sig.z_dense,
+                false,
+            ) {
+                best_sig = recomputed;
+            }
+        }
+        if !should_admit_candidate(best_cov, &best_sig, dense_z, dense_margin)
+            && best_sig.void_score < ADMIT_VOID_THRESHOLD
+        {
+            best_sig.void_score = 0.0_f32.max(ADMIT_VOID_THRESHOLD + 0.5);
+            best_sig.presence_score = -best_sig.void_score;
+        }
+        candidates.truncate(DISPLAY_TOP_K);
+        Ok((
+            candidates.into_iter().map(|(hit, _, _)| hit).collect(),
+            best_sig,
+        ))
     }
     pub fn rank(&self, kv: &mut FoveaKv, q: &str) -> Result<(Vec<PackHit>, EpistemicVoidSignal)> {
-        Self::rank_in(&self.catalog, kv, q)
+        Self::rank_in_with_mode(&self.catalog, kv, q, self.hybrid_lexical)
+    }
+
+    pub fn refresh_stale_pointer(
+        &mut self,
+        kv: &mut FoveaKv,
+        id: &PackPointerId,
+    ) -> Result<Option<RefreshedPointer>> {
+        let old_page_id = format!("{}_{}", id.pack_id, id.pointer_id.to_hex());
+        let pack = self
+            .catalog
+            .pack(&id.pack_id)
+            .ok_or_else(|| Error::NotFound(id.pack_id.clone()))?;
+        let old_rec = pack
+            .index()
+            .get(&id.pointer_id)
+            .cloned()
+            .ok_or_else(|| Error::NotFound(id.pointer_id.to_hex()))?;
+        let SourceRef::LocalFile {
+            root_id,
+            rel_path,
+            byte_start,
+            byte_end,
+            whole_file,
+            ..
+        } = &old_rec.source
+        else {
+            let _ = kv.pool_evict(&old_page_id);
+            self.mounted_pages.remove(&old_page_id);
+            return Ok(None);
+        };
+        let pack_root = self
+            .pack_roots
+            .get(&id.pack_id)
+            .cloned()
+            .ok_or_else(|| Error::NotFound(format!("pack root {}", id.pack_id)))?;
+        let tags = pack.card().tags.clone();
+        let description = pack.card().description.clone();
+        let mode = if pack.has_lexical() {
+            RetrievalMode::Bm25Hybrid
+        } else {
+            RetrievalMode::DenseOnly
+        };
+        // Strictly re-verify O_NOFOLLOW, regular-file, allowed-root containment, and size cap.
+        let read_res = if *whole_file {
+            pack.policy()
+                .read_all_under_root_bounded(root_id, rel_path, FILE_CAP)
+        } else {
+            pack.policy()
+                .read_slice_under_root(root_id, rel_path, *byte_start, *byte_end)
+        };
+        let (bytes, hint) = match read_res {
+            Ok(v) => v,
+            Err(err) => {
+                // Fail closed on deleted, symlink-escaped, non-regular, or out-of-scope files.
+                let _ = kv.pool_evict(&old_page_id);
+                self.mounted_pages.remove(&old_page_id);
+                return Err(err.into());
+            }
+        };
+        let text = match std::str::from_utf8(&bytes) {
+            Ok(s)
+                if !s.trim().is_empty()
+                    && !s.chars().any(|c| c.is_control() && !c.is_whitespace()) =>
+            {
+                s
+            }
+            _ => {
+                let _ = kv.pool_evict(&old_page_id);
+                self.mounted_pages.remove(&old_page_id);
+                return Err("refreshed file is empty, binary, or invalid UTF-8".into());
+            }
+        };
+        let new_hash = sha256_bytes(&bytes);
+        let new_source = SourceRef::LocalFile {
+            root_id: root_id.clone(),
+            rel_path: rel_path.clone(),
+            byte_start: if *whole_file { 0 } else { *byte_start },
+            byte_end: if *whole_file {
+                bytes.len() as u64
+            } else {
+                *byte_end
+            },
+            expected_sha256: new_hash,
+            whole_file: *whole_file,
+        };
+        let new_pid = PointerId::derive(&new_source, old_rec.birth_role);
+        let Some(anchors) = file_anchors(kv, text)? else {
+            return Err("refreshed file produced zero tokens".into());
+        };
+        let new_rec = PointerRecord {
+            pointer_id: new_pid,
+            source: new_source,
+            birth_role: old_rec.birth_role,
+            source_sha256: new_hash,
+            stat_hint: Some(hint),
+            created_at_ns: old_rec.created_at_ns,
+            created_step: old_rec.created_step,
+            last_access_step: old_rec.last_access_step,
+            access_count: old_rec.access_count,
+            peak_gaze_mass: old_rec.peak_gaze_mass,
+            jepa_source_tag: JepaSourceTag::WsigProjected512,
+            projector_fp: DETERMINISTIC_PROJECTOR_FP,
+            jepa_512: unit_f32_to_f16(&anchors[0]),
+            key_a2: extract_key_a2(text),
+            state: PointerState::ColdDormant,
+        };
+        let mut next_index = PointerIndex::new();
+        let mut anchor_map = self
+            .pack_anchor_rows
+            .get(&id.pack_id)
+            .cloned()
+            .unwrap_or_default();
+        anchor_map.remove(&id.pointer_id);
+        anchor_map.insert(new_pid, anchors);
+        let mut inserted_new = false;
+        for rec in pack.index().records() {
+            if rec.pointer_id == id.pointer_id {
+                if !inserted_new {
+                    next_index.insert(new_rec.clone())?;
+                    inserted_new = true;
+                }
+            } else if rec.pointer_id == new_pid {
+                next_index.insert(new_rec.clone())?;
+                inserted_new = true;
+            } else {
+                next_index.insert(rec.clone())?;
+            }
+        }
+        if !inserted_new {
+            next_index.insert(new_rec)?;
+        }
+        if let Some(bank) = build_live_anchor_bank(&next_index, &anchor_map)? {
+            next_index.set_live_anchors(Some(bank));
+        }
+        let sidecar = if matches!(mode, RetrievalMode::Bm25Only | RetrievalMode::Bm25Hybrid) {
+            let policy = self
+                .catalog
+                .pack(&id.pack_id)
+                .ok_or_else(|| Error::NotFound(id.pack_id.clone()))?
+                .policy();
+            Some(Bm25Sidecar::build(&next_index, policy)?)
+        } else {
+            None
+        };
+        let _ = kv.pool_evict(&old_page_id);
+        self.mounted_pages.remove(&old_page_id);
+        self.catalog.unmount_pack(&id.pack_id);
+        self.catalog.mount_preloaded_pack(
+            id.pack_id.clone(),
+            root_id.clone(),
+            &pack_root,
+            next_index,
+            sidecar,
+            tags,
+            description,
+            mode,
+        )?;
+        self.pack_anchor_rows.insert(id.pack_id.clone(), anchor_map);
+        let new_id = PackPointerId {
+            pack_id: id.pack_id.clone(),
+            pointer_id: new_pid,
+        };
+        if self.pin.as_ref() == Some(id) {
+            self.pin = Some(new_id.clone());
+        }
+        Ok(Some(RefreshedPointer(
+            new_id,
+            rel_path.clone(),
+            old_rec.source_sha256,
+            new_hash,
+        )))
+    }
+
+    pub fn rank_with_refresh(
+        &mut self,
+        kv: &mut FoveaKv,
+        q: &str,
+    ) -> Result<(Vec<PackHit>, EpistemicVoidSignal, Vec<String>)> {
+        let mut refreshed = Vec::new();
+        let mut seen_stale = BTreeSet::new();
+        for _ in 0..MAX_REFRESH_PER_CALL {
+            match Self::rank_in_with_mode(&self.catalog, kv, q, self.hybrid_lexical) {
+                Ok((hits, sig)) => return Ok((hits, sig, refreshed)),
+                Err(err) => {
+                    if let Some(stale) = err.downcast_ref::<StaleHitError>() {
+                        if !seen_stale.insert(stale.id.clone()) {
+                            return Err(err);
+                        }
+                        if let Some(RefreshedPointer(_new_id, rel, _old_sha, _new_sha)) =
+                            self.refresh_stale_pointer(kv, &stale.id)?
+                        {
+                            refreshed.push(format!("{}:{rel}", stale.id.pack_id));
+                            continue;
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        let (hits, sig) = Self::rank_in_with_mode(&self.catalog, kv, q, self.hybrid_lexical)?;
+        Ok((hits, sig, refreshed))
     }
     pub fn read_verified_tab_bytes(&self, id: &PackPointerId) -> Result<Vec<u8>> {
         match read_verified_tab_bytes_in(&self.catalog, id) {
@@ -1084,7 +1624,7 @@ impl Library {
             return Err("unknown page in specified pack".into());
         }
         self.pin = Some(
-            self.rank(kv, q)?
+            self.rank_with_refresh(kv, q)?
                 .0
                 .into_iter()
                 .next()
@@ -1093,14 +1633,13 @@ impl Library {
         );
         Ok(())
     }
-    pub fn mount(&self, kv: &mut FoveaKv, q: &str, delta: i32, nope: bool) -> Result<Mounts> {
-        let (hits, signal) = self.rank(kv, q)?;
+    pub fn mount(&mut self, kv: &mut FoveaKv, q: &str, delta: i32, nope: bool) -> Result<Mounts> {
+        let (hits, signal, refreshed) = self.rank_with_refresh(kv, q)?;
         let mut ids = Vec::new();
         if let Some(pin) = &self.pin {
             ids.push(pin.clone());
         }
-        // With tiny packs BM25's magnitude is corpus-dependent. Require positive evidence.
-        if !signal.is_void(-0.15) && signal.bm25_peak > 0.0 {
+        if !signal.is_void(ADMIT_VOID_THRESHOLD) && signal.bm25_peak > 0.0 {
             for hit in hits {
                 if !ids.contains(&hit.id) {
                     ids.push(hit.id);
@@ -1110,13 +1649,20 @@ impl Library {
         let start = Instant::now();
         let mut metrics = Mounts {
             void: signal.void_score,
+            refreshed,
             skipped: ids.is_empty(),
             ..Default::default()
         };
-        let caps = kv.backend_caps();
+        let mut planned = Vec::new();
+        let mut wanted_ids = BTreeSet::new();
         for (i, id) in ids.iter().take(2).enumerate() {
-            let vp =
-                self.materialize_viewport_bank(&self.catalog, id, q, None, ViewportConfig::default())?;
+            let vp = self.materialize_viewport_bank(
+                &self.catalog,
+                id,
+                q,
+                None,
+                ViewportConfig::default(),
+            )?;
             let record = self
                 .catalog
                 .pack(&id.pack_id)
@@ -1124,7 +1670,42 @@ impl Library {
                 .ok_or("missing pointer")?;
             let page = format!("{}_{}", id.pack_id, id.pointer_id.to_hex());
             let formatted = format_record_page(record, &vp.center_text);
-            let meta = kv.pool_encode_page(&page, &formatted)?;
+            wanted_ids.insert(page.clone());
+            planned.push((i, id.clone(), vp.state.rel_path, page, formatted));
+        }
+        // Evict only pages no longer selected so warm Band-1 KV pages stay resident across turns.
+        let to_evict: Vec<String> = self
+            .mounted_pages
+            .keys()
+            .filter(|pid| !wanted_ids.contains(*pid))
+            .cloned()
+            .collect();
+        for old_pid in to_evict {
+            let _ = kv.pool_evict(&old_pid);
+            self.mounted_pages.remove(&old_pid);
+        }
+        let caps = kv.backend_caps();
+        for (i, id, rel_path, page, formatted) in planned {
+            let digest = sha256_bytes(formatted.as_bytes());
+            let n_tokens = if let Some(&(_, cached_tokens)) = self
+                .mounted_pages
+                .get(&page)
+                .filter(|(cached_hash, _)| *cached_hash == digest)
+            {
+                if kv.pool_get_page_meta(&page).is_ok() {
+                    metrics.reused += 1;
+                    cached_tokens
+                } else {
+                    let meta = kv.pool_encode_page(&page, &formatted)?;
+                    self.mounted_pages.insert(page.clone(), (digest, meta.n_tokens));
+                    meta.n_tokens
+                }
+            } else {
+                let _ = kv.pool_evict(&page);
+                let meta = kv.pool_encode_page(&page, &formatted)?;
+                self.mounted_pages.insert(page.clone(), (digest, meta.n_tokens));
+                meta.n_tokens
+            };
             let focus = if i == 0 {
                 kv.pool_set_state(&page, PageMode::Sharp, 0)?;
                 "SHARP".into()
@@ -1132,10 +1713,10 @@ impl Library {
                 apply_secondary_focus(kv, &page, delta, nope, caps)?
             };
             metrics.ids.push(page);
-            metrics.saved += meta.n_tokens;
+            metrics.saved += n_tokens;
             metrics
                 .pages
-                .push(format!("{}:{}@{focus}", id.pack_id, vp.state.rel_path));
+                .push(format!("{}:{rel_path}@{focus}", id.pack_id));
         }
         metrics.us = start.elapsed().as_micros();
         Ok(metrics)
@@ -1148,6 +1729,8 @@ impl Library {
                 continue;
             };
             let mut idx = PointerIndex::new();
+            let mut sub_anchors = BTreeMap::new();
+            let full_anchors = self.pack_anchor_rows.get(pack.id());
             let mut kept = 0usize;
             for r in pack.index().records() {
                 let id = PackPointerId {
@@ -1155,11 +1738,17 @@ impl Library {
                     pointer_id: r.pointer_id,
                 };
                 if permitted.contains(&id) {
+                    if let Some(row) = full_anchors.and_then(|m| m.get(&r.pointer_id)) {
+                        sub_anchors.insert(r.pointer_id, row.clone());
+                    }
                     idx.insert(r.clone())?;
                     kept += 1;
                 }
             }
             if kept > 0 {
+                if let Some(bank) = build_live_anchor_bank(&idx, &sub_anchors)? {
+                    idx.set_live_anchors(Some(bank));
+                }
                 filtered.mount_live_index(pack.id().to_owned(), root, idx)?;
             }
         }
@@ -1251,7 +1840,7 @@ impl Library {
                 self.rank(kv, q)?
             } else {
                 let filtered = self.build_filtered_catalog(&permitted_ids)?;
-                Self::rank_in(&filtered, kv, q)?
+                Self::rank_in_with_mode(&filtered, kv, q, self.hybrid_lexical)?
             };
             void_score = signal.void_score;
             if !signal.is_void(-0.15) && signal.bm25_peak > 0.0 {
@@ -1573,6 +2162,7 @@ fn should_delegate_single_doc(total: usize, hits_len: usize, use_z_score_field: 
 fn add_record(
     kv: &mut FoveaKv,
     index: &mut PointerIndex,
+    anchor_map: &mut BTreeMap<PointerId, Vec<[f32; JEPA_DIM]>>,
     rel: &str,
     bytes: &[u8],
     hint: StatHint,
@@ -1594,9 +2184,11 @@ fn add_record(
     };
     let birth_role = BirthRole::External;
     let pointer_id = PointerId::derive(&source, birth_role);
-    let Some(wsig) = signature(kv, text)? else {
+    let Some(anchors) = file_anchors(kv, text)? else {
         return Ok(false);
     };
+    let primary_f16 = unit_f32_to_f16(&anchors[0]);
+    anchor_map.insert(pointer_id, anchors);
     index.insert(PointerRecord {
         pointer_id,
         source,
@@ -1610,7 +2202,7 @@ fn add_record(
         peak_gaze_mass: 0.0,
         jepa_source_tag: JepaSourceTag::WsigProjected512,
         projector_fp: DETERMINISTIC_PROJECTOR_FP,
-        jepa_512: project_wsig_to_jepa512(&wsig),
+        jepa_512: primary_f16,
         key_a2: extract_key_a2(text),
         state: PointerState::ColdDormant,
     })?;
@@ -1811,5 +2403,34 @@ mod tests {
         assert!(err.to_string().to_ascii_lowercase().contains("stale"), "{err}");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn anchor_ranges_cover_start_interior_and_tail() {
+        assert_eq!(anchor_token_ranges(100, 256, 12), vec![(0, 100)]);
+        let tail = anchor_token_ranges(345, 256, 12);
+        assert_eq!(tail, vec![(0, 256), (256, 345)]);
+        // Tiny trailing remainder (<24 tokens) merges cleanly back to tail window.
+        let tiny = anchor_token_ranges(265, 256, 12);
+        assert_eq!(tiny, vec![(0, 256), (9, 265)]);
+        // Long files stride evenly across start, interior, and exact tail.
+        let long = anchor_token_ranges(10_000, 256, 12);
+        assert_eq!(long.len(), 12);
+        assert_eq!(long[0], (0, 256));
+        assert_eq!(long[11], (10_000 - 256, 10_000));
+        assert!(long.windows(2).all(|w| w[0].0 < w[1].0));
+    }
+
+    #[test]
+    fn admission_gate_rejects_missing_identifiers_and_admits_verified_hits() {
+        let strong = EpistemicVoidSignal::from_scores(4.0, 0.2, 1.5, 1.8, false).unwrap();
+        assert!(should_admit_candidate(1.0, &strong, 2.0, 0.1));
+        // Missing identifier MUST be skipped even with strong bm25/dense peak.
+        assert!(!should_admit_candidate(0.0, &strong, 2.0, 0.1));
+        assert!(!should_admit_candidate(0.5, &strong, 2.0, 0.1));
+        // Pure dense semantic hit requires sharp z-score and margin.
+        let semantic_only = EpistemicVoidSignal::from_scores(0.0, 0.3, 0.0, 2.0, false).unwrap();
+        assert!(should_admit_candidate(1.0, &semantic_only, 2.0, 0.12));
+        assert!(!should_admit_candidate(1.0, &semantic_only, 0.8, 0.01));
     }
 }

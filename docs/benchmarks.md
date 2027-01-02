@@ -67,7 +67,7 @@ Sparse CPU BM25 selected a source pointer and a Chunkless Dynamic Viewport recon
 
 Llama answered **12/12** mounted trials at 128K and 256K, where the framed raw prompts exceeded its context ceiling. At 64K, its median raw prefill was **131.5 s**, or **1,972×** the mounted prefill. On temporal supersession it improved from **0/10** closed-book to **10/10** mounted.
 
-**One-million-token trial.** Mounted times cover prefill of the BM25-selected viewport. Glimmer and Llama each recovered the exact code on one shipment. The common baseline was Qwen4 raw at **1,101,135 ms** prefill and **98,864 MiB (96.5 GiB)** sampled peak VRAM. The raw-to-mounted prefill ratios were **21,102×** for Glimmer and **12,904×** for Llama. Glimmer peaked at **18,524 MiB (18.1 GiB)**, giving a **5.3×** raw-to-mounted VRAM ratio. These cross-model ratios exclude retrieval, page encoding and generation.
+**One-million-token corpus trial.** Here **1M is the searchable corpus size plus selected-passage reading time — not raw 1M-token full-context prefill**. Mounted times cover prefill of the BM25-selected viewport. Glimmer and Llama each recovered the exact code on one shipment. The common baseline was Qwen4 raw at **1,101,135 ms** prefill and **98,864 MiB (96.5 GiB)** sampled peak VRAM. The raw-to-mounted prefill ratios were **21,102×** for Glimmer and **12,904×** for Llama. Glimmer peaked at **18,524 MiB (18.1 GiB)**, giving a **5.3×** raw-to-mounted VRAM ratio. These cross-model ratios exclude retrieval, page encoding and generation.
 
 **What the comparison measures.** Replacing the haystack with a short BM25 viewport drives the prefill speedup over raw attention. The B200 flagship suite itself had no matched Band-2 text RAG arm. The 30-book RTX 4050 exam above supplies the single-shot text baseline, and the [A100 `Qwen3-32B` proof](#a100-flagship-launch-proof-qwen3-32b-fovea-kv-v232) below adds the matched Band-2 Text-RAG comparison (`37/45` vs `39/45` Oracle and `28/45` Dynamic Viewport + Direct Paging). On the B200, `fovea-kv` kept retrieved prose out of Band 2 (`prompt_tokens=62` on Qwen4’s 1M Top-2 trial), achieved **0.0 SHARP logit error** on all three architectures and measured live per-token gaze. The runner recorded `offstage_superseded` when it excluded a stale revision.
 
@@ -178,15 +178,15 @@ Sealed live run on `NVIDIA A100-SXM4-40GB` (`sm_80`, `7.1300 / 18.00 CU`) valida
 
 `library-30book-gauntlet` (`30` books, `4,856` chunks, max RAG prompt `1,334` tokens). `matched_band2_text_rag`, `band1_fixed_page`, and `band1_dynamic_viewport_direct_paging` shared the same question and **BM25 top-3 starting pool** (conditional reading/paging comparison); `band1_oracle` independently selected gold books and anchors. The separate `90-Book` shelf was catalog-verified only (`0` QA items).
 
-| Arm | Passed | Accuracy | Wilson 95% CI | Median Prompt Toks | Median Band-1 Toks | Median Latency (ms) | Leaks |
-| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: |
-| `closed_book` | 4/45 | 8.9% | [3.5%, 20.7%] | 62 | 0 | 1,382.018 | 0 |
-| `matched_band2_text_rag` | 37/45 | 82.2% | [68.7%, 90.7%] | 968 | 0 | 1,599.428 | 0 |
-| `band1_fixed_page` | 21/45 | 46.7% | [32.9%, 60.9%] | 62 | 298 | 1,339.13 | 0 |
-| `band1_dynamic_viewport_direct_paging` | 28/45 | 62.2% | [47.6%, 74.9%] | 69 | 919 | 1,049.675 | 0 |
-| `band1_oracle` | **39/45** | **86.7%** | [73.8%, 93.7%] | **62** | 887 | **1,056.081** | 0 |
+| Arm | Mode | Passed | Accuracy | Wilson 95% CI | Median Prompt Toks | Median Band-1 Toks | Median Latency (ms) | Leaks |
+| --- | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| `closed_book` | Baseline (no retrieval) | 4/45 | 8.9% | [3.5%, 20.7%] | 62 | 0 | 1,382.018 | 0 |
+| `band1_fixed_page` | Automatic (BM25 top-3 pool) | 21/45 | 46.7% | [32.9%, 60.9%] | 62 | 298 | 1,339.13 | 0 |
+| `band1_dynamic_viewport_direct_paging` | Automatic (BM25 top-3 pool) | 28/45 | 62.2% | [47.6%, 74.9%] | 69 | 919 | 1,049.675 | 0 |
+| `matched_band2_text_rag` | Oracle (BM25 top-3 pool, full text) | 37/45 | 82.2% | [68.7%, 90.7%] | 968 | 0 | 1,599.428 | 0 |
+| `band1_oracle` | Oracle (known gold target) | **39/45** | **86.7%** | [73.8%, 93.7%] | **62** | 887 | **1,056.081** | 0 |
 
-`band1_oracle` beat `matched_band2_text_rag` (`39/45` vs `37/45`) with **15.6× fewer Band-2 prompt tokens** (`968 / 62`) and **1.51× lower median latency** (`1,599.428 / 1,056.081 ms`). On the shared BM25 top-3 pool, `band1_dynamic_viewport_direct_paging` beat `band1_fixed_page` (`28/45` vs `21/45`, McNemar `b=8, c=1, p=0.03906`) while trailing `matched_band2_text_rag` (`b=0, c=9, p=0.003906`).
+Comparing **Oracle vs Automatic** cleanly: `band1_oracle` (known gold book and anchor) beat `matched_band2_text_rag` (`39/45` vs `37/45`) with **15.6× fewer Band-2 prompt tokens** (`968 / 62`) and **1.51× lower median latency** (`1,599.428 / 1,056.081 ms`), whereas on the automatic shared BM25 top-3 pool, `band1_dynamic_viewport_direct_paging` (`28/45`) beat `band1_fixed_page` (`21/45`, McNemar `b=8, c=1, p=0.03906`) while trailing `matched_band2_text_rag` (`37/45`, `b=0, c=9, p=0.003906`).
 
 ### `OpticalDiff`, Auto Flash Attention, and `FoveaOS` 2-hop
 

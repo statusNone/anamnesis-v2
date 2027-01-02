@@ -76,6 +76,29 @@ pub fn metadata_string(path: &str, wanted: &str) -> Result<Option<String>> {
     }
     Ok(None)
 }
+pub fn metadata_u32(path: &str, wanted: &str) -> Result<Option<u32>> {
+    let mut r = BufReader::new(File::open(path)?);
+    if word::<4>(&mut r)? != *b"GGUF" || !matches!(u32::from_le_bytes(word(&mut r)?), 2 | 3) {
+        return Err("unsupported GGUF header".into());
+    }
+    let _ = word::<8>(&mut r)?;
+    let n = u64::from_le_bytes(word(&mut r)?);
+    for _ in 0..n {
+        let key = string(&mut r)?;
+        let kind = u32::from_le_bytes(word(&mut r)?);
+        if key == wanted && kind == 4 {
+            return Ok(Some(u32::from_le_bytes(word(&mut r)?)));
+        }
+        if kind == 9 {
+            let item = u32::from_le_bytes(word(&mut r)?);
+            let count = u64::from_le_bytes(word(&mut r)?);
+            skip(&mut r, item, count, 1)?;
+        } else {
+            skip(&mut r, kind, 1, 0)?;
+        }
+    }
+    Ok(None)
+}
 fn timestamp_us() -> u64 {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_micros() as u64

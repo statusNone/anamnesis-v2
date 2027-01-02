@@ -1,13 +1,13 @@
 [package]
 name = "anamnesis-v2"
-version = "1.12.0"
+version = "1.13.0"
 edition = "2021"
 license = "MIT"
 description = "Content-addressed KV pointer index and three-tier cache manager on standalone fovea-kv"
 repository = "https://github.com/statusNone/anamnesis"
 
 [dependencies]
-fovea-kv = { version = "~2.3.2", path = "../fovea-kv/rust/fovea-kv" }
+fovea-kv = { version = "^2.4.0", path = "../fovea-kv/rust/fovea-kv" }
 
 [[bin]]
 name = "anamnesis"

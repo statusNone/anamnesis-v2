@@ -124,7 +124,7 @@ Watch the same question go from `UNKNOWN` to an exact deployment code, then to i
 
 ## Four layers
 
-1. **Foveated attention.** With fovea-kv v2.3.2, SHARP places current evidence at Δ=0 and BOKEH moves history to a calibrated +Δ*. Gaze measures attention to each page. Supported hybrids can restore warm pages from `CKVP0002` without training.
+1. **Foveated attention.** With fovea-kv v2.4.0, SHARP places current evidence at Δ=0 and BOKEH moves history to a calibrated +Δ*. Gaze measures attention to each page. Ordinary chat turns reuse warm Band-1 pages across consecutive turns, re-encoding only replaced, invalidated, or newly selected pages. Supported hybrids can restore warm pages from `CKVP0002` without training.
 2. **Pointer memory.** `ANMP0002` and `ANMB0001` keep source spans and postings. Pointers averaged ~1.5 kB/chunk, about 24,000–29,800× smaller than FP16 KV. Local coherency checks took <50 µs. Dynamic viewports cross chunk boundaries. Supersession keeps the latest revision SHARP and moves history to BOKEH or offstage.
 3. **Multi-world search.** `PackCatalog` shares document frequencies and average document length across mounts. A 256-D `W_PK` basis projects PackCards to 256 B INT8 or 512 B FP16 centroids. A 128 KiB orthogonal map aligns two model spaces. [Architecture and formats](docs/architecture.md)
 4. **Epistemic void.** SatGate scores evidence for presence and absence in one search, using lexical and dense peaks and channel disagreement. It requires zero training. [Research controls](docs/research-controls.md)
@@ -133,13 +133,12 @@ Watch the same question go from `UNKNOWN` to an exact deployment code, then to i
 
 | Evaluation | Result |
 | --- | --- |
-| A100, `Qwen3-32B`, 30 books (`N=45`) | Band-1 Oracle **39/45 (86.7%) @ 62 tok / 1,056 ms** vs Matched Band-2 Text-RAG **37/45 (82.2%) @ 968 tok / 1,599 ms** (**15.6×** fewer prompt tokens, **1.51×** faster) |
-| A100, `Qwen3-32B`, shared BM25 top-3 pool (`N=45`) | Dynamic Viewport + Direct Paging **28/45 (62.2%) @ 69 tok / 1,050 ms** vs Fixed-Page **21/45 (46.7%) @ 62 tok / 1,339 ms** (`p = 0.0391`) |
+| A100, `Qwen3-32B`, 30 books (`N=45`) | **Oracle vs Automatic:** Band-1 Oracle (known gold target) **39/45 (86.7%) @ 62 tok / 1,056 ms** vs Matched Band-2 Text-RAG Oracle (BM25 top-3 pool) **37/45 (82.2%) @ 968 tok / 1,599 ms**; Automatic Band-1 Dynamic Paging (shared BM25 top-3 pool) **28/45 (62.2%) @ 69 tok / 1,050 ms** vs Fixed-Page **21/45 (46.7%) @ 62 tok / 1,339 ms** (`p = 0.0391`) |
 | A100, `Qwen3-32B`, `OpticalDiff` (12 twin pairs) | **11/12 (91.7%, 0% stale)** vs Dual-SHARP **7/12 (58.3%, 33.3% stale)** (`p = 0.2188`; single SHARP latest `10/12`) |
 | A100, `Qwen3-32B`, `FoveaOS` 2-hop `<tool_call>` | **7/8 (87.5%)**, `8/8` hop-1 & hop-2, **0** spoiler / Band-2 leaks (`OCC-4B` `0/8` while `<tools>` stayed in Band-0) |
 | 30 books, RTX 4050 exam (`N=45`) | Dory 2.0 **36/45**, Qwen3-4B **33/45**, single-shot Qwen3-4B text RAG **16/45** (Auto systems could paginate) |
 | Direct-answer Band-1 pagination (80 sessions, `N=24`) | Beats Global BM25-OR on Qwen3-4B (**12/24** vs **10/24**) and Dory 2.0 (**10/24** vs **9/24**), **0** abstains |
-| B200, one needle in 1M tokens | Mounted prefill **52.18 ms** Glimmer, **85.33 ms** Llama (excludes retrieval, page encoding, and generation) |
+| B200, one needle in 1M-token corpus search | Mounted prefill **52.18 ms** Glimmer, **85.33 ms** Llama (**1M is corpus search size + selected-passage reading time, not raw 1M prefill**; excludes retrieval, page encoding, and generation) |
 | Latest value across 24 revision chains | **24/24** on Qwen3-4B and Dory (Qwen3-4B twin delta **19/24**) |
 | Procrustes, 2,000 unseen concepts, Qwen3-4B → Dory 2.0 4B | **99.9%** top one, **100%** top five |
 | Off-corpus void, 46 packs / 16,050 chunks | **0.970 AUROC**, Qwen3-4B, 64 present and 11 absent queries |

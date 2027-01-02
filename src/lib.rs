@@ -38,7 +38,10 @@ pub use bank::{
 };
 pub use bm25::{Bm25Config, Bm25Index, Bm25Sidecar, RrfConfig};
 pub use coherency::{check_coherency, summarize_latencies_us, CoherencyStatus, LatencySummary};
-pub use dense::{maxsim_scores, RealizedAlias, RealizedConceptSidecar, SubAnchorSidecar};
+pub use dense::{
+    maxsim_scores, LiveAnchorBank, RealizedAlias, RealizedConceptSidecar, SubAnchorSidecar,
+    MAX_LIVE_SUB_ANCHORS,
+};
 pub use engine::{
     AnamnesisV2Engine, EngineConfig, GazeReinforcement, RecallOutcome, RefreshResult, WakeupTier,
 };

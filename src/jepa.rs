@@ -94,6 +94,7 @@ fn validate_all_finite(vals: &[f32], label: &str) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_projector_fingerprint(
     in_dim: usize,
     hidden_dim: usize,
@@ -226,8 +227,8 @@ impl Dense {
         let mut mid = [0.0; DENSE_HIDDEN];
         for ((v, gate), up) in mid
             .iter_mut()
-            .zip(self.gate.chunks_exact(DENSE_IN))
-            .zip(self.up.chunks_exact(DENSE_IN))
+            .zip(self.gate.as_chunks::<DENSE_IN>().0)
+            .zip(self.up.as_chunks::<DENSE_IN>().0)
         {
             let (mut g, mut u) = (0.0f32, 0.0f32);
             for i in 0..DENSE_IN {
@@ -239,8 +240,8 @@ impl Dense {
         let mut out = [0.0; JEPA_DIM];
         for ((v, skip), down) in out
             .iter_mut()
-            .zip(self.skip.chunks_exact(DENSE_IN))
-            .zip(self.down.chunks_exact(DENSE_HIDDEN))
+            .zip(self.skip.as_chunks::<DENSE_IN>().0)
+            .zip(self.down.as_chunks::<DENSE_HIDDEN>().0)
         {
             let residual: f32 = skip.iter().zip(&x).map(|(a, b)| a * b).sum();
             let ffn: f32 = down.iter().zip(&mid).map(|(a, b)| a * b).sum();
@@ -1022,16 +1023,16 @@ fn decode_weight_slice(
 
     let mut out = Vec::with_capacity(count);
     if dtype_code == ANMJ_DTYPE_BF16 {
-        for chunk in raw.chunks_exact(2) {
-            let v = bf16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
+        for &chunk in raw.as_chunks::<2>().0 {
+            let v = bf16_to_f32(u16::from_le_bytes(chunk));
             if !v.is_finite() {
                 return Err(Error::CorruptFormat("non-finite BF16 weight in ANMJ0001".into()));
             }
             out.push(v);
         }
     } else {
-        for chunk in raw.chunks_exact(4) {
-            let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        for &chunk in raw.as_chunks::<4>().0 {
+            let v = f32::from_le_bytes(chunk);
             if !v.is_finite() {
                 return Err(Error::CorruptFormat("non-finite F32 weight in ANMJ0001".into()));
             }
@@ -1638,7 +1639,7 @@ mod tests {
         out.extend_from_slice(hdr_bytes);
         let mut body = vec![0u8; total];
         if !zero_weights {
-            for (i, chunk) in body.chunks_exact_mut(4).enumerate() {
+            for (i, chunk) in body.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let v = if i == 0 {
                     0.12f32
                 } else {

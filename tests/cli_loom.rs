@@ -132,6 +132,7 @@ fn loom_config_rejects_invalid_gates() -> Result<()> {
 #[test]
 fn loom_disabled_and_enabled_http_contract() -> Result<()> {
     let Ok(model) = env::var("ANAMNESIS_TEST_MODEL_06B") else {
+        eprintln!("[SKIPPED: missing model fixture] ANAMNESIS_TEST_MODEL_06B not set");
         return Ok(());
     };
     let root = TempDir(env::temp_dir().join(format!("anamnesis-loom-http-{}", std::process::id())));

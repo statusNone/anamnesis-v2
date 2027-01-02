@@ -75,6 +75,7 @@ fn setup_cancel_and_invalid_targets() -> Result<()> {
 #[test]
 fn repl_reload_swap_and_save() -> Result<()> {
     let Ok(model) = env::var("ANAMNESIS_TEST_MODEL_06B") else {
+        eprintln!("[SKIPPED: missing model fixture] ANAMNESIS_TEST_MODEL_06B not set");
         return Ok(());
     };
     let dir = std::path::Path::new(&model)
@@ -165,6 +166,7 @@ What is the Station Vega docking beacon code?
 #[test]
 fn tap_arguments_and_pack_qualified_mount() -> Result<()> {
     let Ok(model) = env::var("ANAMNESIS_TEST_MODEL_06B") else {
+        eprintln!("[SKIPPED: missing model fixture] ANAMNESIS_TEST_MODEL_06B not set");
         return Ok(());
     };
     let s = Sandbox::new()?;
@@ -218,6 +220,7 @@ fn tap_arguments_and_pack_qualified_mount() -> Result<()> {
 #[test]
 fn telemetry_color_follows_stderr() -> Result<()> {
     let Ok(model) = env::var("ANAMNESIS_TEST_MODEL_06B") else {
+        eprintln!("[SKIPPED: missing model fixture] ANAMNESIS_TEST_MODEL_06B not set");
         return Ok(());
     };
     let s = Sandbox::new()?;
@@ -272,5 +275,122 @@ fn setup_preserves_pagination_table() -> Result<()> {
     ] {
         assert!(saved.contains(expected), "missing {expected} in:\n{saved}");
     }
+    Ok(())
+}
+
+#[test]
+fn repl_find_auto_refreshes_edit_and_fails_closed_on_symlink_or_delete() -> Result<()> {
+    let Ok(model) = env::var("ANAMNESIS_TEST_MODEL_06B") else {
+        eprintln!("[SKIPPED: missing model fixture] ANAMNESIS_TEST_MODEL_06B not set");
+        return Ok(());
+    };
+    let s = Sandbox::new()?;
+    let shelf = s.0.join("shelf");
+    fs::create_dir(&shelf)?;
+    let outside = s.0.join("outside.txt");
+    fs::write(&outside, "Outside secret code is OMEGA-9999.\n")?;
+    let file = shelf.join("status.txt");
+    let old = "Station Vega deployment record. The Station Vega docking beacon code is FALCON-5521.\n";
+    let new = "Station Vega deployment record. The Station Vega docking beacon code is RAVENS-7310.\n";
+    assert_eq!(old.len(), new.len());
+    fs::write(&file, old)?;
+
+    let mut cmd = s.command();
+    cmd.args([
+        "repl",
+        "--model",
+        &model,
+        "--index",
+        shelf.to_str().ok_or("utf8")?,
+        "--no-color",
+        "--threads",
+        "4",
+        "--max-tokens",
+        "24",
+    ])
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let mut stdin = child.stdin.take().ok_or("stdin")?;
+    let mut stdout = std::io::BufReader::new(child.stdout.take().ok_or("stdout")?);
+    let mut stderr = std::io::BufReader::new(child.stderr.take().ok_or("stderr")?);
+    use std::io::BufRead;
+
+    let read_until = |reader: &mut dyn BufRead, needle: &str| -> Result<String> {
+        let mut collected = String::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line)?;
+            if n == 0 {
+                return Err(format!("unexpected EOF waiting for {needle:?}: {collected}").into());
+            }
+            collected.push_str(&line);
+            if line.contains(needle) {
+                return Ok(collected);
+            }
+        }
+    };
+    let pointer_hex = |block: &str| -> Result<String> {
+        block
+            .split_whitespace()
+            .find(|t| t.len() == 32 && t.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_owned)
+            .ok_or_else(|| format!("missing pointer id in:\n{block}").into())
+    };
+
+    writeln!(stdin, "/find Station Vega docking beacon code")?;
+    stdin.flush()?;
+    let first = read_until(&mut stdout, "pack1:status.txt")?;
+    let pid1 = pointer_hex(&first)?;
+
+    writeln!(stdin, "/clear")?;
+    stdin.flush()?;
+    let _ = read_until(&mut stdout, "cleared /clear")?;
+
+    fs::write(&file, new)?;
+    writeln!(stdin, "/find Station Vega docking beacon code")?;
+    stdin.flush()?;
+    let _ = read_until(&mut stdout, "refreshed")?;
+    let second = read_until(&mut stdout, "pack1:status.txt")?;
+    let pid2 = pointer_hex(&second)?;
+    assert_ne!(pid1, pid2, "pointer ID must update after same-length edit");
+
+    // Verify updated content is served and turn 2 reuses Band-1 warm page.
+    writeln!(
+        stdin,
+        "What is the Station Vega docking beacon code? Reply with just the code."
+    )?;
+    stdin.flush()?;
+    let ans1 = read_until(&mut stdout, "RAVENS-7310")?;
+    assert!(ans1.contains("RAVENS-7310"));
+    let _ = read_until(&mut stderr, "[band1]")?;
+
+    writeln!(stdin, "Repeat the Station Vega docking beacon code only.")?;
+    stdin.flush()?;
+    let ans2 = read_until(&mut stdout, "RAVENS-7310")?;
+    assert!(ans2.contains("RAVENS-7310"));
+    let bar2 = read_until(&mut stderr, "[band1]")?;
+    assert!(bar2.contains("warm=1"), "expected warm reuse bar: {bar2}");
+
+    // Out-of-root symlink must fail closed.
+    fs::remove_file(&file)?;
+    std::os::unix::fs::symlink(&outside, &file)?;
+    writeln!(stdin, "/find Station Vega docking beacon code")?;
+    stdin.flush()?;
+    let sym_err = read_until(&mut stderr, "error:")?;
+    assert!(sym_err.contains("error:"), "{sym_err}");
+
+    // Deleted file must fail closed.
+    fs::remove_file(&file)?;
+    writeln!(stdin, "/find Station Vega docking beacon code")?;
+    stdin.flush()?;
+    let del_err = read_until(&mut stderr, "error:")?;
+    assert!(del_err.contains("error:"), "{del_err}");
+
+    writeln!(stdin, "/quit")?;
+    stdin.flush()?;
+    assert!(child.wait()?.success());
     Ok(())
 }

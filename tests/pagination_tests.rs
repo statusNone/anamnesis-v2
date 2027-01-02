@@ -518,7 +518,10 @@ fn unit_paginator_mixed_pointer_id_and_page_id_alias_cannot_revisit() {
 
 #[test]
 fn integration_live_cpu_paginate_auto_cold_tier2_seam_recovery() -> Result<(), Box<dyn std::error::Error>> {
-    if !model_06b().is_file() { return Ok(()); }
+    if !model_06b().is_file() {
+        eprintln!("[SKIPPED: missing model fixture] ANAMNESIS_TEST_MODEL_06B not set or missing");
+        return Ok(());
+    }
     assert_eq!(count_open_nvidia_fds(), 0);
     let tmp = TmpGuard::new("live_seam");
     let ws = tmp.path().join("ws");
@@ -631,11 +634,13 @@ fn integration_live_cpu_paginate_auto_cold_tier2_seam_recovery() -> Result<(), B
         let prompt = "<|im_start|>user\nWhat is the exact cryogenic override passcode in the cryostat manual? Reply ONLY with the code or UNKNOWN.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n";
         assert!(!prompt.contains("COBALT-7749-OMEGA"));
 
-        let mut gcfg = GenConfig::default();
-        gcfg.max_tokens = 32;
-        gcfg.temperature = 0.0;
-        gcfg.capture_gaze = true;
-        gcfg.stop_seqs = vec!["<|im_end|>".to_string()];
+        let gcfg = GenConfig {
+            max_tokens: 32,
+            temperature: 0.0,
+            capture_gaze: true,
+            stop_seqs: vec!["<|im_end|>".to_string()],
+            ..Default::default()
+        };
 
         let (gen1, _) = eng.generate_and_reinforce(prompt, &gcfg)?;
         assert!(
@@ -1047,6 +1052,22 @@ mod direct_paging_tests {
             // L2: Unicode whitespace (NBSP)
             "\u{00A0}UNKNOWN\u{00A0}",
             "not\u{00A0}present!",
+            // Expanded natural abstention phrasings
+            "Not mentioned.",
+            "not provided",
+            "Cannot determine.",
+            "Can't determine from the excerpt.",
+            "Unable to determine!",
+            "No information.",
+            "no information available",
+            "Doesn't mention it.",
+            "does not mention",
+            "does not contain the answer.",
+            "Sorry, not mentioned.",
+            "Unfortunately, no information provided.",
+            "<think>searching excerpt</think> Doesn\u{2019}t contain it.",
+            "I don't know.",
+            "not in the excerpt",
         ] {
             assert!(is_refusal_answer(pos), "expected refusal for {pos:?}");
         }
@@ -1058,6 +1079,10 @@ mod direct_paging_tests {
             "unknown port",
             "not present: see appendix",
             "answer is unknown",
+            "The beacon code is BRAVO-1237, not mentioned in v1.",
+            "Port 8080 is not provided by default, use 9090.",
+            "Although no information was found in section 1, section 2 lists 42.",
+            "This file does not contain errors; the result is 7.",
             "<think>UNKNOWN",
             "FALCON-7219",
             "42",

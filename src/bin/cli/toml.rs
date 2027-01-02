@@ -18,6 +18,11 @@ pub struct BankSettings {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RetrievalSettings {
+    pub hybrid_lexical: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GateSettings {
     pub recall: Option<String>,
     pub allow: Option<Vec<String>>,
@@ -38,6 +43,7 @@ pub struct Settings {
     pub backend_loops: Option<u64>,
     pub pagination: Option<PaginationSettings>,
     pub bank: Option<BankSettings>,
+    pub retrieval: Option<RetrievalSettings>,
     pub gates: BTreeMap<String, GateSettings>,
 }
 
@@ -337,6 +343,7 @@ impl Parser<'_> {
             Root,
             Pagination,
             Bank,
+            Retrieval,
             Gate(String),
         }
         let mut s = Settings::default();
@@ -362,6 +369,14 @@ impl Parser<'_> {
                     }
                     s.bank = Some(BankSettings::default());
                     current = Table::Bank;
+                    continue;
+                }
+                if header == "retrieval" {
+                    if s.retrieval.is_some() {
+                        return Err("duplicate table [retrieval]".into());
+                    }
+                    s.retrieval = Some(RetrievalSettings::default());
+                    current = Table::Retrieval;
                     continue;
                 }
                 let Some(name) = header.strip_prefix("gates.") else {
@@ -406,6 +421,21 @@ impl Parser<'_> {
                             return Err(format!("duplicate key {key} in [bank]"))
                         }
                         _ => return Err(format!("unknown key {key} in [bank]")),
+                    }
+                }
+                Table::Retrieval => {
+                    let retrieval = s
+                        .retrieval
+                        .as_mut()
+                        .ok_or("missing retrieval table state")?;
+                    match key.as_str() {
+                        "hybrid_lexical" if retrieval.hybrid_lexical.is_none() => {
+                            retrieval.hybrid_lexical = Some(self.boolean()?)
+                        }
+                        "hybrid_lexical" => {
+                            return Err(format!("duplicate key {key} in [retrieval]"))
+                        }
+                        _ => return Err(format!("unknown key {key} in [retrieval]")),
                     }
                 }
                 Table::Gate(gate_name) => {
@@ -611,6 +641,21 @@ min_z = 0
             "[pagination]\nmin_z = 1.\n",
             "[pagination]\nmin_z = .5\n",
             "[pagination]\nmin_z = 1e\n",
+        ] {
+            assert!(parse(bad).is_err(), "expected error for:\n{bad}");
+        }
+        assert!(parse("[retrieval]\n")?.retrieval.unwrap().hybrid_lexical.is_none());
+        assert_eq!(
+            parse("[retrieval]\nhybrid_lexical = true\n")?
+                .retrieval
+                .and_then(|r| r.hybrid_lexical),
+            Some(true)
+        );
+        for bad in [
+            "[retrieval]\n[retrieval]\n",
+            "[retrieval]\nhybrid_lexical = true\nhybrid_lexical = false\n",
+            "[retrieval]\nhybrid_lexical = 'yes'\n",
+            "[retrieval]\nunknown = true\n",
         ] {
             assert!(parse(bad).is_err(), "expected error for:\n{bad}");
         }

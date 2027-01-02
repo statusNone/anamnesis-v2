@@ -525,6 +525,7 @@ fn bounded_merge_and_idf_density() {
 #[test]
 fn cpu_engine_rrf_and_viewport() {
     let Some(model) = std::env::var_os("ANAMNESIS_TEST_MODEL_06B") else {
+        eprintln!("[SKIPPED: missing model fixture] ANAMNESIS_TEST_MODEL_06B not set");
         return;
     };
     let f = Fixture::new("engine");
@@ -1199,9 +1200,11 @@ fn policy_similarity_mmr_and_optical_capabilities() {
         .zip([1., 0.9, 0.7, 0.69])
         .map(|((id, t), score)| MountCandidate::new(f.index.get(id).unwrap(), score, t))
         .collect();
-    let mut cfg = MountPolicyConfig::default();
-    cfg.mmr_lambda = 0.1;
-    cfg.near_dup_jaccard_threshold = 0.9;
+    let mut cfg = MountPolicyConfig {
+        mmr_lambda: 0.1,
+        near_dup_jaccard_threshold: 0.9,
+        ..Default::default()
+    };
     for (focus, action) in [
         (None, MountAction::Offstage),
         (

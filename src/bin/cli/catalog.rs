@@ -700,6 +700,47 @@ fn transform_raw_through_stack(
     out
 }
 
+/// Returns the midpoint byte offset of the highest-scoring native `SubAnchor` window
+/// for a document under raw `wsig` cosine (falling back to `wpk256` dot product if
+/// query and window widths differ).
+fn best_native_window_span(
+    windows: &[NativeWindow],
+    q_sig: &[f32],
+    q_wpk256: &[f32; anamnesis_v2::BANK_V2_WPK_DIM],
+) -> Option<u64> {
+    let mut best: Option<(f64, u64)> = None;
+    for win in windows {
+        let score = if !win.wsig.is_empty() && win.wsig.len() == q_sig.len() {
+            let mut dot = 0.0f64;
+            let mut nq = 0.0f64;
+            let mut nw = 0.0f64;
+            for (&a, &b) in q_sig.iter().zip(win.wsig.iter()) {
+                let fa = f64::from(a);
+                let fb = f64::from(b);
+                dot += fa * fb;
+                nq += fa * fa;
+                nw += fb * fb;
+            }
+            if nq > 0.0 && nw > 0.0 {
+                dot / (nq.sqrt() * nw.sqrt())
+            } else {
+                0.0
+            }
+        } else {
+            q_wpk256
+                .iter()
+                .zip(win.wpk256.iter())
+                .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                .sum::<f64>()
+        };
+        let mid = ((win.byte_start.saturating_add(win.byte_end)) / 2) as u64;
+        if best.is_none_or(|(b, _)| score > b) {
+            best = Some((score, mid));
+        }
+    }
+    best.map(|(_, mid)| mid)
+}
+
 /// Computes MaxSim across every cached `SubAnchor` window of a document under the active
 /// `ANMX` / `JEPA v5` stack, returning `(best_score, best_window_byte_span)`.
 pub(super) fn score_windows_maxsim(
@@ -1612,10 +1653,7 @@ impl Library {
             RetrievalMode::DenseOnly,
             shortlist_k,
         )?;
-        let (dense_z, dense_margin) = {
-            let dense_scores: Vec<f32> = dense_hits.iter().map(|h| h.dense_score).collect();
-            dense_distribution_stats(&dense_scores)
-        };
+        let pre_dense_scores: Vec<f32> = dense_hits.iter().map(|h| h.dense_score).collect();
         let mut hits = if hybrid_lexical {
             let mut merged = dense_hits;
             let mut seen: BTreeSet<PackPointerId> = merged.iter().map(|h| h.id.clone()).collect();
@@ -1650,6 +1688,8 @@ impl Library {
         }
         // Apply Rosetta passport -> JEPA v5 projection live in a matched 256-D space per `jepa_source_tag`,
         // using multi-window SubAnchor MaxSim across every cached window of each document.
+        // Also populate `winning_spans` in native `SubAnchor + CSLS` mode (`use_stack == false`)
+        // so fresh-HOME viewports anchor inside the winning body window (B3).
         let mut winning_spans: BTreeMap<PackPointerId, u64> = BTreeMap::new();
         if use_stack {
             for h in &mut hits {
@@ -1714,6 +1754,32 @@ impl Library {
                 }
             }
         }
+        // Fill winning window midpoints for native `SubAnchor + CSLS` mode (and any hit without
+        // a stack-computed span) directly from cached `pack_window_vecs` (B3).
+        for h in &hits {
+            if winning_spans.contains_key(&h.id) {
+                continue;
+            }
+            if let Some(windows) = pack_window_vecs
+                .get(&h.id.pack_id)
+                .and_then(|m| m.get(&h.id.pointer_id))
+                .filter(|ws| !ws.is_empty())
+            {
+                if let Some(mid) = best_native_window_span(windows, &v, &q_wpk256_native) {
+                    winning_spans.insert(h.id.clone(), mid);
+                }
+            }
+        }
+        // Recompute dense distribution stats AFTER `use_stack` MaxSim rescoring so
+        // `should_admit_candidate` reflects the rescored `dense_score` values (B3).
+        let (dense_z, dense_margin) = {
+            if use_stack {
+                let rescored: Vec<f32> = hits.iter().map(|h| h.dense_score).collect();
+                dense_distribution_stats(&rescored)
+            } else {
+                dense_distribution_stats(&pre_dense_scores)
+            }
+        };
         // Detect mixed vector spaces (e.g. bank TextSketch512 + non-bank neural WsigProjected512)
         // so we never compare incompatible z-scores across spaces (H4).
         let mut hit_spaces = BTreeSet::new();
@@ -2802,52 +2868,13 @@ impl Library {
                 .pack(&id.pack_id)
                 .and_then(|p| p.index().get(&id.pointer_id))
                 .ok_or("missing pointer")?;
-            // M8: If relocation changed the file's path, re-evaluate the Loom gate against the
+            // M8/B1: If relocation changed the file's path, re-evaluate the Loom gate against the
             // NEW relocated path BEFORE encoding or mounting into Band-1!
-            let orig_rel = match &record.source {
-                SourceRef::LocalFile { rel_path, .. } => rel_path.as_str(),
-                _ => "",
-            };
-            if !orig_rel.is_empty() && vp.state.rel_path != orig_rel {
-                let pack_root = self
-                    .pack_roots
-                    .get(&id.pack_id)
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let pack_slug = self
-                    .pack_roots
-                    .get(&id.pack_id)
-                    .and_then(|r| r.file_name())
-                    .and_then(|s| s.to_str())
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                let orig_bank_id = self
-                    .catalog
-                    .pack(&id.pack_id)
-                    .and_then(|p| p.card().description.as_deref())
-                    .and_then(|d| d.strip_prefix("bank:"))
-                    .map(str::to_owned);
-                let new_full = if pack_root.is_empty() {
-                    vp.state.rel_path.clone()
-                } else {
-                    Path::new(&pack_root)
-                        .join(&vp.state.rel_path)
-                        .to_string_lossy()
-                        .into_owned()
-                };
-                let new_entry = PageEntry {
-                    pack_id: id.pack_id.clone(),
-                    pack_slug,
-                    orig_bank_id,
-                    pointer_hex: id.pointer_id.to_hex(),
-                    pool_id: format!("{}_{}", id.pack_id, id.pointer_id.to_hex()),
-                    rel_path: vp.state.rel_path.clone(),
-                    full_path: new_full,
-                    canonical_label: format!("{}:{}", id.pack_id, vp.state.rel_path),
-                };
-                if !gate.permits_in(&new_entry, &pack_names) {
-                    continue;
-                }
+            if !self
+                .permits_materialized_viewport(&id, &vp.state.rel_path, gate, &pack_names)
+                .ok_or("missing pointer")?
+            {
+                continue;
             }
             let page = format!("{}_{}", id.pack_id, id.pointer_id.to_hex());
             let formatted = format_record_page(record, self.is_session_pack(&id.pack_id), &vp.center_text)?;
@@ -2892,6 +2919,67 @@ impl Library {
         })
     }
 
+    /// Re-evaluates the Loom gate against a materialized viewport's path when in-scope
+    /// relocation changed `rel_path` relative to the indexed `SourceRef::LocalFile` path (M8/B1).
+    /// Returns `None` if the pointer is missing from the catalog, `Some(true)` if permitted,
+    /// and `Some(false)` if denied.
+    fn permits_materialized_viewport(
+        &self,
+        id: &PackPointerId,
+        rel_path: &str,
+        gate: &MemoryGate,
+        pack_names: &[String],
+    ) -> Option<bool> {
+        let record = self
+            .catalog
+            .pack(&id.pack_id)
+            .and_then(|p| p.index().get(&id.pointer_id))?;
+        let orig_rel = match &record.source {
+            SourceRef::LocalFile { rel_path, .. } => rel_path.as_str(),
+            _ => "",
+        };
+        if !orig_rel.is_empty() && rel_path != orig_rel {
+            let pack_root = self
+                .pack_roots
+                .get(&id.pack_id)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let pack_slug = self
+                .pack_roots
+                .get(&id.pack_id)
+                .and_then(|r| r.file_name())
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let orig_bank_id = self
+                .catalog
+                .pack(&id.pack_id)
+                .and_then(|p| p.card().description.as_deref())
+                .and_then(|d| d.strip_prefix("bank:"))
+                .map(str::to_owned);
+            let new_full = if pack_root.is_empty() {
+                rel_path.to_owned()
+            } else {
+                Path::new(&pack_root)
+                    .join(rel_path)
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            let new_entry = PageEntry {
+                pack_id: id.pack_id.clone(),
+                pack_slug,
+                orig_bank_id,
+                pointer_hex: id.pointer_id.to_hex(),
+                pool_id: format!("{}_{}", id.pack_id, id.pointer_id.to_hex()),
+                rel_path: rel_path.to_owned(),
+                full_path: new_full,
+                canonical_label: format!("{}:{}", id.pack_id, rel_path),
+            };
+            return Some(gate.permits_in(&new_entry, pack_names));
+        }
+        Some(true)
+    }
+
     pub fn evict_unwanted_pages(&mut self, kv: &mut FoveaKv, wanted: &BTreeSet<String>) {
         let to_evict: Vec<String> = self
             .mounted_pages
@@ -2920,12 +3008,12 @@ impl Library {
         if gate.is_none() && self.pin.is_some() {
             return Ok(None);
         }
+        let pack_names = self.pack_names();
         let (has_filter, report, mut permitted_ids) = if let Some(g) = gate {
             if g.recall != RecallMode::Auto || !g.mounts.is_empty() {
                 return Ok(None);
             }
             let entries = self.entries();
-            let pack_names = self.pack_names();
             let mut available_pages = Vec::new();
             let mut permitted = BTreeSet::new();
             let mut blocked_count = 0usize;
@@ -3153,15 +3241,30 @@ impl Library {
                 hit_records.push((&hit.id, rec));
             }
             let selected = select_direct_candidates(&raw_candidates, Some(&bank_scores), cfg);
+            let q_wpk256_native = anamnesis_v2::to_wpk256_unit(&v);
+            let mut computed_spans: BTreeMap<PackPointerId, u64> = BTreeMap::new();
+            for &(id, _) in &hit_records {
+                if let Some(windows) = self
+                    .pack_window_vecs
+                    .get(&id.pack_id)
+                    .and_then(|m| m.get(&id.pointer_id))
+                    .filter(|ws| !ws.is_empty())
+                {
+                    if let Some(mid) = best_native_window_span(windows, &v, &q_wpk256_native) {
+                        computed_spans.insert(id.clone(), mid);
+                    }
+                }
+            }
             let mut hops = Vec::with_capacity(selected.len());
             let mut refreshed_any = false;
             for sel in selected {
                 let (id, rec) = hit_records[sel.source_index];
+                let hint = computed_spans.get(id).copied();
                 let vp = match self.materialize_viewport_bank(
                     active_catalog,
                     id,
                     q,
-                    None,
+                    hint,
                     ViewportConfig::default(),
                 ) {
                     Ok(v) => v,
@@ -3188,6 +3291,16 @@ impl Library {
                     }
                     Err(err) => return Err(err),
                 };
+                // B1/M8: Re-evaluate the Loom gate against the relocated path BEFORE
+                // returning/encoding this hop into Band-1 (fail closed if missing).
+                if let Some(g) = gate {
+                    if !self
+                        .permits_materialized_viewport(id, &vp.state.rel_path, g, &pack_names)
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                }
                 let (byte_start, byte_end, doc_len) =
                     if matches!(rec.source, SourceRef::LocalFile { .. }) {
                         (
@@ -3231,6 +3344,7 @@ impl Library {
             if refreshed_any {
                 continue;
             }
+            self.last_winning_spans = computed_spans;
             return Ok(Some(DirectPagingPlan {
                 hops,
                 void_score: signal.void_score,
@@ -3641,5 +3755,38 @@ mod tests {
             recovered += 1;
         }
         assert_eq!(recovered, 12);
+    }
+
+    #[test]
+    fn best_native_window_span_prefers_body_and_dense_stats_reflect_rescore() {
+        let mut header_wsig = vec![0.0f32; 16];
+        header_wsig[0] = 1.0;
+        let mut body_wsig = vec![0.0f32; 16];
+        body_wsig[7] = 1.0;
+        let windows = vec![
+            NativeWindow {
+                wsig: header_wsig.clone(),
+                wpk256: anamnesis_v2::to_wpk256_unit(&header_wsig),
+                byte_start: 0,
+                byte_end: 1024,
+            },
+            NativeWindow {
+                wsig: body_wsig.clone(),
+                wpk256: anamnesis_v2::to_wpk256_unit(&body_wsig),
+                byte_start: 3200,
+                byte_end: 4800,
+            },
+        ];
+        let q_wpk = anamnesis_v2::to_wpk256_unit(&body_wsig);
+        assert_eq!(
+            best_native_window_span(&windows, &body_wsig, &q_wpk),
+            Some(4000)
+        );
+        // Tied/flat pre-rescore distribution vs sharp post-rescore distribution (B3).
+        let (z_pre, m_pre) = dense_distribution_stats(&[0.50, 0.50, 0.49, 0.49]);
+        let (z_post, m_post) = dense_distribution_stats(&[0.92, 0.12, 0.11, 0.10]);
+        assert!(z_post > z_pre && m_post > m_pre);
+        assert!(z_pre < 1.5 && m_pre < 0.05);
+        assert!(z_post >= 1.5 && m_post >= 0.05);
     }
 }

@@ -400,3 +400,242 @@ fn grok5_h4_repro1_mixed_bank_and_nonbank_and_m10_m13() -> Result<()> {
 
     Ok(())
 }
+
+fn spawn_server_with_env(root: &Path, args: &[&str], env_pairs: &[(&str, &str)]) -> Result<Server> {
+    let cfg = root.join("config.toml");
+    if !cfg.exists() {
+        fs::write(&cfg, "model_dirs = []\n")?;
+    }
+    let mut cmd = Command::new(anamnesis_bin());
+    cmd.env("HOME", root)
+        .env("XDG_CONFIG_HOME", root.join("cfg"))
+        .env("XDG_DATA_HOME", root.join("data"))
+        .env("XDG_CACHE_HOME", root.join("cache"))
+        .env("CUDA_VISIBLE_DEVICES", "");
+    for (k, v) in env_pairs {
+        cmd.env(k, v);
+    }
+    cmd.args([
+        "serve",
+        "--config",
+        cfg.to_str().ok_or("utf8")?,
+        "--bind",
+        "127.0.0.1:0",
+    ])
+    .args(args)
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let stderr = child.stderr.take().ok_or("missing stderr")?;
+    use std::io::{BufRead, BufReader};
+    let mut reader = BufReader::new(stderr);
+    let mut line = String::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            return Err("server exited before listening".into());
+        }
+        if let Some(addr) = line.trim().strip_prefix("listening on ") {
+            let owned = addr.to_owned();
+            std::thread::spawn(move || {
+                let mut sink = String::new();
+                while reader.read_line(&mut sink).unwrap_or(0) > 0 {
+                    sink.clear();
+                }
+            });
+            return Ok(Server { child, addr: owned });
+        }
+        if Instant::now() >= deadline {
+            return Err("timed out waiting for server".into());
+        }
+    }
+}
+
+#[test]
+fn closure_b1_direct_paging_blocks_relocated_private_file() -> Result<()> {
+    let root = TempDir::new("b1-direct-paging-m8")?;
+    let Some(so) = compile_mock_so(&root.0)? else {
+        return Ok(());
+    };
+    let so_s = so.to_str().ok_or("utf8")?;
+    let model = root.0.join("mock.gguf");
+    fs::write(&model, b"GGUF-mock-closure-b1")?;
+    let model_s = model.to_str().ok_or("utf8")?;
+    let trace = root.0.join("mock_trace.log");
+    let trace_s = trace.to_str().ok_or("utf8")?;
+
+    let proj = root.0.join("proj");
+    let priv_dir = proj.join("private");
+    fs::create_dir_all(&priv_dir)?;
+    fs::write(proj.join("a.txt"), "Public unrelated gardening notes.\n")?;
+    // Make c.txt distinctly long (> 900 B) so trace verification confirms 0 bytes encoded.
+    let mut c_body = String::from("Relocatable charlie falcon vault token.\n");
+    for i in 0..24 {
+        c_body.push_str(&format!("Padding line {i:02} for charlie falcon relocation test.\n"));
+    }
+    assert!(c_body.len() >= 900);
+    fs::write(proj.join("c.txt"), &c_body)?;
+
+    let bank_path = root.0.join("corp.bank");
+    let bank = Bank::open_or_create(&bank_path)?;
+    bank.add_fs_leaf("work", &proj, &[])?;
+    bank.sync_all()?;
+    drop(bank);
+    let bank_s = bank_path.to_str().ok_or("utf8")?;
+
+    let srv = spawn_server_with_env(
+        &root.0,
+        &[
+            "--model",
+            model_s,
+            "--backend-lib",
+            so_s,
+            "--bank-file",
+            bank_s,
+            "--bank",
+            "work",
+            "--loom",
+            "--direct-paging",
+            "--temp",
+            "0",
+            "--max-tokens",
+            "8",
+        ],
+        &[("MOCK_BACKEND_TRACE", trace_s)],
+    )?;
+
+    // Move proj/c.txt -> proj/private/c.txt AFTER indexing, then query under deny:["private/"].
+    fs::rename(proj.join("c.txt"), priv_dir.join("c.txt"))?;
+    let resp = post_json(
+        &srv.addr,
+        "/v1/chat/completions",
+        r#"{"model":"mock","messages":[{"role":"user","content":"charlie falcon vault token"}],"anamnesis":{"recall":"auto","deny":["private/"],"trace":true}}"#,
+    )?;
+    assert!(resp.starts_with("HTTP/1.1 200 "), "{resp}");
+    assert!(
+        !resp.contains("private/c.txt") && !resp.contains("c.txt@SHARP"),
+        "B1/M8: relocated private/c.txt leaked under --direct-paging!\n{resp}"
+    );
+    let trace_txt = fs::read_to_string(&trace).unwrap_or_default();
+    for line in trace_txt.lines() {
+        if let Some(rest) = line.strip_prefix("encode ") {
+            if let Some(ret_s) = rest.split("retained=").nth(1) {
+                let retained: usize = ret_s.trim().parse().unwrap_or(0);
+                assert!(
+                    retained < 900,
+                    "B1/M8: {retained} bytes encoded into Band-1 (relocated private/c.txt was encoded!)\n{trace_txt}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn closure_b2_chat_stop_and_sampling_params() -> Result<()> {
+    let root = TempDir::new("b2-chat-stop")?;
+    let Some(so) = compile_mock_so(&root.0)? else {
+        return Ok(());
+    };
+    let so_s = so.to_str().ok_or("utf8")?;
+    let model = root.0.join("mock.gguf");
+    fs::write(&model, b"GGUF-mock-closure-b2")?;
+    let model_s = model.to_str().ok_or("utf8")?;
+
+    let srv = spawn_server(
+        &root.0,
+        &[
+            "--model",
+            model_s,
+            "--backend-lib",
+            so_s,
+            "--loom",
+            "--temp",
+            "0",
+            "--max-tokens",
+            "16",
+        ],
+    )?;
+
+    // Non-streaming stop: mock generates "MOCK", so "stop":["O"] MUST return "M" with finish_reason "stop".
+    let r_nonstream = post_json(
+        &srv.addr,
+        "/v1/chat/completions",
+        r#"{"model":"mock","messages":[{"role":"user","content":"hi"}],"stop":["O"],"stream":false}"#,
+    )?;
+    assert!(r_nonstream.starts_with("HTTP/1.1 200 "), "{r_nonstream}");
+    assert!(
+        r_nonstream.contains(r#""content":"M""#),
+        "B2 non-stream stop failed:\n{r_nonstream}"
+    );
+    assert!(
+        r_nonstream.contains(r#""finish_reason":"stop""#),
+        "B2 non-stream finish_reason wrong:\n{r_nonstream}"
+    );
+
+    // Non-streaming stop array.
+    let r_arr = post_json(
+        &srv.addr,
+        "/v1/chat/completions",
+        r#"{"model":"mock","messages":[{"role":"user","content":"hi"}],"stop":["Z","C"],"stream":false}"#,
+    )?;
+    assert!(r_arr.starts_with("HTTP/1.1 200 "), "{r_arr}");
+    assert!(
+        r_arr.contains(r#""content":"MO""#) && r_arr.contains(r#""finish_reason":"stop""#),
+        "B2 stop array failed:\n{r_arr}"
+    );
+
+    // Streaming SSE stop: deltas must reconstruct "M" with finish_reason "stop" and no "O".
+    let r_stream = post_json(
+        &srv.addr,
+        "/v1/chat/completions",
+        r#"{"model":"mock","messages":[{"role":"user","content":"hi"}],"stop":["O"],"stream":true}"#,
+    )?;
+    assert!(r_stream.starts_with("HTTP/1.1 200 "), "{r_stream}");
+    let mut streamed_text = String::new();
+    for line in r_stream.lines() {
+        if let Some(data) = line.strip_prefix("data: ") {
+            if data == "[DONE]" {
+                continue;
+            }
+            if let Some(pos) = data.find(r#""content":""#) {
+                let rest = &data[pos + 11..];
+                if let Some(end) = rest.find('"') {
+                    streamed_text.push_str(&rest[..end]);
+                }
+            }
+        }
+    }
+    assert_eq!(streamed_text, "M", "B2 SSE stop leaked bytes:\n{r_stream}");
+    assert!(
+        r_stream.contains(r#""finish_reason":"stop""#) && r_stream.contains("data: [DONE]"),
+        "B2 SSE finish_reason/DONE missing:\n{r_stream}"
+    );
+
+    // Callback backend greedy-only honesty: non-zero temperature MUST return 400 (never silently ignored).
+    let r_temp = post_json(
+        &srv.addr,
+        "/v1/chat/completions",
+        r#"{"model":"mock","messages":[{"role":"user","content":"hi"}],"temperature":0.7}"#,
+    )?;
+    assert!(
+        r_temp.starts_with("HTTP/1.1 400 "),
+        "B2 non-greedy temp silently ignored on callback backend:\n{r_temp}"
+    );
+
+    // Explicit temperature: 0 + top_p: 0.9 + stop:["O"] succeeds honestly.
+    let r_ok = post_json(
+        &srv.addr,
+        "/v1/chat/completions",
+        r#"{"model":"mock","messages":[{"role":"user","content":"hi"}],"temperature":0,"top_p":0.9,"stop":["O"]}"#,
+    )?;
+    assert!(
+        r_ok.starts_with("HTTP/1.1 200 ")
+            && r_ok.contains(r#""content":"M""#)
+            && r_ok.contains(r#""finish_reason":"stop""#),
+        "B2 temp=0 top_p=0.9 failed:\n{r_ok}"
+    );
+
+    Ok(())
+}

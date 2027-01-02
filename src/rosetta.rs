@@ -62,7 +62,7 @@ pub fn decode_hub_anchors_f16_bytes(bytes: &[u8]) -> Result<Vec<Vec<f32>>> {
     Ok(out)
 }
 
-/// Loads the clean paired `256-D` `Qwen3-4B L12` Hub `W_PK` anchor vectors (`64 x 256`).
+/// Loads the clean paired `256-D` `Qwen3-4B L12` Hub `W_PK` anchor vectors (`1,024 x 256`).
 pub fn load_hub_anchors_f16() -> Result<Vec<Vec<f32>>> {
     decode_hub_anchors_f16_bytes(HUB_ANCHORS_F16_BYTES)
 }

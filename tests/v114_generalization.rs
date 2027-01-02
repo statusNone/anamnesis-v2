@@ -1634,4 +1634,367 @@ fn grok5_m18_truthful_telemetry_labels() {
     assert!(line.contains("\"void_score\":-0.600000"), "{line}");
     assert!(line.contains("\"gaze_score\":null"), "{line}");
     assert!(line.contains("\"energy_dustbin\":null"), "{line}");
+    // L-B: Even when identifier_coverage is None, missing gaze_score (0.0) emits null.
+    let line_none = rec.to_jsonl_line_with_truthful_labels(None, None);
+    assert!(line_none.contains("\"gaze_score\":null"), "{line_none}");
+}
+
+#[test]
+fn closure_b3_native_fresh_home_shared_header_body_anchor() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{Shutdown, TcpStream};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let inc = Path::new("../fovea-kv/include");
+    if !inc.is_dir() {
+        return;
+    }
+    let dir = temp_dir("b3-native-shared-hdr");
+    let c_path = dir.join("b3_semantic_mock.c");
+    let so_path = dir.join("libb3_semantic_mock.so");
+    // Tiny test-only C11 mock backend (zero <assert.h>, zero assert(, zero abort().
+    // Maps boilerplate header tokens to axis 0 and each zero-keyword-overlap
+    // (body marker, paraphrase query) pair to orthogonal axis (1 + i).
+    let c_src = r#"
+#define _POSIX_C_SOURCE 200809L
+#include "fovea_kv.h"
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define B3_VOCAB 2048u
+#define B3_EOS 2047
+#define B3_EMBD 16u
+#define B3_LAYERS 4u
+
+typedef struct { char trace[512]; uint32_t seq; } b3_ctx_t;
+typedef struct { uint32_t id; size_t n; } b3_page_t;
+
+static unsigned char g_tok[B3_EOS][4];
+static unsigned char g_tok_len[B3_EOS];
+static size_t g_ntok = 0;
+
+static int32_t b3_intern(const unsigned char *chunk, size_t clen) {
+    for (size_t i = 0; i < g_ntok; ++i) {
+        if (g_tok_len[i] == clen && memcmp(g_tok[i], chunk, clen) == 0) {
+            return (int32_t)i;
+        }
+    }
+    if (g_ntok < B3_EOS) {
+        memcpy(g_tok[g_ntok], chunk, clen);
+        g_tok_len[g_ntok] = (unsigned char)clen;
+        return (int32_t)(g_ntok++);
+    }
+    return 0;
+}
+
+static void b3_log(const char *path, const char *line) {
+    if (!path || !path[0]) return;
+    FILE *fp = fopen(path, "a");
+    if (!fp) return;
+    fputs(line, fp);
+    fputc('\n', fp);
+    fclose(fp);
+}
+
+static int b3_decode(const int32_t *ids, size_t n, char *out, size_t cap, size_t *out_len) {
+    size_t pos = 0;
+    for (size_t i = 0; i < n; ++i) {
+        int32_t v = ids[i];
+        if (v < 0 || (size_t)v >= g_ntok) continue;
+        size_t clen = g_tok_len[v];
+        if (out && pos + clen <= cap) {
+            memcpy(out + pos, g_tok[v], clen);
+        }
+        pos += clen;
+    }
+    *out_len = pos;
+    if (out) {
+        if (pos >= cap) return 0;
+        out[pos] = '\0';
+    }
+    return 1;
+}
+
+static int b3_contains(const int32_t *ids, size_t n, const char *needle) {
+    size_t need = 0;
+    b3_decode(ids, n, NULL, 0, &need);
+    char *buf = (char *)malloc(need + 1);
+    if (!buf) return 0;
+    size_t got = 0;
+    int ok = b3_decode(ids, n, buf, need + 1, &got) && strstr(buf, needle) != NULL;
+    free(buf);
+    return ok;
+}
+
+static void b3_destroy(void *r) { free(r); }
+static const char *b3_err(void *r) { (void)r; return "ok"; }
+static fovea_kv_status_t b3_desc(void *r, fovea_kv_model_info_t *m, fovea_kv_arch_info_t *a) {
+    (void)r;
+    memset(m, 0, sizeof(*m));
+    m->n_layer = B3_LAYERS; m->n_embd = B3_EMBD; m->n_head = 2; m->n_head_kv = 1;
+    m->vocab_size = B3_VOCAB; m->resolved_wsig_layer = 1; m->model_load_count = 1;
+    memset(a, 0, sizeof(*a));
+    a->arch_kind = FOVEA_KV_PURE_GQA; a->n_layer = B3_LAYERS; a->n_global_attn_layers = B3_LAYERS;
+    a->rope_bokeh_supported = true;
+    a->kv_bytes_per_token = 16; a->global_attn_mask[0] = 0x0f;
+    return FOVEA_KV_OK;
+}
+static fovea_kv_status_t b3_tok(void *r, const char *t, bool s, int32_t *ids, size_t cap, size_t *cnt) {
+    (void)r; (void)s;
+    size_t len = strlen(t);
+    size_t ntok = (len + 3) / 4;
+    *cnt = ntok;
+    if (!ids) return FOVEA_KV_OK;
+    if (cap < ntok) return FOVEA_KV_ERR_BUFFER_TOO_SMALL;
+    for (size_t i = 0; i < ntok; ++i) {
+        size_t off = i * 4;
+        size_t clen = (len - off < 4) ? (len - off) : 4;
+        ids[i] = b3_intern((const unsigned char *)(t + off), clen);
+    }
+    return FOVEA_KV_OK;
+}
+static fovea_kv_status_t b3_detok(void *r, const int32_t *ids, size_t n, char *t, size_t cap, size_t *len) {
+    (void)r;
+    size_t o = 0;
+    b3_decode(ids, n, NULL, 0, &o);
+    *len = o;
+    if (!t) return FOVEA_KV_OK;
+    if (cap < o + 1) return FOVEA_KV_ERR_BUFFER_TOO_SMALL;
+    b3_decode(ids, n, t, cap, &o);
+    return FOVEA_KV_OK;
+}
+static fovea_kv_status_t b3_encode(void *r, const int32_t *ids, size_t n, size_t prefix, void **page) {
+    b3_ctx_t *c = (b3_ctx_t *)r;
+    b3_page_t *p = (b3_page_t *)calloc(1, sizeof(*p));
+    if (!p) return FOVEA_KV_ERR_OOM;
+    p->id = ++c->seq; p->n = n - prefix;
+    static const char *markers[6] = {"ORCHARD_K", "KILN_Q", "ESTUARY_V", "LOOM_W", "FJORD_X", "QUAY_Z"};
+    int found = -1;
+    for (int i = 0; i < 6; ++i) {
+        if (b3_contains(ids, n, markers[i])) { found = i; break; }
+    }
+    char line[128];
+    snprintf(line, sizeof(line), "encode marker=%d n=%zu", found, n);
+    b3_log(c->trace, line);
+    *page = p;
+    return FOVEA_KV_OK;
+}
+static void b3_rel(void *r, void *p) { (void)r; free(p); }
+static size_t b3_bytes(void *r, const void *p) { (void)r; return p ? ((const b3_page_t *)p)->n * 16u : 0u; }
+static fovea_kv_status_t b3_mount(void *r, void *p, int32_t off, float beta) { (void)r; (void)p; (void)off; (void)beta; return FOVEA_KV_OK; }
+static fovea_kv_status_t b3_unmount(void *r, void *p) { (void)r; (void)p; return FOVEA_KV_OK; }
+static fovea_kv_status_t b3_clear(void *r) { (void)r; return FOVEA_KV_OK; }
+static fovea_kv_status_t b3_reset(void *r) { (void)r; return FOVEA_KV_OK; }
+static fovea_kv_status_t b3_fwd(void *r, const int32_t *ids, size_t n, uint32_t k, float *logits, size_t vs, int32_t tl, float *lh, size_t hw) {
+    (void)r; (void)ids; (void)n; (void)k; (void)tl; (void)lh; (void)hw;
+    for (size_t i = 0; i < vs; ++i) logits[i] = 0.0f;
+    logits[B3_EOS] = 10.0f;
+    return FOVEA_KV_OK;
+}
+static fovea_kv_status_t b3_samp(void *r, const float *logits, size_t vs, int32_t *tok) {
+    (void)r; (void)logits; (void)vs; *tok = -1; return FOVEA_KV_OK;
+}
+static fovea_kv_status_t b3_wsig(void *r, const int32_t *ids, size_t n, uint32_t layer, bool ea, uint32_t k, float *out, size_t w) {
+    (void)r; (void)layer; (void)ea; (void)k;
+    for (size_t i = 0; i < w; ++i) out[i] = 0.0f;
+    static const char *markers[6] = {"ORCHARD_K", "KILN_Q", "ESTUARY_V", "LOOM_W", "FJORD_X", "QUAY_Z"};
+    static const char *queries[6] = {"apple trees", "firing clay", "tidal basin", "woven cloth", "glacial inlet", "harbor dock"};
+    int hit = 0;
+    for (int i = 0; i < 6; ++i) {
+        if (b3_contains(ids, n, markers[i]) || b3_contains(ids, n, queries[i])) {
+            out[1 + i] = 1.0f;
+            hit = 1;
+        }
+    }
+    if (!hit) out[0] = 1.0f;
+    float s = 0.0f;
+    for (size_t i = 0; i < w; ++i) s += out[i] * out[i];
+    if (s > 0.0f) { float inv = 1.0f / sqrtf(s); for (size_t i = 0; i < w; ++i) out[i] *= inv; }
+    return FOVEA_KV_OK;
+}
+int32_t anamnesis_backend_open_v1(const char *mp, const fovea_kv_config_t *cfg, fovea_kv_backend_v1_t *v, void **ctx, char *eb, size_t ec) {
+    (void)mp; (void)cfg; (void)eb; (void)ec;
+    b3_ctx_t *c = (b3_ctx_t *)calloc(1, sizeof(*c));
+    if (!c) return FOVEA_KV_ERR_OOM;
+    const char *tr = getenv("B3_TRACE_LOG");
+    if (tr && tr[0]) snprintf(c->trace, sizeof(c->trace), "%s", tr);
+    memset(v, 0, sizeof(*v));
+    v->struct_size = sizeof(*v);
+    v->abi_version = FOVEA_KV_BACKEND_ABI_V1;
+    v->capabilities = FOVEA_KV_CAP_PAGE_TABLE | FOVEA_KV_CAP_WSIG_TAP | FOVEA_KV_CAP_ROPE_BOKEH;
+    v->name = "b3-semantic-mock";
+    v->destroy = b3_destroy; v->last_error = b3_err; v->describe = b3_desc;
+    v->tokenize = b3_tok; v->detokenize = b3_detok; v->encode = b3_encode;
+    v->release_page = b3_rel; v->page_bytes = b3_bytes; v->mount = b3_mount;
+    v->unmount = b3_unmount; v->clear = b3_clear; v->reset = b3_reset;
+    v->forward = b3_fwd; v->sample = b3_samp; v->wsig = b3_wsig;
+    *ctx = c;
+    return FOVEA_KV_OK;
+}
+"#;
+    fs::write(&c_path, c_src).unwrap();
+    let st = Command::new("cc")
+        .args([
+            "-std=c11",
+            "-shared",
+            "-fPIC",
+            "-O2",
+            "-I",
+            inc.to_str().unwrap(),
+            "-o",
+            so_path.to_str().unwrap(),
+            c_path.to_str().unwrap(),
+            "-lm",
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success(), "b3_semantic_mock.c failed to compile");
+
+    let docs = dir.join("docs");
+    fs::create_dir_all(&docs).unwrap();
+    // Shared ~2.0 KB boilerplate header + neutral filler + distinct body marker near byte 3,800 (~5.2 KB total).
+    let shared_header = "STANDARD MAINTENANCE PROTOCOL HEADER.\n".repeat(52); // ~1,976 B
+    let neutral_mid = "Neutral archival section separator line.\n".repeat(45); // ~1,845 B
+    let markers = ["ORCHARD_K", "KILN_Q", "ESTUARY_V", "LOOM_W", "FJORD_X", "QUAY_Z"];
+    let queries = [
+        "apple trees",
+        "firing clay",
+        "tidal basin",
+        "woven cloth",
+        "glacial inlet",
+        "harbor dock",
+    ];
+    for (i, m) in markers.iter().enumerate() {
+        let mut content = String::with_capacity(5400);
+        content.push_str(&shared_header);
+        content.push_str(&neutral_mid);
+        content.push_str(&format!("Payload {m} recorded securely in vault.\n"));
+        while content.len() < 5200 {
+            content.push_str(&format!("Trailing archival entry for {m}.\n"));
+        }
+        fs::write(docs.join(format!("doc_{i}.txt")), &content).unwrap();
+    }
+
+    let model = dir.join("mock.gguf");
+    fs::write(&model, b"GGUF-mock-b3").unwrap();
+    let cfg = dir.join("config.toml");
+    fs::write(&cfg, "model_dirs = []\n").unwrap();
+    let trace = dir.join("b3_trace.log");
+    let home = dir.join("fresh_home");
+    fs::create_dir_all(&home).unwrap();
+
+    // Fresh HOME -> zero Rosetta passport, zero JEPA v5 -> native `SubAnchor + CSLS` mode.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_anamnesis"))
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join("cfg"))
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env("XDG_CACHE_HOME", home.join("cache"))
+        .env("CUDA_VISIBLE_DEVICES", "")
+        .env("B3_TRACE_LOG", &trace)
+        .args([
+            "serve",
+            "--config",
+            cfg.to_str().unwrap(),
+            "--bind",
+            "127.0.0.1:0",
+            "--model",
+            model.to_str().unwrap(),
+            "--backend-lib",
+            so_path.to_str().unwrap(),
+            "--index",
+            docs.to_str().unwrap(),
+            "--ctx",
+            "8192",
+            "--loom",
+            "--temp",
+            "0",
+            "--max-tokens",
+            "4",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let stderr = child.stderr.take().unwrap();
+    let mut reader = BufReader::new(stderr);
+    let mut line = String::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut all_err = String::new();
+    let addr = loop {
+        line.clear();
+        let n = reader.read_line(&mut line).unwrap();
+        assert!(n > 0, "server exited early; stderr:\n{all_err}");
+        all_err.push_str(&line);
+        if let Some(a) = line.trim().strip_prefix("listening on ") {
+            let owned = a.to_owned();
+            std::thread::spawn(move || {
+                let mut sink = String::new();
+                while reader.read_line(&mut sink).unwrap_or(0) > 0 {
+                    sink.clear();
+                }
+            });
+            break owned;
+        }
+        assert!(Instant::now() < deadline, "server listen timeout");
+    };
+
+    let post = |path: &str, body: &str| -> String {
+        let mut s = TcpStream::connect(&addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let _ = s.shutdown(Shutdown::Write);
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out
+    };
+
+    let extract_start = |resp: &str| -> u64 {
+        let pos = resp.find("\"start\":").unwrap();
+        let rest = &resp[pos + 8..];
+        let end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        rest[..end].parse::<u64>().unwrap()
+    };
+
+    for (i, q) in queries.iter().enumerate() {
+        let _ = fs::write(&trace, "");
+        let find_resp = post("/v1/anamnesis/find", &format!(r#"{{"query":"{q}"}}"#));
+        assert!(find_resp.starts_with("HTTP/1.1 200 "), "{find_resp}");
+        let start = extract_start(&find_resp);
+        assert!(
+            find_resp.contains(&format!("doc_{i}.txt")),
+            "B3 ctl find missed doc_{i} for paraphrase '{q}':\n{find_resp}"
+        );
+        assert!(
+            start >= 1976,
+            "B3 ctl find anchored in boilerplate header (start={start}) for '{q}':\n{find_resp}"
+        );
+
+        let chat_resp = post(
+            "/v1/chat/completions",
+            &format!(
+                r#"{{"model":"mock","messages":[{{"role":"user","content":"{q}"}}],"anamnesis":{{"recall":"auto"}}}}"#
+            ),
+        );
+        assert!(chat_resp.starts_with("HTTP/1.1 200 "), "{chat_resp}");
+        let tr = fs::read_to_string(&trace).unwrap_or_default();
+        assert!(
+            tr.contains(&format!("encode marker={i} ")),
+            "B3 auto-mount did NOT anchor on body marker={i} for paraphrase '{q}'; trace={tr}\nresp={chat_resp}"
+        );
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = fs::remove_dir_all(&dir);
 }

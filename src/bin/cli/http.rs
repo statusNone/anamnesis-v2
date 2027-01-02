@@ -193,9 +193,11 @@ fn response(s: &mut TcpStream, code: u16, value: J) -> Result<()> {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         415 => "Unsupported Media Type",
         413 => "Payload Too Large",
         501 => "Not Implemented",
+        503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
     let body = value.to_json_string();
@@ -217,6 +219,9 @@ struct Chat {
     tools: Option<J>,
     has_anamnesis: bool,
     gate_patch: Option<loom::GatePatch>,
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    stop: Vec<String>,
 }
 fn chat(body: &[u8], max: u32, base_model: &str, loom_enabled: bool) -> std::result::Result<Chat, (u16, String)> {
     let req = parse_json(std::str::from_utf8(body).map_err(|e| (400u16, e.to_string()))?)
@@ -322,7 +327,7 @@ fn chat(body: &[u8], max: u32, base_model: &str, loom_enabled: bool) -> std::res
         .map(|s| s.as_bool().ok_or((400u16, "stream must be boolean".into())))
         .transpose()?
         .unwrap_or(false);
-    if let Some(t) = req.get("temperature").filter(|v| !matches!(v, J::Null)) {
+    let temperature = if let Some(t) = req.get("temperature").filter(|v| !matches!(v, J::Null)) {
         let f = t
             .as_f64()
             .filter(|x| x.is_finite() && *x >= 0.0)
@@ -331,8 +336,11 @@ fn chat(body: &[u8], max: u32, base_model: &str, loom_enabled: bool) -> std::res
         if !tf.is_finite() || tf < 0.0 {
             return Err((400u16, "temperature out of range".into()));
         }
-    }
-    if let Some(p) = req.get("top_p").filter(|v| !matches!(v, J::Null)) {
+        Some(tf)
+    } else {
+        None
+    };
+    let top_p = if let Some(p) = req.get("top_p").filter(|v| !matches!(v, J::Null)) {
         let f = p
             .as_f64()
             .filter(|x| x.is_finite() && *x > 0.0 && *x <= 1.0)
@@ -341,18 +349,33 @@ fn chat(body: &[u8], max: u32, base_model: &str, loom_enabled: bool) -> std::res
         if !pf.is_finite() || !(pf > 0.0 && pf <= 1.0) {
             return Err((400u16, "top_p out of range".into()));
         }
-    }
-    if let Some(stop_v) = req.get("stop").filter(|v| !matches!(v, J::Null)) {
+        Some(pf)
+    } else {
+        None
+    };
+    let stop = if let Some(stop_v) = req.get("stop").filter(|v| !matches!(v, J::Null)) {
         match stop_v {
-            J::Str(s) if !s.is_empty() && !s.contains('\0') => {}
+            J::Str(s) if !s.is_empty() && !s.contains('\0') => vec![s.clone()],
             J::Array(arr)
                 if arr.len() <= 16
                     && arr
                         .iter()
-                        .all(|item| item.as_str().is_some_and(|s| !s.is_empty() && !s.contains('\0'))) => {}
-            _ => return Err((400u16, "stop must be a non-empty string or array of up to 16 non-empty strings".into())),
+                        .all(|item| item.as_str().is_some_and(|s| !s.is_empty() && !s.contains('\0'))) =>
+            {
+                arr.iter()
+                    .filter_map(|item| item.as_str().map(str::to_owned))
+                    .collect()
+            }
+            _ => {
+                return Err((
+                    400u16,
+                    "stop must be a non-empty string or array of up to 16 non-empty strings".into(),
+                ))
+            }
         }
-    }
+    } else {
+        Vec::new()
+    };
     let budget_field = if req.get("max_completion_tokens").is_some_and(|v| !matches!(v, J::Null)) {
         req.get("max_completion_tokens")
     } else {
@@ -383,6 +406,9 @@ fn chat(body: &[u8], max: u32, base_model: &str, loom_enabled: bool) -> std::res
         tools: tools.filter(|v| v.as_array().is_some_and(|a| !a.is_empty())),
         has_anamnesis,
         gate_patch,
+        temperature,
+        top_p,
+        stop,
     })
 }
 fn native_calls(answer: &str, tools: &J) -> (String, Vec<(String, J)>) {
@@ -834,6 +860,14 @@ fn dispatch_request(
         Err((403, _)) => return response(s, 403, loom::loom_disabled_json()),
         Err((code, err)) => return error(s, code, &err),
     };
+    let eff_temp = c.temperature.unwrap_or(e.opts.temp);
+    if e.backend_lib_display().is_some() && eff_temp > 1e-6 {
+        return error(
+            s,
+            400,
+            "callback backends currently support greedy sampling only (pass temperature: 0)",
+        );
+    }
     let alias_name = if e.opts.loom {
         c.model
             .as_deref()
@@ -907,8 +941,13 @@ fn dispatch_request(
         write!(s,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")?;
         chunk(s, obj([("role", J::str("assistant"))]), J::Null, None)?;
     }
+    let turn_params = super::engine::TurnParams {
+        temperature: c.temperature,
+        top_p: c.top_p,
+        stop: &c.stop,
+    };
     let a = if let Some(gate) = composed_gate.as_ref() {
-        e.turn_gated(&c.messages, c.tools.as_ref(), c.budget, gate, |piece| {
+        e.turn_gated_with_params(&c.messages, c.tools.as_ref(), c.budget, gate, turn_params, |piece| {
             if STOP.load(Ordering::Relaxed) {
                 return Err("server stopping".into());
             }
@@ -919,7 +958,7 @@ fn dispatch_request(
         })
         .map(|(ans, rep)| (ans, Some(rep)))
     } else {
-        e.turn(&c.messages, c.tools.as_ref(), c.budget, |piece| {
+        e.turn_with_params(&c.messages, c.tools.as_ref(), c.budget, turn_params, |piece| {
             if STOP.load(Ordering::Relaxed) {
                 return Err("server stopping".into());
             }
@@ -1475,5 +1514,23 @@ mod tests {
         assert!(payload.contains("2027-01-01"));
         assert!(payload.contains("\"refused\":true"));
         assert!(payload.contains("\"is_swap\":true"));
+    }
+
+    #[test]
+    fn response_reason_phrases_include_408_and_503() -> Result<()> {
+        for (code, expected) in [
+            (408, "HTTP/1.1 408 Request Timeout\r\n"),
+            (503, "HTTP/1.1 503 Service Unavailable\r\n"),
+        ] {
+            let l = TcpListener::bind("127.0.0.1:0")?;
+            let mut c = TcpStream::connect(l.local_addr()?)?;
+            let (mut s, _) = l.accept()?;
+            error(&mut s, code, "test")?;
+            s.shutdown(Shutdown::Write)?;
+            let mut reply = String::new();
+            c.read_to_string(&mut reply)?;
+            assert!(reply.starts_with(expected), "code={code} reply={reply}");
+        }
+        Ok(())
     }
 }

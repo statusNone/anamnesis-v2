@@ -95,7 +95,10 @@ impl StateReadRecord {
             Some(x) => Self::fmt_num(x),
             None => "null".into(),
         };
-        let gaze = if identifier_coverage.is_some() {
+        let gaze = if identifier_coverage.is_some()
+            || !self.gaze_score.is_finite()
+            || self.gaze_score == 0.0
+        {
             "null".into()
         } else {
             Self::fmt_num(self.gaze_score)

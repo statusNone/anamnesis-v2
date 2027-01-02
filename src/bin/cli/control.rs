@@ -243,11 +243,12 @@ pub fn execute(e: &mut Engine, c: &Config, cmd: &str, body: &J) -> Result<J> {
             e.record_state_telemetry(&telem_mount);
             let mut rows = Vec::new();
             for h in hits {
+                let hint = e.lib.last_winning_spans.get(&h.id).copied();
                 let vp = e.lib.materialize_viewport_bank(
                     &e.lib.catalog,
                     &h.id,
                     q,
-                    None,
+                    hint,
                     ViewportConfig::default(),
                 )?;
                 rows.push(obj([

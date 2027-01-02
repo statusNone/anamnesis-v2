@@ -75,6 +75,13 @@ use std::{
 #[path = "profile.rs"]
 pub(super) mod profile;
 pub type Messages = Vec<(String, String)>;
+/// Optional per-request sampling and stop overrides for `/v1/chat/completions` (B2).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TurnParams<'a> {
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub stop: &'a [String],
+}
 /// Keeps `kv` before `_lib` on both stock and plugin paths so drop order is
 /// structurally unbreakable across `Engine::open` (including early `?` returns).
 enum BackendSlot {
@@ -803,9 +810,19 @@ impl Engine {
         budget: u32,
         emit: impl FnMut(&str) -> Result<()>,
     ) -> Result<Answer> {
+        self.turn_with_params(messages, tools, budget, TurnParams::default(), emit)
+    }
+    pub fn turn_with_params(
+        &mut self,
+        messages: &[(String, String)],
+        tools: Option<&J>,
+        budget: u32,
+        params: TurnParams<'_>,
+        emit: impl FnMut(&str) -> Result<()>,
+    ) -> Result<Answer> {
         // M18: Clear stale telemetry snapshot before every request.
         self.lib.last_read_telemetry = None;
-        let answer = self.generate(messages, tools, budget, None, emit);
+        let answer = self.generate(messages, tools, budget, None, params, emit);
         let reset = self.kv.stream_reset();
         let (answer, _) = match answer {
             Ok(v) => v,
@@ -823,17 +840,18 @@ impl Engine {
         self.record_state_telemetry(&answer.mount);
         Ok(answer)
     }
-    pub fn turn_gated(
+    pub fn turn_gated_with_params(
         &mut self,
         messages: &[(String, String)],
         tools: Option<&J>,
         budget: u32,
         gate: &MemoryGate,
+        params: TurnParams<'_>,
         emit: impl FnMut(&str) -> Result<()>,
     ) -> Result<(Answer, GateReport)> {
         // M18: Clear stale telemetry snapshot before every request.
         self.lib.last_read_telemetry = None;
-        let res = self.generate(messages, tools, budget, Some(gate), emit);
+        let res = self.generate(messages, tools, budget, Some(gate), params, emit);
         let reset = self.kv.stream_reset();
         let clear = self.clear_pool();
         let (answer, report) = match res {
@@ -1267,6 +1285,7 @@ impl Engine {
         tools: Option<&J>,
         budget: u32,
         gate: Option<&MemoryGate>,
+        params: TurnParams<'_>,
         mut emit: impl FnMut(&str) -> Result<()>,
     ) -> Result<(Answer, Option<GateReport>)> {
         let q = messages
@@ -1311,6 +1330,7 @@ impl Engine {
                     &prompt,
                     budget,
                     local_python,
+                    params,
                     &mut emit,
                 );
             }
@@ -1444,8 +1464,14 @@ impl Engine {
                             void: 0.0,
                             skipped: false,
                         };
-                        let (final_text, prompt_tokens, tokens, elapsed, finish) =
-                            self.decode_loop(&prompt, budget, local_python, sink_len, &mut emit)?;
+                        let (final_text, prompt_tokens, tokens, elapsed, finish) = self.decode_loop(
+                            &prompt,
+                            budget,
+                            local_python,
+                            sink_len,
+                            params,
+                            &mut emit,
+                        )?;
                         return Ok((
                             Answer {
                                 text: final_text,
@@ -1484,7 +1510,7 @@ impl Engine {
             ),
         };
         let (final_text, prompt_tokens, tokens, elapsed, finish) =
-            self.decode_loop(&prompt, budget, local_python, sink_len, &mut emit)?;
+            self.decode_loop(&prompt, budget, local_python, sink_len, params, &mut emit)?;
         Ok((
             Answer {
                 text: final_text,
@@ -1504,8 +1530,11 @@ impl Engine {
         budget: u32,
         local_python: bool,
         sink_len: u32,
+        params: TurnParams<'_>,
         emit: &mut impl FnMut(&str) -> Result<()>,
     ) -> Result<(String, u64, u64, Duration, &'static str)> {
+        let eff_temp = params.temperature.unwrap_or(self.opts.temp);
+        let eff_top_p = params.top_p.unwrap_or(self.opts.top_p);
         let mut prompt_tokens =
             u64::from(sink_len) + self.kv.tokenize(prompt, false)?.len() as u64;
         self.kv.stream_begin(prompt)?;
@@ -1517,6 +1546,8 @@ impl Engine {
         let final_text = loop {
             let mut text = String::new();
             let mut pending = Vec::new();
+            let mut holdback = HoldbackBuffer::default();
+            let mut stopped_by_seq = false;
             while tokens < u64::from(budget) {
                 let logits = if self.tap.is_some() {
                     self.kv.get_logits()?
@@ -1525,8 +1556,8 @@ impl Engine {
                 };
                 let cfg = GenConfig {
                     max_tokens: 1,
-                    temperature: self.opts.temp,
-                    top_p: self.opts.top_p,
+                    temperature: eff_temp,
+                    top_p: eff_top_p,
                     seed: 1337 + tokens,
                     capture_gaze: false,
                     capture_wsig: self.tap.is_some(),
@@ -1539,7 +1570,7 @@ impl Engine {
                 for &id in &g.token_ids {
                     tokens += 1;
                     if let Some(tap) = &mut self.tap {
-                        tap.token(id, &g, &logits, self.opts.temp)?;
+                        tap.token(id, &g, &logits, eff_temp)?;
                     }
                     pending.push(id);
                     let s = self.kv.detokenize(&pending)?;
@@ -1549,21 +1580,36 @@ impl Engine {
                         } else {
                             s.clone()
                         };
-                        if !out_s.is_empty() {
-                            emit(&out_s)?;
-                            text.push_str(&out_s);
-                        }
                         pending.clear();
+                        if !out_s.is_empty() {
+                            holdback.push(&out_s, Vec::new());
+                            let (emitted, _, matched_stop) = holdback.take_safe(params.stop);
+                            if !emitted.is_empty() {
+                                emit(&emitted)?;
+                                text.push_str(&emitted);
+                            }
+                            if matched_stop {
+                                finish = "stop";
+                                stopped_by_seq = true;
+                                break;
+                            }
+                        }
                     }
                 }
+                if stopped_by_seq {
+                    break;
+                }
                 if g.stop_reason != StopReason::MaxTokens || g.token_ids.is_empty() {
-                    if g.stop_reason == StopReason::Eog || g.stop_reason == StopReason::StopSeq {
+                    if g.stop_reason == StopReason::Eog {
                         finish = "stop";
+                    } else if g.stop_reason == StopReason::StopSeq {
+                        finish = "stop";
+                        stopped_by_seq = true;
                     }
                     break;
                 }
             }
-            if !pending.is_empty() {
+            if should_flush_pending(!pending.is_empty(), stopped_by_seq) {
                 let s = self.kv.detokenize(&pending)?;
                 let out_s = if rounds == 0 {
                     close_filter.push(&s)
@@ -1571,18 +1617,27 @@ impl Engine {
                     s
                 };
                 if !out_s.is_empty() {
-                    emit(&out_s)?;
-                    text.push_str(&out_s);
+                    holdback.push(&out_s, Vec::new());
                 }
             }
-            if rounds == 0 {
+            if rounds == 0 && !stopped_by_seq {
                 let tail = close_filter.finish();
                 if !tail.is_empty() {
-                    emit(&tail)?;
-                    text.push_str(&tail);
+                    holdback.push(&tail, Vec::new());
                 }
             }
-            if !local_python {
+            if !holdback.is_empty() {
+                let (emitted, _, matched_stop) = holdback.flush_all(params.stop);
+                if matched_stop {
+                    finish = "stop";
+                    stopped_by_seq = true;
+                }
+                if !emitted.is_empty() {
+                    emit(&emitted)?;
+                    text.push_str(&emitted);
+                }
+            }
+            if stopped_by_seq || !local_python {
                 break text;
             }
             let calls = scratch::pending_calls(&text, u64::from(budget).saturating_sub(tokens))?;
@@ -1614,6 +1669,7 @@ impl Engine {
         };
         Ok((final_text, prompt_tokens, tokens, elapsed, finish))
     }
+    #[allow(clippy::too_many_arguments)]
     fn generate_direct_paged(
         &mut self,
         plan: super::catalog::DirectPagingPlan,
@@ -1621,6 +1677,7 @@ impl Engine {
         prompt: &str,
         budget: u32,
         local_python: bool,
+        params: TurnParams<'_>,
         emit: &mut impl FnMut(&str) -> Result<()>,
     ) -> Result<(Answer, Option<GateReport>)> {
         let cfg = self.opts.direct_paging_cfg;
@@ -1632,7 +1689,7 @@ impl Engine {
             self.last_sink_text = Some(base_sink_text.clone());
             let sink_len = self.kv.set_sinks_text(&base_sink_text)?;
             let (final_text, prompt_tokens, tokens, elapsed, finish) =
-                self.decode_loop(prompt, budget, local_python, sink_len, emit)?;
+                self.decode_loop(prompt, budget, local_python, sink_len, params, emit)?;
             let summary = DirectPagingSummary {
                 enabled: true,
                 abstained: true,
@@ -1695,8 +1752,14 @@ impl Engine {
                         Ok(())
                     }
                 };
-                let (text, prompt_tokens, tokens, elapsed, finish) =
-                    self.decode_loop(prompt, budget, local_python, sink_len, &mut cancel_check)?;
+                let (text, prompt_tokens, tokens, elapsed, finish) = self.decode_loop(
+                    prompt,
+                    budget,
+                    local_python,
+                    sink_len,
+                    params,
+                    &mut cancel_check,
+                )?;
                 let page_label = format!("{}:{}@SHARP", hop_plan.id.pack_id, hop_plan.rel_path);
                 hop_meta.push((meta.n_tokens, prompt_tokens, tokens, elapsed, finish, page_label));
                 Ok((text, op_us))
